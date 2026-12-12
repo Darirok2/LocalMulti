@@ -1,6 +1,6 @@
 use crate::{
     sanitize_text, validate_max_players, validate_player_name, validate_port, validate_room_name,
-    ModDiff, ModEntry, ModManifest, PeerInfo, MAX_GAME_NAME_LEN, MAX_MOD_COUNT,
+    ModDiff, ModEntry, ModManifest, PeerInfo, SharedSaveOffer, MAX_GAME_NAME_LEN, MAX_MOD_COUNT,
     MAX_PLAYER_NAME_LEN, MAX_ROOM_NAME_LEN, MAX_UDP_PACKET_SIZE, PROTOCOL_VERSION,
 };
 use serde::{Deserialize, Serialize};
@@ -44,6 +44,8 @@ pub enum LanPacket {
         mod_sync_port: Option<u16>,
         #[serde(default)]
         host_manifest: ModManifest,
+        #[serde(default)]
+        shared_save: Option<SharedSaveOffer>,
     },
     #[serde(rename_all = "camelCase")]
     JoinReject { reason: String },
@@ -51,6 +53,11 @@ pub enum LanPacket {
     PeerListSync {
         room_id: String,
         peers: Vec<PeerInfo>,
+    },
+    #[serde(rename_all = "camelCase")]
+    SaveOfferSync {
+        room_id: String,
+        offer: Option<SharedSaveOffer>,
     },
     #[serde(rename_all = "camelCase")]
     Heartbeat { room_id: String, peer_id: String },
@@ -75,6 +82,13 @@ fn sanitize_mod_entry(entry: &mut ModEntry) {
     entry.version_hint = entry.version_hint.as_ref().map(|v| sanitize_text(v, 32));
     entry.sha256 = sanitize_text(&entry.sha256, 64);
     entry.source = sanitize_text(&entry.source, 24);
+}
+
+fn sanitize_shared_save_offer(offer: &mut SharedSaveOffer) {
+    offer.file_name = sanitize_text(&offer.file_name, 128);
+    offer.sha256 = sanitize_text(&offer.sha256, 64);
+    offer.created_at_display = sanitize_text(&offer.created_at_display, 32);
+    offer.host_name = sanitize_text(&offer.host_name, MAX_PLAYER_NAME_LEN);
 }
 
 impl LanPacket {
@@ -142,6 +156,7 @@ impl LanPacket {
                 peers,
                 mod_sync_port,
                 host_manifest,
+                shared_save,
             } => {
                 *room_id = sanitize_text(room_id, 64);
                 *room_name = sanitize_text(room_name, MAX_ROOM_NAME_LEN);
@@ -152,6 +167,9 @@ impl LanPacket {
                     validate_port(p)?;
                 }
                 sanitize_manifest(host_manifest);
+                if let Some(offer) = shared_save {
+                    sanitize_shared_save_offer(offer);
+                }
                 for s in &mut mod_diff.missing_on_client {
                     *s = sanitize_text(s, 128);
                 }
@@ -176,6 +194,12 @@ impl LanPacket {
                     p.peer_id = sanitize_text(&p.peer_id, 64);
                     p.player_name = sanitize_text(&p.player_name, MAX_PLAYER_NAME_LEN);
                     p.addr = sanitize_text(&p.addr, 64);
+                }
+            }
+            LanPacket::SaveOfferSync { room_id, offer } => {
+                *room_id = sanitize_text(room_id, 64);
+                if let Some(o) = offer {
+                    sanitize_shared_save_offer(o);
                 }
             }
             LanPacket::Heartbeat { room_id, peer_id } | LanPacket::Leave { room_id, peer_id } => {

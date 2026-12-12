@@ -367,6 +367,197 @@ pub fn restore_save_snapshot(
     Ok(restored_files)
 }
 
+const SAVE_BUNDLE_MAGIC: &[u8; 8] = b"LMSV1\0\0\0";
+
+fn collect_bundle_entries(
+    base: &Path,
+    cur: &Path,
+    running_bytes: &mut u64,
+    out: &mut Vec<(String, Vec<u8>)>,
+) -> Result<(), String> {
+    let entries = fs::read_dir(cur).map_err(|e| format!("Ошибка чтения папки сохранения: {e}"))?;
+    for entry in entries.flatten() {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if ft.is_symlink() {
+            continue;
+        }
+        let p = entry.path();
+        if ft.is_dir() {
+            collect_bundle_entries(base, &p, running_bytes, out)?;
+        } else if ft.is_file() {
+            let rel = p
+                .strip_prefix(base)
+                .map_err(|e| format!("Ошибка относительного пути: {e}"))?
+                .to_string_lossy()
+                .replace('\\', "/");
+            let bytes = fs::read(&p).map_err(|e| format!("Ошибка чтения файла сохранения: {e}"))?;
+            *running_bytes = running_bytes.saturating_add(bytes.len() as u64);
+            if *running_bytes > MAX_SNAPSHOT_BYTES {
+                return Err("Размер архива мира превышает 100 MiB".to_string());
+            }
+            out.push((rel, bytes));
+        }
+    }
+    Ok(())
+}
+
+/// Packs a snapshot's `files/` folder into a single portable `LMSV1` `.lmsave` bundle.
+pub fn pack_snapshot_to_bundle(
+    snapshot_files_dir: &Path,
+    out_bundle_path: &Path,
+) -> Result<u64, String> {
+    let mut items = Vec::new();
+    let mut total_bytes = 0u64;
+    collect_bundle_entries(
+        snapshot_files_dir,
+        snapshot_files_dir,
+        &mut total_bytes,
+        &mut items,
+    )?;
+    if items.is_empty() {
+        return Err("В сохранении нет файлов для упаковки".to_string());
+    }
+
+    if let Some(parent) = out_bundle_path.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("Не удалось подготовить папку пакета: {e}"))?;
+    }
+
+    let mut buf = Vec::with_capacity(total_bytes as usize + items.len() * 32 + 16);
+    buf.extend_from_slice(SAVE_BUNDLE_MAGIC);
+    buf.extend_from_slice(&(items.len() as u32).to_le_bytes());
+
+    for (rel, data) in &items {
+        let rel_bytes = rel.as_bytes();
+        let rel_len = u16::try_from(rel_bytes.len())
+            .map_err(|_| "Слишком длинный путь файла внутри сохранения".to_string())?;
+        buf.extend_from_slice(&rel_len.to_le_bytes());
+        buf.extend_from_slice(rel_bytes);
+        buf.extend_from_slice(&(data.len() as u64).to_le_bytes());
+        buf.extend_from_slice(data);
+    }
+
+    fs::write(out_bundle_path, &buf)
+        .map_err(|e| format!("Не удалось записать пакет сохранения: {e}"))?;
+    Ok(buf.len() as u64)
+}
+
+fn validate_safe_rel_path(rel: &str) -> Result<PathBuf, String> {
+    if rel.is_empty() || rel.starts_with('/') || rel.starts_with('\\') || rel.contains(':') {
+        return Err("Недопустимый путь внутри пакета сохранения".to_string());
+    }
+    let mut clean = PathBuf::new();
+    for seg in rel.split(['/', '\\']) {
+        if seg.is_empty() || seg == "." || seg == ".." {
+            return Err("Небезопасный сегмент пути внутри пакета сохранения".to_string());
+        }
+        clean.push(seg);
+    }
+    Ok(clean)
+}
+
+/// Unpacks an `LMSV1` `.lmsave` bundle into `target_save_dir` after creating a local pre-overwrite backup.
+pub fn unpack_bundle_to_save_dir(
+    bundle_path: &Path,
+    target_save_dir: &Path,
+    game_dir: &Path,
+    data_root: &Path,
+    game_id: &str,
+) -> Result<usize, String> {
+    let valid_target = validate_save_dir_safe(target_save_dir, game_dir)?;
+    let raw = fs::read(bundle_path)
+        .map_err(|e| format!("Не удалось прочитать полученное сохранение: {e}"))?;
+    if raw.len() < 12 || &raw[0..8] != SAVE_BUNDLE_MAGIC {
+        return Err("Некорректный формат пакета сохранения (ожидается LMSV1)".to_string());
+    }
+
+    let count = u32::from_le_bytes(raw[8..12].try_into().unwrap()) as usize;
+    if count == 0 || count > 10_000 {
+        return Err("Недопустимое число файлов в пакете сохранения".to_string());
+    }
+
+    let mut pos = 12usize;
+    let mut running_bytes = 0u64;
+    let mut staged = Vec::with_capacity(count);
+    for _ in 0..count {
+        if pos + 2 > raw.len() {
+            return Err("Повреждён заголовок пути в LMSV1".to_string());
+        }
+        let rel_len = u16::from_le_bytes(raw[pos..pos + 2].try_into().unwrap()) as usize;
+        pos += 2;
+        if pos + rel_len + 8 > raw.len() {
+            return Err("Повреждена запись файла в LMSV1".to_string());
+        }
+        let rel_str = std::str::from_utf8(&raw[pos..pos + rel_len])
+            .map_err(|_| "Некорректная UTF-8 строка пути в LMSV1".to_string())?;
+        let clean_rel = validate_safe_rel_path(rel_str)?;
+        pos += rel_len;
+
+        let file_len = u64::from_le_bytes(raw[pos..pos + 8].try_into().unwrap());
+        pos += 8;
+        running_bytes = running_bytes.saturating_add(file_len);
+        if running_bytes > MAX_SNAPSHOT_BYTES || pos.saturating_add(file_len as usize) > raw.len() {
+            return Err("Превышен допустимый размер содержимого LMSV1".to_string());
+        }
+        let data = &raw[pos..pos + (file_len as usize)];
+        pos += file_len as usize;
+        staged.push((clean_rel, data));
+    }
+
+    if dir_contains_files(&valid_target) {
+        let _ = create_save_snapshot(
+            data_root,
+            game_id,
+            &valid_target,
+            game_dir,
+            "Перед принятием мира",
+        );
+    }
+
+    for (rel, data) in &staged {
+        let dst = valid_target.join(rel);
+        if let Some(parent) = dst.parent() {
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("Не удалось создать папку {}: {e}", parent.display()))?;
+        }
+        fs::write(&dst, data)
+            .map_err(|e| format!("Не удалось записать файл {}: {e}", dst.display()))?;
+    }
+    Ok(staged.len())
+}
+
+/// Automatically snapshots saves before game launch if the newest snapshot is older than 60s.
+pub fn auto_backup_before_launch(
+    data_root: &Path,
+    game_id: &str,
+    save_dir: &Path,
+    game_dir: &Path,
+) -> Result<Option<SaveSnapshotInfo>, String> {
+    if !dir_contains_files(save_dir) {
+        return Ok(None);
+    }
+    let now_secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let existing = list_save_snapshots(data_root, game_id);
+    if let Some(latest) = existing.first() {
+        if now_secs.saturating_sub(latest.created_epoch_secs) < 60 {
+            return Ok(None);
+        }
+    }
+    create_save_snapshot(
+        data_root,
+        game_id,
+        save_dir,
+        game_dir,
+        "Перед запуском игры",
+    )
+    .map(Some)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -410,6 +601,43 @@ mod tests {
         // Pre-rollback safety backup should now also exist
         let list = list_save_snapshots(&data_root, "g1");
         assert_eq!(list.len(), 2);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn packs_and_unpacks_lmsv1_save_bundle_and_rejects_traversal() {
+        let root = temp_root("lmsv1");
+        let data_root = root.join("data");
+        let game_dir = root.join("Game");
+        let src_save = root.join("HostSave");
+        let dst_save = root.join("ClientSave");
+        fs::create_dir_all(src_save.join("slot1")).unwrap();
+        fs::create_dir_all(&game_dir).unwrap();
+        fs::create_dir_all(&dst_save).unwrap();
+
+        fs::write(src_save.join("slot1").join("world.bin"), b"world-v2").unwrap();
+        fs::write(dst_save.join("old.bin"), b"client-old").unwrap();
+
+        let snap =
+            create_save_snapshot(&data_root, "g2", &src_save, &game_dir, "Для друга").unwrap();
+        let snap_files = snapshots_game_root(&data_root, "g2")
+            .join(&snap.id)
+            .join("files");
+        let bundle = root.join("share.lmsave");
+        let packed_sz = pack_snapshot_to_bundle(&snap_files, &bundle).unwrap();
+        assert!(packed_sz > 16);
+
+        let unpacked =
+            unpack_bundle_to_save_dir(&bundle, &dst_save, &game_dir, &data_root, "g2").unwrap();
+        assert_eq!(unpacked, 1);
+        assert_eq!(
+            fs::read(dst_save.join("slot1").join("world.bin")).unwrap(),
+            b"world-v2"
+        );
+        // Existing client save must have been backed up before overwrite
+        assert!(list_save_snapshots(&data_root, "g2").len() >= 2);
+        assert!(validate_safe_rel_path("../evil.dll").is_err());
 
         let _ = fs::remove_dir_all(&root);
     }

@@ -110,6 +110,8 @@ fn table_idx_size(rows: &[u32; 64], tid: usize) -> usize {
 struct ParsedCliMeta {
     sections: Vec<PeSection>,
     strings_off: usize,
+    us_off: Option<usize>,
+    us_size: usize,
     str_idx: usize,
     guid_idx: usize,
     blob_idx: usize,
@@ -153,9 +155,11 @@ fn parse_cli_meta(pe: &[u8]) -> Option<ParsedCliMeta> {
     let mut cur = flags_off + 4;
     let mut tilde_off = None;
     let mut strings_off = None;
+    let mut us_off = None;
+    let mut us_size = 0usize;
     for _ in 0..stream_count.min(16) {
         let rel_off = read_u32(pe, cur)? as usize;
-        let _size = read_u32(pe, cur + 4)? as usize;
+        let size = read_u32(pe, cur + 4)? as usize;
         let name_start = cur + 8;
         let name = read_cstr(pe, name_start, 32)?;
         let raw_name_bytes = name.len() + 1;
@@ -166,6 +170,9 @@ fn parse_cli_meta(pe: &[u8]) -> Option<ParsedCliMeta> {
             tilde_off = meta_off.checked_add(rel_off);
         } else if name == "#Strings" {
             strings_off = meta_off.checked_add(rel_off);
+        } else if name == "#US" {
+            us_off = meta_off.checked_add(rel_off);
+            us_size = size;
         }
     }
 
@@ -190,6 +197,8 @@ fn parse_cli_meta(pe: &[u8]) -> Option<ParsedCliMeta> {
     Some(ParsedCliMeta {
         sections,
         strings_off,
+        us_off,
+        us_size,
         str_idx,
         guid_idx,
         blob_idx,
@@ -560,13 +569,117 @@ fn try_prepare_dll_patch(
     Ok(Some((file_name.to_string(), dst, patch_count)))
 }
 
+fn decode_compressed_uint(buf: &[u8], pos: usize) -> Option<(usize, usize)> {
+    let b0 = *buf.get(pos)?;
+    if (b0 & 0x80) == 0 {
+        Some((b0 as usize, 1))
+    } else if (b0 & 0xC0) == 0x80 {
+        let b1 = *buf.get(pos + 1)?;
+        Some((((b0 & 0x3F) as usize) << 8 | (b1 as usize), 2))
+    } else if (b0 & 0xE0) == 0xC0 {
+        let b1 = *buf.get(pos + 1)?;
+        let b2 = *buf.get(pos + 2)?;
+        let b3 = *buf.get(pos + 3)?;
+        let val = (((b0 & 0x1F) as usize) << 24)
+            | ((b1 as usize) << 16)
+            | ((b2 as usize) << 8)
+            | (b3 as usize);
+        Some((val, 4))
+    } else {
+        None
+    }
+}
+
+/// Universally rewrites `Unity.Services.CloudSave.dll` `#US` endpoint URLs in memory
+/// to point at LocalMulti's loopback `LocalCloudSaveServer`, preserving exact PE layout.
+pub fn patch_unity_cloud_save_in_memory(
+    pe_bytes: &mut [u8],
+    local_base_url: &str,
+) -> Result<usize, String> {
+    if local_base_url.is_empty() || !local_base_url.is_ascii() {
+        return Err("Локальный URL CloudSave должен быть непустым ASCII".to_string());
+    }
+    let Some(meta) = parse_cli_meta(pe_bytes) else {
+        return Ok(0);
+    };
+    let Some(us_off) = meta.us_off else {
+        return Ok(0);
+    };
+    let us_end = us_off.saturating_add(meta.us_size).min(pe_bytes.len());
+    if us_end <= us_off + 1 {
+        return Ok(0);
+    }
+
+    let targets = [
+        "https://cloud-save.services.api.unity.com",
+        "https://cloud-save-stg.services.api.unity.com",
+    ];
+
+    let mut pos = us_off + 1;
+    let mut patched = 0usize;
+    while pos < us_end {
+        let Some((blob_len, len_bytes)) = decode_compressed_uint(pe_bytes, pos) else {
+            break;
+        };
+        if blob_len == 0 {
+            pos += len_bytes;
+            continue;
+        }
+        let payload_start = pos + len_bytes;
+        let payload_end = payload_start.saturating_add(blob_len);
+        if payload_end > us_end {
+            break;
+        }
+
+        if len_bytes == 1 && blob_len >= 2 {
+            let utf16_bytes = blob_len - (blob_len % 2);
+            let mut decoded = String::with_capacity(utf16_bytes / 2);
+            let mut valid_ascii = true;
+            for ch_bytes in pe_bytes[payload_start..payload_start + utf16_bytes]
+                .as_chunks::<2>()
+                .0
+            {
+                let code = u16::from_le_bytes([ch_bytes[0], ch_bytes[1]]);
+                if code > 127 {
+                    valid_ascii = false;
+                    break;
+                }
+                decoded.push(code as u8 as char);
+            }
+
+            if valid_ascii && targets.contains(&decoded.as_str()) {
+                let needed_blob = local_base_url.len() * 2 + 1;
+                if needed_blob <= blob_len && needed_blob <= 127 {
+                    pe_bytes[pos] = needed_blob as u8;
+                    let mut w = payload_start;
+                    for b in local_base_url.as_bytes() {
+                        pe_bytes[w] = *b;
+                        pe_bytes[w + 1] = 0;
+                        w += 2;
+                    }
+                    pe_bytes[w] = 0; // final #US UTF-16 marker byte
+                    for z in &mut pe_bytes[w + 1..payload_end] {
+                        *z = 0;
+                    }
+                    patched += 1;
+                }
+            }
+        }
+
+        pos = payload_end;
+    }
+
+    Ok(patched)
+}
+
 /// Reads managed assemblies in `game_dir` read-only and generates universal Zero-Overwrite
-/// offline cloud patches (`Unity.Services.Authentication.dll` and `Assembly-CSharp.dll`)
-/// strictly under `<data_root>/runtime/<game_id>/`.
+/// offline cloud patches (`Unity.Services.Authentication.dll`, `Unity.Services.CloudSave.dll`,
+/// and `Assembly-CSharp.dll`) strictly under `<data_root>/runtime/<game_id>/`.
 pub fn prepare_offline_cloud_patches(
     data_root: &Path,
     game_id: &str,
     game_dir: &Path,
+    cloud_save_base_url: Option<&str>,
 ) -> Result<Vec<(String, PathBuf, usize)>, String> {
     let Some(managed_dir) = locate_managed_dir_read_only(game_dir) else {
         return Ok(Vec::new());
@@ -581,6 +694,28 @@ pub fn prepare_offline_cloud_patches(
         patch_unity_services_auth_in_memory,
     )? {
         results.push(hit);
+    }
+
+    if let Some(base_url) = cloud_save_base_url {
+        let src_cs = managed_dir.join("Unity.Services.CloudSave.dll");
+        if src_cs.is_file()
+            && fs::symlink_metadata(&src_cs)
+                .map(|m| !m.file_type().is_symlink() && m.is_file())
+                .unwrap_or(false)
+        {
+            let mut bytes = fs::read(&src_cs)
+                .map_err(|e| format!("Не удалось прочитать {}: {e}", src_cs.display()))?;
+            let count = patch_unity_cloud_save_in_memory(&mut bytes, base_url)?;
+            if count > 0 {
+                fs::create_dir_all(&runtime_dir)
+                    .map_err(|e| format!("Не удалось создать runtime-папку для CloudSave: {e}"))?;
+                let dst = runtime_dir.join("Unity.Services.CloudSave.dll");
+                fs::write(&dst, &bytes).map_err(|e| {
+                    format!("Не удалось сохранить изолированный патч CloudSave: {e}")
+                })?;
+                results.push(("Unity.Services.CloudSave.dll".to_string(), dst, count));
+            }
+        }
     }
 
     if let Some(hit) = try_prepare_dll_patch(
@@ -649,5 +784,28 @@ mod tests {
             );
             assert_eq!(patched.len(), orig.len());
         }
+    }
+
+    #[test]
+    fn patches_unity_cloud_save_user_strings_read_only_if_present() {
+        let cs_path = Path::new(
+            r"C:\Program Files (x86)\Steam\steamapps\common\Love Locks\Managed\Unity.Services.CloudSave.dll",
+        );
+        if !cs_path.is_file() {
+            return;
+        }
+        let orig = fs::read(cs_path).unwrap();
+        let mut patched = orig.clone();
+        let local_url = "http://127.0.0.1:47901/g/12345678";
+        let count = patch_unity_cloud_save_in_memory(&mut patched, local_url).unwrap();
+        assert_eq!(count, 2);
+        assert_eq!(patched.len(), orig.len());
+
+        let utf16_needle: Vec<u8> = local_url.as_bytes().iter().flat_map(|&b| [b, 0]).collect();
+        let hits = patched
+            .windows(utf16_needle.len())
+            .filter(|w| *w == utf16_needle.as_slice())
+            .count();
+        assert_eq!(hits, 2);
     }
 }

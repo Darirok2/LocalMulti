@@ -151,6 +151,11 @@
     sgCopyInviteBtn: document.getElementById("sgCopyInviteBtn"),
     sgShareSaveBtn: document.getElementById("sgShareSaveBtn"),
     sgLeaveCloseBtn: document.getElementById("sgLeaveCloseBtn"),
+    sgReconnectBanner: document.getElementById("sgReconnectBanner"),
+    sgReconnectBannerText: document.getElementById("sgReconnectBannerText"),
+    sgSharedSaveBanner: document.getElementById("sgSharedSaveBanner"),
+    sgSharedSaveText: document.getElementById("sgSharedSaveText"),
+    sgAcceptSaveBtn: document.getElementById("sgAcceptSaveBtn"),
 
     sgPeersCard: document.getElementById("sgPeersCard"),
     sgPeersCount: document.getElementById("sgPeersCount"),
@@ -207,9 +212,15 @@
     activeRoomAddr: document.getElementById("activeRoomAddr"),
     copyAddrBtn: document.getElementById("copyAddrBtn"),
     copyInviteBtnPro: document.getElementById("copyInviteBtnPro"),
+    shareSaveBtnPro: document.getElementById("shareSaveBtnPro"),
     portholeExposeBtn: document.getElementById("portholeExposeBtn"),
     portholeStopBtn: document.getElementById("portholeStopBtn"),
     leaveOrCloseBtn: document.getElementById("leaveOrCloseBtn"),
+    reconnectBannerPro: document.getElementById("reconnectBannerPro"),
+    reconnectBannerTextPro: document.getElementById("reconnectBannerTextPro"),
+    sharedSaveBannerPro: document.getElementById("sharedSaveBannerPro"),
+    sharedSaveTextPro: document.getElementById("sharedSaveTextPro"),
+    acceptSaveBtnPro: document.getElementById("acceptSaveBtnPro"),
     portholeShareBanner: document.getElementById("portholeShareBanner"),
     portholeShareCodeText: document.getElementById("portholeShareCodeText"),
     copyPortholeCodeBtn: document.getElementById("copyPortholeCodeBtn"),
@@ -235,12 +246,14 @@
     diagBridgeDll: document.getElementById("diagBridgeDll"),
     diagSteamBridgeDir: document.getElementById("diagSteamBridgeDir"),
     diagEosBridgeDir: document.getElementById("diagEosBridgeDir"),
+    diagBepInExDir: document.getElementById("diagBepInExDir"),
     diagPortholePath: document.getElementById("diagPortholePath"),
     steamOverlayCheck: document.getElementById("steamOverlayCheck"),
     offlineCloudPatchCheck: document.getElementById("offlineCloudPatchCheck"),
     installSteamBridgeBtn: document.getElementById("installSteamBridgeBtn"),
     importSteamBridgeBtn: document.getElementById("importSteamBridgeBtn"),
     importEosBridgeBtn: document.getElementById("importEosBridgeBtn"),
+    importBepInExBtn: document.getElementById("importBepInExBtn"),
     openSteamBridgeBtn: document.getElementById("openSteamBridgeBtn"),
     openPortholeGuiBtn: document.getElementById("openPortholeGuiBtn"),
     pickPortholeBtn: document.getElementById("pickPortholeBtn"),
@@ -304,6 +317,7 @@
     setNetBridgeDll: document.getElementById("setNetBridgeDll"),
     setNetSteam: document.getElementById("setNetSteam"),
     setNetEos: document.getElementById("setNetEos"),
+    setNetBepInEx: document.getElementById("setNetBepInEx"),
     setNetPorthole: document.getElementById("setNetPorthole"),
     setOpenBridgesFolderBtn: document.getElementById("setOpenBridgesFolderBtn"),
     setOpenProModeBtn: document.getElementById("setOpenProModeBtn"),
@@ -1015,6 +1029,8 @@
     const session = state?.session;
     const isActive =
       session && (session.status === "hosting" || session.status === "joined");
+    const isReconnecting = session?.status === "reconnecting";
+    const isRoomVisible = Boolean(isActive || isReconnecting);
     const isModsOk =
       profile === "vanilla" ||
       !isActive ||
@@ -1024,7 +1040,11 @@
 
     el.sgStepRoom.classList.toggle("done", Boolean(isActive));
     el.sgStepRoom.classList.toggle("active", !isActive);
-    el.sgStepRoomText.textContent = isActive ? "1. Комната готова ✓" : "1. Создайте или войдите";
+    el.sgStepRoomText.textContent = isReconnecting
+      ? "1. Переподключение…"
+      : isActive
+        ? "1. Комната готова ✓"
+        : "1. Создайте или войдите";
 
     el.sgStepMods.classList.toggle("done", Boolean(isActive && isModsOk));
     el.sgStepMods.classList.toggle("active", Boolean(isActive && !isModsOk));
@@ -1033,16 +1053,35 @@
 
     el.sgStepPlay.classList.toggle("active", Boolean(isActive && isModsOk));
 
-    el.sgIdleCard.classList.toggle("hidden", Boolean(isActive));
-    el.sgActiveCard.classList.toggle("hidden", !isActive);
+    el.sgIdleCard.classList.toggle("hidden", isRoomVisible);
+    el.sgActiveCard.classList.toggle("hidden", !isRoomVisible);
     el.sgPeersCard.classList.toggle("hidden", !isActive);
 
-    if (!isActive) {
+    if (!isRoomVisible) {
+      if (el.sgReconnectBanner) el.sgReconnectBanner.classList.add("hidden");
+      if (el.sgSharedSaveBanner) el.sgSharedSaveBanner.classList.add("hidden");
       renderSimpleLanRooms(game);
       return;
     }
 
     el.sgActiveRoomName.textContent = `Комната: ${session.roomName || "Локальная"}`;
+    if (isReconnecting) {
+      el.sgActiveSubInfo.textContent = "Поиск хоста и восстановление связи…";
+      el.sgActiveRoleBadge.className = "badge badge-warn";
+      el.sgActiveRoleBadge.textContent = "Переподключение";
+      el.sgLeaveCloseBtn.textContent = "Отменить";
+      if (el.sgShareSaveBtn) el.sgShareSaveBtn.classList.add("hidden");
+      if (el.sgReconnectBanner) {
+        el.sgReconnectBanner.classList.remove("hidden");
+        el.sgReconnectBannerText.textContent =
+          session.errorMessage || "Потеряна связь с хостом — идёт авто-переподключение…";
+      }
+      if (el.sgSharedSaveBanner) el.sgSharedSaveBanner.classList.add("hidden");
+      if (el.sgSyncBanner) el.sgSyncBanner.classList.add("hidden");
+      return;
+    }
+
+    if (el.sgReconnectBanner) el.sgReconnectBanner.classList.add("hidden");
     const tunnelLabel =
       portholeStatus?.activeMode === "expose"
         ? "Туннель Porthole поднят · Авто-реконнект активен"
@@ -1058,8 +1097,20 @@
       (session.status === "hosting" ? "Хост" : "Участник") +
       ` · ${peers.length} / ${session.maxPlayers}`;
     el.sgLeaveCloseBtn.textContent = session.status === "hosting" ? "Закрыть" : "Выйти";
+    if (el.sgShareSaveBtn) {
+      el.sgShareSaveBtn.classList.toggle("hidden", session.status !== "hosting");
+    }
 
     refreshCurrentInviteCode(game);
+
+    if (el.sgSharedSaveBanner) {
+      if (session.status === "joined" && session.sharedSave) {
+        el.sgSharedSaveBanner.classList.remove("hidden");
+        el.sgSharedSaveText.textContent = `Хост поделился миром (${formatBytes(session.sharedSave.sizeBytes || 0)} · ${session.sharedSave.createdAtDisplay})`;
+      } else {
+        el.sgSharedSaveBanner.classList.add("hidden");
+      }
+    }
 
     // Sync banner inside Simple Mode
     if (session.status === "joined" && session.modDiff && !session.modDiff.isCompatible) {
@@ -1268,6 +1319,11 @@
           (bridgesStatus.eosBridgeDir || "") +
           (bridgesStatus.eosBridgePresent ? " (готов)" : " (не установлен)");
       }
+      if (el.diagBepInExDir) {
+        el.diagBepInExDir.textContent =
+          (bridgesStatus.bepinexLoaderDir || "") +
+          (bridgesStatus.bepinexLoaderPresent ? " (готов)" : " (не установлен)");
+      }
       if (el.installSteamBridgeBtn && !el.installSteamBridgeBtn.disabled) {
         el.installSteamBridgeBtn.textContent = bridgesStatus.steamBridgePresent
           ? "Обновить Steam"
@@ -1284,15 +1340,20 @@
     const session = state?.session;
     if (!session) return;
 
-    if (session.errorMessage) {
+    const isActive = session.status === "hosting" || session.status === "joined";
+    const isReconnecting = session.status === "reconnecting";
+    const isRoomVisible = isActive || isReconnecting;
+
+    if (session.errorMessage && !isReconnecting) {
       showError(session.errorMessage);
     }
 
-    const isActive = session.status === "hosting" || session.status === "joined";
-    el.sessionIdleView.classList.toggle("hidden", isActive);
-    el.sessionActiveView.classList.toggle("hidden", !isActive);
+    el.sessionIdleView.classList.toggle("hidden", isRoomVisible);
+    el.sessionActiveView.classList.toggle("hidden", !isRoomVisible);
 
-    if (!isActive) {
+    if (!isRoomVisible) {
+      if (el.reconnectBannerPro) el.reconnectBannerPro.classList.add("hidden");
+      if (el.sharedSaveBannerPro) el.sharedSaveBannerPro.classList.add("hidden");
       el.hostRoomBtn.textContent =
         session.status === "joining" ? "Подключение…" : "Создать комнату";
       renderDiscoveredRooms(game);
@@ -1301,6 +1362,32 @@
 
     el.activeRoomName.textContent = session.roomName || "Комната";
     el.activeRoomAddr.textContent = resolveDirectAddrForInvite(session) || "";
+
+    if (isReconnecting) {
+      el.activeRoleBadge.className = "badge badge-warn";
+      el.activeRoleBadge.textContent = "Переподключение";
+      el.leaveOrCloseBtn.textContent = "Отменить переподключение";
+      if (el.copyInviteBtnPro) el.copyInviteBtnPro.classList.add("hidden");
+      if (el.shareSaveBtnPro) el.shareSaveBtnPro.classList.add("hidden");
+      el.portholeExposeBtn.classList.add("hidden");
+      el.portholeStopBtn.classList.add("hidden");
+      el.portholeShareBanner.classList.add("hidden");
+      el.modDiffBanner.classList.add("hidden");
+      el.syncModsBtn.classList.add("hidden");
+      if (el.sharedSaveBannerPro) el.sharedSaveBannerPro.classList.add("hidden");
+      if (el.reconnectBannerPro) {
+        el.reconnectBannerPro.classList.remove("hidden");
+        el.reconnectBannerTextPro.textContent =
+          session.errorMessage || "Потеряна связь с хостом — идёт переподключение…";
+      }
+      el.peersCount.textContent = `0/${session.maxPlayers}`;
+      while (el.peersTableBody.firstChild) {
+        el.peersTableBody.removeChild(el.peersTableBody.firstChild);
+      }
+      return;
+    }
+
+    if (el.reconnectBannerPro) el.reconnectBannerPro.classList.add("hidden");
 
     el.activeRoleBadge.className =
       "badge " + (session.status === "hosting" ? "badge-ok" : "badge-warn");
@@ -1311,6 +1398,9 @@
     const hasActiveTunnel = Boolean(portholeStatus?.activeMode);
     if (el.copyInviteBtnPro) {
       el.copyInviteBtnPro.classList.remove("hidden");
+    }
+    if (el.shareSaveBtnPro) {
+      el.shareSaveBtnPro.classList.toggle("hidden", session.status !== "hosting");
     }
     el.portholeExposeBtn.classList.toggle(
       "hidden",
@@ -1323,6 +1413,15 @@
       el.portholeShareBanner.classList.remove("hidden");
     } else {
       el.portholeShareBanner.classList.add("hidden");
+    }
+
+    if (el.sharedSaveBannerPro) {
+      if (session.status === "joined" && session.sharedSave) {
+        el.sharedSaveBannerPro.classList.remove("hidden");
+        el.sharedSaveTextPro.textContent = `Хост поделился миром (${formatBytes(session.sharedSave.sizeBytes || 0)} · ${session.sharedSave.createdAtDisplay})`;
+      } else {
+        el.sharedSaveBannerPro.classList.add("hidden");
+      }
     }
 
     if (session.status === "joined" && session.modDiff) {
@@ -1540,6 +1639,11 @@
       el.setNetBridgeDll.textContent = bridgesStatus.bridgeDllReady ? "Готов" : "Не найден";
       el.setNetSteam.textContent = bridgesStatus.steamBridgePresent ? "Готов" : "Не установлен";
       el.setNetEos.textContent = bridgesStatus.eosBridgePresent ? "Готов" : "Не установлен";
+      if (el.setNetBepInEx) {
+        el.setNetBepInEx.textContent = bridgesStatus.bepinexLoaderPresent
+          ? "Готов"
+          : "Не установлен";
+      }
     }
     el.setNetPorthole.textContent = portholeStatus?.available ? "Готов" : "Не найден";
   }
@@ -1966,24 +2070,77 @@
       }
     });
 
-    el.sgShareSaveBtn.addEventListener("click", async () => {
+    const shareWorldSaveNow = async (btn) => {
       const game = getSelectedGame();
       if (!game) return;
       showError("");
+      showInfo("");
+      const origLabel = btn ? btn.textContent : "";
+      if (btn) {
+        btn.disabled = true;
+        btn.textContent = "Отправка…";
+      }
       try {
-        if (currentSaveStatus?.detectedSaveDir) {
-          currentSaveStatus = await invoke("create_save_snapshot", {
-            gameId: game.id,
-            note: "Перед передачей другу",
-          });
-          renderSimpleSaveBlock();
+        const res = await invoke("share_world_save", { gameId: game.id });
+        if (res?.mode === "p2p") {
+          if (res.state) {
+            state = res.state;
+            renderAll();
+          }
+          await refreshSaveStatus(game.id);
+          const msg = `Мир отправлен участникам комнаты по P2P (${formatBytes(res.bundleSize || 0)})`;
+          showInfo(msg);
+          appendLog(msg);
+        } else {
+          await refreshSaveStatus(game.id);
+          showInfo("Открыта папка сохранённых бэкапов — отправьте последнюю папку/файлы другу");
         }
-        await invoke("open_save_snapshots_dir", { gameId: game.id });
-        showInfo("Открыта папка сохранённых бэкапов — отправьте последнюю папку/файлы другу");
       } catch (err) {
         showError(String(err));
+      } finally {
+        if (btn) {
+          btn.disabled = false;
+          btn.textContent = origLabel;
+        }
       }
-    });
+    };
+
+    const acceptWorldSaveNow = async (btn) => {
+      const game = getSelectedGame();
+      if (!game) return;
+      showError("");
+      showInfo("");
+      const origLabel = btn ? btn.textContent : "";
+      if (btn) {
+        btn.disabled = true;
+        btn.textContent = "Загрузка…";
+      }
+      try {
+        const count = await invoke("accept_shared_save", { gameId: game.id });
+        await refreshSaveStatus(game.id);
+        const msg = `Мир принят (файлов: ${count}; старое сохранение оставлено в резерве)`;
+        showInfo(msg);
+        appendLog(msg);
+      } catch (err) {
+        showError(String(err));
+      } finally {
+        if (btn) {
+          btn.disabled = false;
+          btn.textContent = origLabel;
+        }
+      }
+    };
+
+    el.sgShareSaveBtn.addEventListener("click", () => shareWorldSaveNow(el.sgShareSaveBtn));
+    if (el.shareSaveBtnPro) {
+      el.shareSaveBtnPro.addEventListener("click", () => shareWorldSaveNow(el.shareSaveBtnPro));
+    }
+    if (el.sgAcceptSaveBtn) {
+      el.sgAcceptSaveBtn.addEventListener("click", () => acceptWorldSaveNow(el.sgAcceptSaveBtn));
+    }
+    if (el.acceptSaveBtnPro) {
+      el.acceptSaveBtnPro.addEventListener("click", () => acceptWorldSaveNow(el.acceptSaveBtnPro));
+    }
 
     el.sgHostBtn.addEventListener("click", async () => {
       const game = getSelectedGame();
@@ -2263,7 +2420,30 @@
           showError(String(err));
         } finally {
           el.importEosBridgeBtn.disabled = false;
-          el.importEosBridgeBtn.textContent = "Импорт EOS";
+          el.importEosBridgeBtn.textContent = "EOS (.7z)";
+        }
+      });
+    }
+
+    if (el.importBepInExBtn) {
+      el.importBepInExBtn.addEventListener("click", async () => {
+        showError("");
+        try {
+          const filePath = await invoke("pick_bridge_file");
+          if (!filePath) return;
+          el.importBepInExBtn.disabled = true;
+          el.importBepInExBtn.textContent = "Импорт…";
+          const res = await invoke("import_bepinex_loader", { filePath });
+          bridgesStatus = await invoke("get_bridges_status");
+          const msg = `BepInEx лоадер установлен (${res.variant}): ${res.preloaderDll}`;
+          showInfo(msg);
+          appendLog(msg);
+          renderAll();
+        } catch (err) {
+          showError(String(err));
+        } finally {
+          el.importBepInExBtn.disabled = false;
+          el.importBepInExBtn.textContent = "BepInEx";
         }
       });
     }

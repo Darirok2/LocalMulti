@@ -64,6 +64,12 @@ pub enum IpcCommand {
         game_id: String,
     },
     LeaveRoom,
+    #[serde(rename_all = "camelCase")]
+    PublishSharedSave {
+        bundle_path: String,
+        created_at_display: String,
+    },
+    DownloadSharedSave,
     RefreshDiscovery,
     Shutdown,
 }
@@ -99,6 +105,7 @@ impl IpcResponse {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "type", rename_all = "camelCase")]
+#[allow(clippy::large_enum_variant)]
 pub enum IpcPayload {
     Pong {
         version: u16,

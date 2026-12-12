@@ -332,6 +332,28 @@ fn handle_command(
                 false,
             )
         }
+        IpcCommand::PublishSharedSave {
+            bundle_path,
+            created_at_display,
+        } => match manager.publish_shared_save(&bundle_path, &created_at_display) {
+            Ok(()) => (
+                IpcResponse::success(
+                    id,
+                    Some(IpcPayload::State {
+                        state: manager.snapshot(),
+                    }),
+                ),
+                false,
+            ),
+            Err(e) => (IpcResponse::failure(id, e), false),
+        },
+        IpcCommand::DownloadSharedSave => match manager.download_shared_save() {
+            Ok(path) => (
+                IpcResponse::success(id, Some(IpcPayload::PathValue { path })),
+                false,
+            ),
+            Err(e) => (IpcResponse::failure(id, e), false),
+        },
         IpcCommand::RefreshDiscovery => {
             manager.refresh_discovery();
             (

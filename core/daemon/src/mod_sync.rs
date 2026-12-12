@@ -9,12 +9,13 @@ use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-const MAX_SYNC_FILE_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_SYNC_FILE_BYTES: u64 = 100 * 1024 * 1024;
 const SYNC_IO_TIMEOUT: Duration = Duration::from_secs(10);
+pub const SHARED_SAVE_SYNC_KEY: &str = "__localmulti_shared_save__.lmsave";
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -87,6 +88,7 @@ pub fn import_mod_file(
 pub struct ModSyncServer {
     port: u16,
     stop: Arc<AtomicBool>,
+    allowlist: Arc<RwLock<HashMap<String, PathBuf>>>,
     handle: Option<JoinHandle<()>>,
 }
 
@@ -104,13 +106,14 @@ impl ModSyncServer {
 
         let stop = Arc::new(AtomicBool::new(false));
         let stop_flag = Arc::clone(&stop);
-        let shared_map = Arc::new(allowlist);
+        let shared_map = Arc::new(RwLock::new(allowlist));
+        let reader_map = Arc::clone(&shared_map);
 
         let handle = std::thread::spawn(move || {
             while !stop_flag.load(Ordering::Relaxed) {
                 match listener.accept() {
                     Ok((stream, _)) => {
-                        let map = Arc::clone(&shared_map);
+                        let map = Arc::clone(&reader_map);
                         std::thread::spawn(move || {
                             handle_sync_client(stream, &map);
                         });
@@ -126,8 +129,21 @@ impl ModSyncServer {
         Ok(Self {
             port,
             stop,
+            allowlist: shared_map,
             handle: Some(handle),
         })
+    }
+
+    pub fn register_file(&self, key: String, path: PathBuf) {
+        if let Ok(mut guard) = self.allowlist.write() {
+            guard.insert(key.to_ascii_lowercase(), path);
+        }
+    }
+
+    pub fn unregister_file(&self, key: &str) {
+        if let Ok(mut guard) = self.allowlist.write() {
+            guard.remove(&key.to_ascii_lowercase());
+        }
     }
 
     pub fn port(&self) -> u16 {
@@ -161,7 +177,7 @@ fn send_sync_error(stream: &mut TcpStream, msg: &str) {
     }
 }
 
-fn handle_sync_client(mut stream: TcpStream, allowlist: &HashMap<String, PathBuf>) {
+fn handle_sync_client(mut stream: TcpStream, allowlist: &Arc<RwLock<HashMap<String, PathBuf>>>) {
     let _ = stream.set_nonblocking(false);
     let _ = stream.set_read_timeout(Some(SYNC_IO_TIMEOUT));
     let _ = stream.set_write_timeout(Some(SYNC_IO_TIMEOUT));
@@ -181,12 +197,21 @@ fn handle_sync_client(mut stream: TcpStream, allowlist: &HashMap<String, PathBuf
     };
 
     let key = req.relative_path.to_ascii_lowercase();
-    let Some(file_path) = allowlist.get(&key) else {
-        send_sync_error(&mut stream, "Файл отсутствует в разрешённом списке хоста");
-        return;
+    let file_path = {
+        let Ok(guard) = allowlist.read() else {
+            send_sync_error(&mut stream, "Внутренняя ошибка списка файлов");
+            return;
+        };
+        match guard.get(&key).cloned() {
+            Some(p) => p,
+            None => {
+                send_sync_error(&mut stream, "Файл отсутствует в разрешённом списке хоста");
+                return;
+            }
+        }
     };
 
-    let Ok(meta) = fs::symlink_metadata(file_path) else {
+    let Ok(meta) = fs::symlink_metadata(&file_path) else {
         send_sync_error(&mut stream, "Файл не найден на диске хоста");
         return;
     };
@@ -252,6 +277,96 @@ pub fn build_host_allowlist(
     map
 }
 
+fn fetch_verified_file(
+    addr: &SocketAddr,
+    request_key: &str,
+    display_name: &str,
+    expected_sha256: &str,
+    canonical_dest: &Path,
+    dest_file_name: &str,
+) -> Result<PathBuf, String> {
+    let dest_path = resolve_safe_child(canonical_dest, dest_file_name)?;
+    let mut stream = TcpStream::connect_timeout(addr, Duration::from_secs(5))
+        .map_err(|e| format!("Не удалось подключиться к каналу передачи хоста ({addr}): {e}"))?;
+    let _ = stream.set_read_timeout(Some(SYNC_IO_TIMEOUT));
+    let _ = stream.set_write_timeout(Some(SYNC_IO_TIMEOUT));
+
+    let req = serde_json::to_string(&ModSyncRequest {
+        relative_path: request_key.to_string(),
+    })
+    .map_err(|e| format!("Ошибка сериализации запроса: {e}"))?;
+    writeln!(stream, "{req}").map_err(|e| format!("Ошибка отправки запроса файла: {e}"))?;
+    stream
+        .flush()
+        .map_err(|e| format!("Ошибка flush запроса файла: {e}"))?;
+
+    let mut reader = BufReader::new(stream);
+    let mut hdr_line = String::new();
+    reader
+        .read_line(&mut hdr_line)
+        .map_err(|e| format!("Ошибка чтения ответа хоста: {e}"))?;
+    let hdr: ModSyncHeader = serde_json::from_str(hdr_line.trim())
+        .map_err(|e| format!("Некорректный заголовок ответа хоста: {e}"))?;
+
+    if !hdr.ok {
+        return Err(hdr
+            .error
+            .unwrap_or_else(|| format!("Хост отказал в передаче {display_name}")));
+    }
+
+    let size = hdr
+        .size
+        .ok_or_else(|| "Хост не указал размер файла".to_string())?;
+    if size > MAX_SYNC_FILE_BYTES {
+        return Err(format!("Файл {display_name} превышает лимит 100 MiB"));
+    }
+
+    let mut bytes = vec![0u8; size as usize];
+    reader
+        .read_exact(&mut bytes)
+        .map_err(|e| format!("Ошибка скачивания {display_name}: {e}"))?;
+
+    let mut hasher = Sha256::new();
+    hasher.update(&bytes);
+    let actual_sha = hex_encode(&hasher.finalize());
+    if actual_sha != expected_sha256 {
+        return Err(format!(
+            "Контрольная сумма SHA-256 файла {display_name} не совпала с манифестом хоста"
+        ));
+    }
+
+    atomic_write_file(canonical_dest, dest_file_name, &bytes)?;
+    Ok(dest_path)
+}
+
+/// Downloads a single file from the host's sync server and verifies its SHA-256 hash.
+pub fn download_single_file(
+    host_ip: &str,
+    mod_sync_port: u16,
+    key: &str,
+    expected_sha256: &str,
+    dest_dir: &Path,
+    dest_file_name: &str,
+) -> Result<PathBuf, String> {
+    let parsed_ip: Ipv4Addr = host_ip
+        .trim()
+        .parse()
+        .map_err(|_| format!("Некорректный IP хоста: {host_ip}"))?;
+    let addr = SocketAddr::V4(SocketAddrV4::new(parsed_ip, mod_sync_port));
+    fs::create_dir_all(dest_dir)
+        .map_err(|e| format!("Не удалось создать папку {}: {e}", dest_dir.display()))?;
+    let canonical_dest =
+        fs::canonicalize(dest_dir).map_err(|e| format!("Ошибка канонизации папки: {e}"))?;
+    fetch_verified_file(
+        &addr,
+        key,
+        dest_file_name,
+        expected_sha256,
+        &canonical_dest,
+        dest_file_name,
+    )
+}
+
 pub fn sync_missing_mods(
     host_ip: &str,
     mod_sync_port: u16,
@@ -298,58 +413,14 @@ pub fn sync_missing_mods(
 
     let mut synced = Vec::new();
     for entry in targets {
-        let _ = resolve_safe_child(&canonical_dest, &entry.name)?;
-        let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(5))
-            .map_err(|e| format!("Не удалось подключиться к серверу модов хоста ({addr}): {e}"))?;
-        let _ = stream.set_read_timeout(Some(SYNC_IO_TIMEOUT));
-        let _ = stream.set_write_timeout(Some(SYNC_IO_TIMEOUT));
-
-        let req = serde_json::to_string(&ModSyncRequest {
-            relative_path: entry.relative_path.clone(),
-        })
-        .map_err(|e| format!("Ошибка сериализации запроса: {e}"))?;
-        writeln!(stream, "{req}").map_err(|e| format!("Ошибка отправки запроса мода: {e}"))?;
-        stream
-            .flush()
-            .map_err(|e| format!("Ошибка flush запроса мода: {e}"))?;
-
-        let mut reader = BufReader::new(stream);
-        let mut hdr_line = String::new();
-        reader
-            .read_line(&mut hdr_line)
-            .map_err(|e| format!("Ошибка чтения ответа хоста: {e}"))?;
-        let hdr: ModSyncHeader = serde_json::from_str(hdr_line.trim())
-            .map_err(|e| format!("Некорректный заголовок ответа хоста: {e}"))?;
-
-        if !hdr.ok {
-            return Err(hdr
-                .error
-                .unwrap_or_else(|| format!("Хост отказал в передаче {}", entry.name)));
-        }
-
-        let size = hdr
-            .size
-            .ok_or_else(|| "Хост не указал размер файла".to_string())?;
-        if size > MAX_SYNC_FILE_BYTES {
-            return Err(format!("Файл {} превышает лимит 64 MiB", entry.name));
-        }
-
-        let mut bytes = vec![0u8; size as usize];
-        reader
-            .read_exact(&mut bytes)
-            .map_err(|e| format!("Ошибка скачивания {}: {e}", entry.name))?;
-
-        let mut hasher = Sha256::new();
-        hasher.update(&bytes);
-        let actual_sha = hex_encode(&hasher.finalize());
-        if actual_sha != entry.sha256 {
-            return Err(format!(
-                "Контрольная сумма SHA-256 файла {} не совпала с манифестом хоста",
-                entry.name
-            ));
-        }
-
-        atomic_write_file(&canonical_dest, &entry.name, &bytes)?;
+        fetch_verified_file(
+            &addr,
+            &entry.relative_path,
+            &entry.name,
+            &entry.sha256,
+            &canonical_dest,
+            &entry.name,
+        )?;
         synced.push(entry.name.clone());
     }
 

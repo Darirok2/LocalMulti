@@ -253,6 +253,15 @@
                 <span id="sgActiveRoleBadge" class="badge badge-ok">Хост</span>
               </div>
 
+              <div id="sgReconnectBanner" class="alert alert-warn hidden">
+                <span id="sgReconnectBannerText"></span>
+              </div>
+
+              <div id="sgSharedSaveBanner" class="alert alert-ok hidden">
+                <span id="sgSharedSaveText"></span>
+                <button id="sgAcceptSaveBtn" class="btn btn-primary btn-sm" type="button">Принять мир</button>
+              </div>
+
               <div class="invite-main-row">
                 <div class="invite-code-wrap">
                   <div class="invite-label">Код-приглашение для друга</div>
@@ -426,10 +435,20 @@
 
               <div class="active-room-actions">
                 <button id="copyInviteBtnPro" class="btn btn-primary hidden" type="button">Код LM-…</button>
+                <button id="shareSaveBtnPro" class="btn btn-secondary hidden" type="button">Передать мир</button>
                 <button id="portholeExposeBtn" class="btn btn-secondary hidden" type="button">Поделиться через Porthole</button>
                 <button id="portholeStopBtn" class="btn btn-secondary hidden" type="button">Закрыть туннель</button>
                 <button id="leaveOrCloseBtn" class="btn btn-danger-outline" type="button">Закрыть комнату</button>
               </div>
+            </div>
+
+            <div id="reconnectBannerPro" class="alert alert-warn hidden">
+              <span id="reconnectBannerTextPro"></span>
+            </div>
+
+            <div id="sharedSaveBannerPro" class="alert alert-ok hidden">
+              <span id="sharedSaveTextPro"></span>
+              <button id="acceptSaveBtnPro" class="btn btn-primary btn-sm" type="button">Принять мир</button>
             </div>
 
             <div id="portholeShareBanner" class="alert alert-ok hidden">
@@ -516,16 +535,20 @@
               </div>
               <div class="kv-list">
                 <div class="kv-row">
-                  <span class="muted">Модуль моста (localmulti_bridge.dll)</span>
+                  <span class="muted">Модуль моста</span>
                   <span id="diagBridgeDll" class="mono"></span>
                 </div>
                 <div class="kv-row">
-                  <span class="muted">Папка внешнего Steam-моста</span>
+                  <span class="muted">Steam-мост</span>
                   <span id="diagSteamBridgeDir" class="mono"></span>
                 </div>
                 <div class="kv-row">
-                  <span class="muted">EOS LAN-мост (Epic Online Services)</span>
+                  <span class="muted">EOS LAN-мост</span>
                   <span id="diagEosBridgeDir" class="mono"></span>
+                </div>
+                <div class="kv-row">
+                  <span class="muted">BepInEx (Zero-Overwrite)</span>
+                  <span id="diagBepInExDir" class="mono"></span>
                 </div>
                 <div class="kv-row">
                   <span class="muted">Porthole CLI</span>
@@ -548,8 +571,9 @@
               </div>
               <div class="btn-row diag-actions">
                 <button id="installSteamBridgeBtn" class="btn btn-primary btn-sm" type="button">Авто Steam</button>
-                <button id="importSteamBridgeBtn" class="btn btn-secondary btn-sm" type="button">Импорт Steam</button>
-                <button id="importEosBridgeBtn" class="btn btn-secondary btn-sm" type="button">Импорт EOS</button>
+                <button id="importSteamBridgeBtn" class="btn btn-secondary btn-sm" type="button">Steam (.7z)</button>
+                <button id="importEosBridgeBtn" class="btn btn-secondary btn-sm" type="button">EOS (.7z)</button>
+                <button id="importBepInExBtn" class="btn btn-secondary btn-sm" type="button">BepInEx</button>
                 <button id="openPortholeGuiBtn" class="btn btn-secondary btn-sm" type="button">Porthole</button>
                 <button id="pickPortholeBtn" class="btn btn-secondary btn-sm" type="button">Путь CLI</button>
               </div>
@@ -793,6 +817,7 @@
                 <div class="kv-row"><span class="muted">Инжектор (localmulti_bridge.dll)</span><span id="setNetBridgeDll" class="mono">—</span></div>
                 <div class="kv-row"><span class="muted">Steam LAN-мост (gbe_fork)</span><span id="setNetSteam" class="mono">—</span></div>
                 <div class="kv-row"><span class="muted">EOS LAN-мост (Nemirtingas)</span><span id="setNetEos" class="mono">—</span></div>
+                <div class="kv-row"><span class="muted">Zero-Overwrite BepInEx</span><span id="setNetBepInEx" class="mono">—</span></div>
                 <div class="kv-row"><span class="muted">Porthole CLI</span><span id="setNetPorthole" class="mono">—</span></div>
               </div>
               <div class="btn-row">

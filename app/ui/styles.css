@@ -947,11 +947,38 @@ select:focus {
 
 .diag-actions {
   gap: 6px;
+  margin-top: 10px;
 }
 
 .diag-actions .btn-sm {
   padding: 0 9px;
   font-size: 11.5px;
+}
+
+#tabDiag .kv-list {
+  gap: 5px;
+}
+
+#tabDiag .kv-row {
+  padding-bottom: 5px;
+  font-size: 12px;
+  align-items: center;
+}
+
+#tabDiag .kv-row > .muted {
+  flex: 0 0 auto;
+  white-space: nowrap;
+}
+
+#tabDiag .kv-row > span:last-child {
+  max-width: 76%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+#tabDiag .kv-row > .mono {
+  font-size: 11px;
 }
 
 .alert {

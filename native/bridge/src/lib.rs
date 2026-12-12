@@ -163,6 +163,21 @@ pub fn parse_file_redirects(raw: &str) -> Vec<(String, String)> {
     out
 }
 
+pub fn parse_native_mods_list(raw: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for item in raw.split(';') {
+        let trimmed = item.trim();
+        if !trimmed.is_empty()
+            && !out
+                .iter()
+                .any(|existing: &String| existing.eq_ignore_ascii_case(trimmed))
+        {
+            out.push(trimmed.to_string());
+        }
+    }
+    out
+}
+
 pub fn match_file_redirect_name(path_str: &str, target_filename_lower: &str) -> bool {
     let file_name = Path::new(path_str)
         .file_name()
@@ -945,6 +960,47 @@ pub unsafe extern "system" fn localmulti_bridge_init(_param: *mut c_void) -> u32
     }
 
     patch_all_loaded_modules();
+
+    if let Ok(loader_dll) = std::env::var("LOCALMULTI_LOADER_DLL") {
+        let p = Path::new(&loader_dll);
+        if p.is_file()
+            && fs::symlink_metadata(p)
+                .map(|m| !m.file_type().is_symlink())
+                .unwrap_or(false)
+        {
+            log_bridge(&format!(
+                "Loading isolated Zero-Overwrite mod loader: {loader_dll}"
+            ));
+            let w = to_utf16_nul(&loader_dll);
+            let hmod = LoadLibraryExW(w.as_ptr(), 0, LOAD_WITH_ALTERED_SEARCH_PATH);
+            if hmod == 0 {
+                log_bridge(&format!("Failed to load isolated mod loader: {loader_dll}"));
+            } else {
+                patch_newly_loaded_module(hmod);
+            }
+        }
+    }
+
+    if let Ok(native_mods) = std::env::var("LOCALMULTI_NATIVE_MODS") {
+        for mod_path in parse_native_mods_list(&native_mods) {
+            let p = Path::new(&mod_path);
+            if p.is_file()
+                && fs::symlink_metadata(p)
+                    .map(|m| !m.file_type().is_symlink())
+                    .unwrap_or(false)
+            {
+                log_bridge(&format!("Loading Zero-Overwrite native mod: {mod_path}"));
+                let w = to_utf16_nul(&mod_path);
+                let hmod = LoadLibraryExW(w.as_ptr(), 0, LOAD_WITH_ALTERED_SEARCH_PATH);
+                if hmod == 0 {
+                    log_bridge(&format!("Failed to load native mod: {mod_path}"));
+                } else {
+                    patch_newly_loaded_module(hmod);
+                }
+            }
+        }
+    }
+
     0
 }
 
@@ -1009,5 +1065,14 @@ mod tests {
             r"Love Locks_Data\Managed\UnityEngine.dll",
             "assembly-csharp.dll"
         ));
+    }
+
+    #[test]
+    fn parses_native_mods_list_safely() {
+        let list =
+            parse_native_mods_list(r"C:\Data\ModA.dll; ; C:\Data\ModB.asi; c:\data\moda.dll");
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[0], r"C:\Data\ModA.dll");
+        assert_eq!(list[1], r"C:\Data\ModB.asi");
     }
 }

@@ -224,6 +224,16 @@ pub struct RoomSummary {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
+pub struct SharedSaveOffer {
+    pub file_name: String,
+    pub sha256: String,
+    pub size_bytes: u64,
+    pub created_at_display: String,
+    pub host_name: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
 pub struct SessionStateSnapshot {
     pub status: String,
     pub room_id: Option<String>,
@@ -240,6 +250,8 @@ pub struct SessionStateSnapshot {
     pub mod_sync_port: Option<u16>,
     #[serde(default)]
     pub host_manifest: Option<ModManifest>,
+    #[serde(default)]
+    pub shared_save: Option<SharedSaveOffer>,
 }
 
 impl Default for SessionStateSnapshot {
@@ -258,6 +270,7 @@ impl Default for SessionStateSnapshot {
             error_message: None,
             mod_sync_port: None,
             host_manifest: None,
+            shared_save: None,
         }
     }
 }

@@ -1,8 +1,10 @@
+mod cloud_save_server;
 mod daemon_client;
 mod eos_bridge;
 mod http_client;
 mod injector;
 mod invite;
+mod mod_loader;
 mod network;
 mod porthole;
 mod save_manager;
@@ -36,6 +38,7 @@ struct AppState {
     porthole: PortholeManager,
     settings_lock: Mutex<settings::UiSettings>,
     minimize_to_tray: Arc<AtomicBool>,
+    cloud_save_server: Mutex<Option<cloud_save_server::LocalCloudSaveServer>>,
 }
 
 #[derive(Debug, Serialize)]
@@ -81,6 +84,8 @@ struct BridgesStatus {
     steam_bridge_present: bool,
     eos_bridge_dir: String,
     eos_bridge_present: bool,
+    bepinex_loader_dir: String,
+    bepinex_loader_present: bool,
 }
 
 fn expect_state(payload: Option<IpcPayload>) -> Result<DaemonStateSnapshot, String> {
@@ -139,6 +144,7 @@ fn compute_bridges_status() -> BridgesStatus {
     let steam_dll = steam_dir.join("steam_api64.dll");
     let eos_dir = root.join("eos");
     let eos_dll = eos_dir.join("EOSSDK-Win64-Shipping.dll");
+    let bepinex_dir = local_data_root().join("loaders").join("bepinex");
     BridgesStatus {
         bridge_dll_ready: bridge_dll.is_some(),
         bridge_dll_path: bridge_dll.map(|p| p.to_string_lossy().to_string()),
@@ -146,6 +152,8 @@ fn compute_bridges_status() -> BridgesStatus {
         steam_bridge_present: steam_dll.is_file(),
         eos_bridge_dir: eos_dir.to_string_lossy().to_string(),
         eos_bridge_present: eos_dll.is_file(),
+        bepinex_loader_dir: bepinex_dir.to_string_lossy().to_string(),
+        bepinex_loader_present: mod_loader::is_bepinex_loader_present(&local_data_root()),
     }
 }
 
@@ -844,6 +852,102 @@ fn open_save_snapshots_dir(game_id: String) -> Result<(), String> {
     open_folder_in_explorer(root.to_string_lossy().to_string())
 }
 
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ShareWorldSaveResponse {
+    mode: String,
+    bundle_size: u64,
+    snapshots_root: String,
+    state: Option<DaemonStateSnapshot>,
+}
+
+#[tauri::command]
+fn share_world_save(
+    app: State<'_, AppState>,
+    game_id: String,
+) -> Result<ShareWorldSaveResponse, String> {
+    let (game, detected, _) = build_save_status_for_game(&app, &game_id)?;
+    let root = local_data_root();
+    let snap = if let Some(save_dir) = detected {
+        save_manager::create_save_snapshot(
+            &root,
+            &game_id,
+            &save_dir,
+            Path::new(&game.inspection.game_dir),
+            "Перед передачей другу",
+        )?
+    } else {
+        save_manager::list_save_snapshots(&root, &game_id)
+            .into_iter()
+            .next()
+            .ok_or_else(|| {
+                "Папка сохранений не найдена и нет готовых бэкапов — укажите «Папка…».".to_string()
+            })?
+    };
+
+    let snap_root = save_manager::snapshots_game_root(&root, &game_id);
+    let snap_files = snap_root.join(&snap.id).join("files");
+    let outgoing_bundle = snap_root.join("outgoing_world.lmsave");
+    let bundle_size = save_manager::pack_snapshot_to_bundle(&snap_files, &outgoing_bundle)?;
+
+    let current_state = expect_state(app.daemon.send_command(IpcCommand::GetState)?)?;
+    if current_state.session.status == "hosting" {
+        let payload = app.daemon.send_command(IpcCommand::PublishSharedSave {
+            bundle_path: outgoing_bundle.to_string_lossy().to_string(),
+            created_at_display: snap.created_at_display,
+        })?;
+        let updated = expect_state(payload)?;
+        return Ok(ShareWorldSaveResponse {
+            mode: "p2p".to_string(),
+            bundle_size,
+            snapshots_root: snap_root.to_string_lossy().to_string(),
+            state: Some(updated),
+        });
+    }
+
+    open_folder_in_explorer(snap_root.to_string_lossy().to_string())?;
+    Ok(ShareWorldSaveResponse {
+        mode: "folder".to_string(),
+        bundle_size,
+        snapshots_root: snap_root.to_string_lossy().to_string(),
+        state: None,
+    })
+}
+
+#[tauri::command]
+fn accept_shared_save(app: State<'_, AppState>, game_id: String) -> Result<usize, String> {
+    let (game, detected, _) = build_save_status_for_game(&app, &game_id)?;
+    let target_dir = detected.ok_or_else(|| {
+        "Папка сохранений игры не определена — нажмите «Папка…» или один раз запустите игру."
+            .to_string()
+    })?;
+
+    let payload = app.daemon.send_command(IpcCommand::DownloadSharedSave)?;
+    let bundle_path = match payload {
+        Some(IpcPayload::PathValue { path }) => PathBuf::from(path),
+        _ => return Err("Демон не вернул путь к скачанному сохранению".to_string()),
+    };
+
+    save_manager::unpack_bundle_to_save_dir(
+        &bundle_path,
+        &target_dir,
+        Path::new(&game.inspection.game_dir),
+        &local_data_root(),
+        &game_id,
+    )
+}
+
+#[tauri::command]
+async fn import_bepinex_loader(
+    file_path: String,
+) -> Result<mod_loader::BepInExInstallResult, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        mod_loader::import_bepinex_loader_from_path(&local_data_root(), Path::new(&file_path))
+    })
+    .await
+    .map_err(|e| format!("Ошибка фонового импорта BepInEx: {e}"))?
+}
+
 #[tauri::command]
 async fn check_github_update() -> UpdateCheckResult {
     let current_version = env!("CARGO_PKG_VERSION").to_string();
@@ -984,6 +1088,26 @@ fn launch_game(
         _ => "coop",
     };
 
+    // Automatic non-fatal pre-launch local save snapshot
+    let custom_save_dir = app
+        .settings_lock
+        .lock()
+        .ok()
+        .and_then(|s| s.custom_save_dirs.get(&game.id).cloned());
+    if let Some(save_dir) = save_manager::resolve_game_save_dir(
+        &game.inspection.game_name,
+        &game.inspection.engine,
+        Path::new(&game.inspection.game_dir),
+        custom_save_dir.as_deref(),
+    ) {
+        let _ = save_manager::auto_backup_before_launch(
+            &local_data_root(),
+            &game.id,
+            &save_dir,
+            Path::new(&game.inspection.game_dir),
+        );
+    }
+
     let mut extra_env = vec![
         (
             "LOCALMULTI_IPC_PORT".to_string(),
@@ -1020,24 +1144,94 @@ fn launch_game(
         let porthole_status = app.porthole.status();
         let peer_addrs: Vec<String> = state.session.peers.iter().map(|p| p.addr.clone()).collect();
 
+        let has_cloud_save = game
+            .inspection
+            .networking_stack
+            .iter()
+            .any(|s| s.eq_ignore_ascii_case("Unity.Services.CloudSave"));
+
+        let cloud_save_url = if enable_offline_cloud_patch.unwrap_or(true) && has_cloud_save {
+            if let Ok(mut guard) = app.cloud_save_server.lock() {
+                if guard.is_none() {
+                    if let Ok(srv) =
+                        cloud_save_server::LocalCloudSaveServer::start(local_data_root())
+                    {
+                        *guard = Some(srv);
+                    }
+                }
+                guard.as_ref().map(|srv| srv.base_url_for_game(&game.id))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
         let offline_patches = if enable_offline_cloud_patch.unwrap_or(true) {
             unity_patcher::prepare_offline_cloud_patches(
                 &local_data_root(),
                 &game.id,
                 Path::new(&game.inspection.game_dir),
+                cloud_save_url.as_deref(),
             )?
         } else {
             Vec::new()
         };
 
-        if !offline_patches.is_empty() {
-            let joined: Vec<String> = offline_patches
+        let mod_lib_path = match app
+            .daemon
+            .send_command(IpcCommand::GetModLibraryDir {
+                game_id: game.id.clone(),
+            })
+            .ok()
+            .flatten()
+        {
+            Some(IpcPayload::PathValue { path }) => PathBuf::from(path),
+            _ => local_data_root().join("mods").join(&game.id),
+        };
+
+        let mod_rt = mod_loader::prepare_zero_overwrite_mods(
+            &local_data_root(),
+            &game.id,
+            Path::new(&game.inspection.game_dir),
+            &mod_lib_path,
+            profile_tag,
+        )?;
+
+        let mut all_redirects: Vec<(String, PathBuf)> = offline_patches
+            .iter()
+            .map(|(target_name, patched_path, _)| (target_name.clone(), patched_path.clone()))
+            .collect();
+        for (name, path) in mod_rt.file_redirects {
+            all_redirects.push((name, path));
+        }
+
+        if !all_redirects.is_empty() {
+            let joined: Vec<String> = all_redirects
                 .iter()
-                .map(|(target_name, patched_path, _)| {
+                .map(|(target_name, patched_path)| {
                     format!("{target_name}={}", patched_path.to_string_lossy())
                 })
                 .collect();
             extra_env.push(("LOCALMULTI_FILE_REDIRECTS".to_string(), joined.join(";")));
+        }
+
+        if let Some(loader_dll) = mod_rt.loader_dll {
+            extra_env.push((
+                "LOCALMULTI_LOADER_DLL".to_string(),
+                loader_dll.to_string_lossy().to_string(),
+            ));
+        }
+        if !mod_rt.native_mods.is_empty() {
+            let joined: Vec<String> = mod_rt
+                .native_mods
+                .iter()
+                .map(|p| p.to_string_lossy().to_string())
+                .collect();
+            extra_env.push(("LOCALMULTI_NATIVE_MODS".to_string(), joined.join(";")));
+        }
+        for (k, v) in mod_rt.extra_env {
+            extra_env.push((k, v));
         }
 
         let has_eos_stack = game
@@ -1226,6 +1420,7 @@ pub fn run() {
                 porthole: PortholeManager::new(),
                 settings_lock: Mutex::new(initial_settings),
                 minimize_to_tray: tray_flag,
+                cloud_save_server: Mutex::new(None),
             });
 
             if instance_id == 1 {
@@ -1288,6 +1483,9 @@ pub fn run() {
             create_save_snapshot,
             restore_save_snapshot,
             open_save_snapshots_dir,
+            share_world_save,
+            accept_shared_save,
+            import_bepinex_loader,
             check_github_update,
             open_release_url,
             pick_game_folder,
@@ -1328,6 +1526,11 @@ pub fn run() {
     app.run(|app_handle, event| {
         if let RunEvent::Exit = event {
             if let Some(state) = app_handle.try_state::<AppState>() {
+                if let Ok(mut guard) = state.cloud_save_server.lock() {
+                    if let Some(mut srv) = guard.take() {
+                        srv.stop();
+                    }
+                }
                 state.porthole.stop();
                 state.daemon.shutdown();
             }
