@@ -1,8 +1,10 @@
 mod daemon_client;
+mod http_client;
 mod injector;
 mod network;
 mod porthole;
 mod steam_bridge;
+mod unity_patcher;
 
 use base64::Engine;
 use daemon_client::DaemonClient;
@@ -151,6 +153,35 @@ fn pick_game_folder() -> Option<String> {
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         let ps = network::powershell_path();
         let script = "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; Add-Type -AssemblyName System.Windows.Forms; $d = New-Object System.Windows.Forms.FolderBrowserDialog; $d.Description = 'Выберите папку игры или библиотеку с играми'; $d.UseDescriptionForTitle = $true; $d.ShowNewFolderButton = $false; if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { Write-Output $d.SelectedPath }";
+        let out = Command::new(ps)
+            .args(["-NoProfile", "-STA", "-Command", script])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let path = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        if path.is_empty() {
+            None
+        } else {
+            Some(path)
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
+#[tauri::command]
+fn pick_bridge_file() -> Option<String> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let ps = network::powershell_path();
+        let script = "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; Add-Type -AssemblyName System.Windows.Forms; $d = New-Object System.Windows.Forms.OpenFileDialog; $d.Title = 'Выберите архив gbe_fork (.7z, .zip) или steam_api64.dll'; $d.Filter = 'Мост Steamworks (*.7z;*.zip;*.dll)|*.7z;*.zip;*.dll|Все файлы (*.*)|*.*'; if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { Write-Output $d.FileName }";
         let out = Command::new(ps)
             .args(["-NoProfile", "-STA", "-Command", script])
             .creation_flags(CREATE_NO_WINDOW)
@@ -511,6 +542,19 @@ async fn install_steam_bridge() -> Result<steam_bridge::SteamBridgeInstallResult
 }
 
 #[tauri::command]
+async fn import_steam_bridge(
+    file_path: String,
+) -> Result<steam_bridge::SteamBridgeInstallResult, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let data_root = local_data_root();
+        let steam_dir = data_root.join("bridges").join("steamworks");
+        steam_bridge::import_steam_bridge_from_path(&data_root, &steam_dir, Path::new(&file_path))
+    })
+    .await
+    .map_err(|e| format!("Ошибка фоновой задачи импорта Steam-моста: {e}"))?
+}
+
+#[tauri::command]
 fn launch_game(
     app: State<'_, AppState>,
     game_id: String,
@@ -518,6 +562,7 @@ fn launch_game(
     launch_mode: Option<String>,
     game_port: Option<u16>,
     enable_overlay: Option<bool>,
+    enable_offline_cloud_patch: Option<bool>,
 ) -> Result<(), String> {
     let state = expect_state(app.daemon.send_command(IpcCommand::GetState)?)?;
     let game = state
@@ -597,6 +642,33 @@ fn launch_game(
         let bridges = compute_bridges_status();
         let porthole_status = app.porthole.status();
         let peer_addrs: Vec<String> = state.session.peers.iter().map(|p| p.addr.clone()).collect();
+
+        let offline_patch = if enable_offline_cloud_patch.unwrap_or(true) {
+            unity_patcher::prepare_offline_cloud_patch(
+                &local_data_root(),
+                &game.id,
+                Path::new(&game.inspection.game_dir),
+            )?
+        } else {
+            None
+        };
+
+        if let Some((ref target_name, ref patched_path, _count)) = offline_patch {
+            extra_env.push((
+                "LOCALMULTI_FILE_REDIRECTS".to_string(),
+                format!("{target_name}={}", patched_path.to_string_lossy()),
+            ));
+        }
+
+        if !bridges.steam_bridge_present
+            && offline_patch.is_none()
+            && game.inspection.steam_app_id.is_some()
+        {
+            return Err(
+                "Steam LAN-мост (steam_api64.dll) не установлен. Откройте «Диагностика и Мост» и нажмите «Установить Steam-мост» или «Импорт .7z/.dll»."
+                    .to_string(),
+            );
+        }
 
         let broadcast_ipv4s = if bridges.steam_bridge_present {
             let params = steam_bridge::SteamBridgeLaunchParams {
@@ -717,6 +789,7 @@ pub fn run() {
             get_state,
             get_bridges_status,
             pick_game_folder,
+            pick_bridge_file,
             pick_mod_file,
             pick_porthole_exe,
             open_folder_in_explorer,
@@ -742,6 +815,7 @@ pub fn run() {
             open_porthole_gui,
             read_bridge_log,
             install_steam_bridge,
+            import_steam_bridge,
             launch_game,
             spawn_second_instance
         ])

@@ -33,9 +33,14 @@ static ORIG_LOAD_LIBRARY_EX_A: AtomicUsize = AtomicUsize::new(0);
 static ORIG_LOAD_LIBRARY_EX_W: AtomicUsize = AtomicUsize::new(0);
 static ORIG_SENDTO: AtomicUsize = AtomicUsize::new(0);
 static ORIG_WSASENDTO: AtomicUsize = AtomicUsize::new(0);
+static ORIG_CREATE_FILE_W: AtomicUsize = AtomicUsize::new(0);
+static ORIG_CREATE_FILE_A: AtomicUsize = AtomicUsize::new(0);
+
+type FileRedirectEntry = (String, Vec<u16>, Vec<u8>);
 
 static PATCHED_MODULES: OnceLock<Mutex<HashSet<usize>>> = OnceLock::new();
 static STEAM_BRIDGE_PATH_UTF16: OnceLock<Vec<u16>> = OnceLock::new();
+static FILE_REDIRECTS: OnceLock<Vec<FileRedirectEntry>> = OnceLock::new();
 static LAN_BROADCAST_TARGETS: OnceLock<Vec<u32>> = OnceLock::new();
 static BRIDGE_LOG_PATH: OnceLock<Mutex<String>> = OnceLock::new();
 
@@ -56,6 +61,10 @@ type FnWsaSendTo = unsafe extern "system" fn(
     *mut c_void,
     *const c_void,
 ) -> i32;
+type FnCreateFileW =
+    unsafe extern "system" fn(*const u16, u32, u32, *const c_void, u32, u32, HANDLE) -> HANDLE;
+type FnCreateFileA =
+    unsafe extern "system" fn(*const u8, u32, u32, *const c_void, u32, u32, HANDLE) -> HANDLE;
 
 fn log_bridge(msg: &str) {
     if let Some(lock) = BRIDGE_LOG_PATH.get() {
@@ -120,6 +129,42 @@ pub fn is_loader_dll(dll_name: &str) -> bool {
     lower == "kernel32.dll"
         || lower == "kernelbase.dll"
         || lower.starts_with("api-ms-win-core-libraryloader-")
+}
+
+pub fn is_file_api_dll(dll_name: &str) -> bool {
+    let lower = dll_name.to_ascii_lowercase();
+    lower == "kernel32.dll"
+        || lower == "kernelbase.dll"
+        || lower.starts_with("api-ms-win-core-file-")
+}
+
+pub fn parse_file_redirects(raw: &str) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for item in raw.split(';') {
+        let trimmed = item.trim();
+        if let Some((name, target)) = trimmed.split_once('=') {
+            let clean_name = name.trim().to_ascii_lowercase();
+            let clean_target = target.trim().to_string();
+            if !clean_name.is_empty() && !clean_target.is_empty() {
+                out.push((clean_name, clean_target));
+            }
+        }
+    }
+    out
+}
+
+pub fn match_file_redirect_name(path_str: &str, target_filename_lower: &str) -> bool {
+    let file_name = Path::new(path_str)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(path_str);
+    file_name.to_ascii_lowercase() == target_filename_lower
+}
+
+fn to_ansi_nul(s: &str) -> Vec<u8> {
+    let mut bytes = s.as_bytes().to_vec();
+    bytes.push(0);
+    bytes
 }
 
 pub fn parse_broadcast_targets(raw: &str) -> Vec<u32> {
@@ -364,6 +409,114 @@ unsafe extern "system" fn hooked_wsasendto(
     res
 }
 
+unsafe extern "system" fn hooked_create_file_w(
+    lp_file_name: *const u16,
+    dw_desired_access: u32,
+    dw_share_mode: u32,
+    lp_security_attributes: *const c_void,
+    dw_creation_disposition: u32,
+    dw_flags_and_attributes: u32,
+    h_template_file: HANDLE,
+) -> HANDLE {
+    let orig = ORIG_CREATE_FILE_W.load(Ordering::Acquire);
+    if orig == 0 {
+        return INVALID_HANDLE_VALUE;
+    }
+    // SAFETY: `ORIG_CREATE_FILE_W` holds kernel32!CreateFileW.
+    let orig_fn: FnCreateFileW = std::mem::transmute(orig);
+
+    const GENERIC_WRITE_FLAG: u32 = 0x4000_0000;
+    const OPEN_EXISTING_DISP: u32 = 3;
+    if (dw_desired_access & GENERIC_WRITE_FLAG) == 0
+        && dw_creation_disposition == OPEN_EXISTING_DISP
+    {
+        if let Some(redirects) = FILE_REDIRECTS.get() {
+            if let Some(req_path) = utf16_ptr_to_string(lp_file_name) {
+                for (target_name, redir_w, _) in redirects {
+                    if match_file_redirect_name(&req_path, target_name) {
+                        log_bridge(&format!(
+                            "Redirecting CreateFileW({req_path}) -> Zero-Overwrite runtime file ({target_name})"
+                        ));
+                        return orig_fn(
+                            redir_w.as_ptr(),
+                            dw_desired_access,
+                            dw_share_mode,
+                            lp_security_attributes,
+                            dw_creation_disposition,
+                            dw_flags_and_attributes,
+                            h_template_file,
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    orig_fn(
+        lp_file_name,
+        dw_desired_access,
+        dw_share_mode,
+        lp_security_attributes,
+        dw_creation_disposition,
+        dw_flags_and_attributes,
+        h_template_file,
+    )
+}
+
+unsafe extern "system" fn hooked_create_file_a(
+    lp_file_name: *const u8,
+    dw_desired_access: u32,
+    dw_share_mode: u32,
+    lp_security_attributes: *const c_void,
+    dw_creation_disposition: u32,
+    dw_flags_and_attributes: u32,
+    h_template_file: HANDLE,
+) -> HANDLE {
+    let orig = ORIG_CREATE_FILE_A.load(Ordering::Acquire);
+    if orig == 0 {
+        return INVALID_HANDLE_VALUE;
+    }
+    // SAFETY: `ORIG_CREATE_FILE_A` holds kernel32!CreateFileA.
+    let orig_fn: FnCreateFileA = std::mem::transmute(orig);
+
+    const GENERIC_WRITE_FLAG: u32 = 0x4000_0000;
+    const OPEN_EXISTING_DISP: u32 = 3;
+    if (dw_desired_access & GENERIC_WRITE_FLAG) == 0
+        && dw_creation_disposition == OPEN_EXISTING_DISP
+    {
+        if let Some(redirects) = FILE_REDIRECTS.get() {
+            if let Some(req_path) = ansi_ptr_to_string(lp_file_name) {
+                for (target_name, _, redir_a) in redirects {
+                    if match_file_redirect_name(&req_path, target_name) {
+                        log_bridge(&format!(
+                            "Redirecting CreateFileA({req_path}) -> Zero-Overwrite runtime file ({target_name})"
+                        ));
+                        return orig_fn(
+                            redir_a.as_ptr(),
+                            dw_desired_access,
+                            dw_share_mode,
+                            lp_security_attributes,
+                            dw_creation_disposition,
+                            dw_flags_and_attributes,
+                            h_template_file,
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    orig_fn(
+        lp_file_name,
+        dw_desired_access,
+        dw_share_mode,
+        lp_security_attributes,
+        dw_creation_disposition,
+        dw_flags_and_attributes,
+        h_template_file,
+    )
+}
+
 /// # Safety
 /// `module_base` must be the base address of a currently loaded PE32+ module in this process.
 unsafe fn mapped_pe64_image_len(module_base: usize) -> Option<usize> {
@@ -444,8 +597,11 @@ unsafe fn patch_module_if_needed(module_base: usize, label: &str) {
         return;
     }
 
+    let need_loader_hooks = STEAM_BRIDGE_PATH_UTF16.get().is_some()
+        || FILE_REDIRECTS.get().is_some_and(|v| !v.is_empty());
+
     let mut loader_hits = 0usize;
-    if STEAM_BRIDGE_PATH_UTF16.get().is_some() {
+    if need_loader_hooks {
         if patch_iat_slot(
             module_base,
             is_loader_dll,
@@ -480,6 +636,26 @@ unsafe fn patch_module_if_needed(module_base: usize, label: &str) {
         }
     }
 
+    let mut file_hits = 0usize;
+    if FILE_REDIRECTS.get().is_some_and(|v| !v.is_empty()) {
+        if patch_iat_slot(
+            module_base,
+            is_file_api_dll,
+            "CreateFileW",
+            hooked_create_file_w as *const () as usize,
+        ) {
+            file_hits += 1;
+        }
+        if patch_iat_slot(
+            module_base,
+            is_file_api_dll,
+            "CreateFileA",
+            hooked_create_file_a as *const () as usize,
+        ) {
+            file_hits += 1;
+        }
+    }
+
     let mut sock_hits = 0usize;
     if LAN_BROADCAST_TARGETS.get().is_some_and(|v| !v.is_empty()) {
         let is_winsock = |d: &str| d.eq_ignore_ascii_case("ws2_32.dll");
@@ -501,9 +677,9 @@ unsafe fn patch_module_if_needed(module_base: usize, label: &str) {
         }
     }
 
-    if loader_hits > 0 || sock_hits > 0 {
+    if loader_hits > 0 || file_hits > 0 || sock_hits > 0 {
         log_bridge(&format!(
-            "Patched module '{label}' (base=0x{module_base:x}): loader_hooks={loader_hits}, winsock_hooks={sock_hits}"
+            "Patched module '{label}' (base=0x{module_base:x}): loader_hooks={loader_hits}, file_hooks={file_hits}, winsock_hooks={sock_hits}"
         ));
     }
 }
@@ -523,6 +699,12 @@ unsafe fn resolve_real_apis() {
         }
         if let Some(f) = GetProcAddress(k32, c"LoadLibraryExW".as_ptr() as *const u8) {
             ORIG_LOAD_LIBRARY_EX_W.store(f as usize, Ordering::Release);
+        }
+        if let Some(f) = GetProcAddress(k32, c"CreateFileW".as_ptr() as *const u8) {
+            ORIG_CREATE_FILE_W.store(f as usize, Ordering::Release);
+        }
+        if let Some(f) = GetProcAddress(k32, c"CreateFileA".as_ptr() as *const u8) {
+            ORIG_CREATE_FILE_A.store(f as usize, Ordering::Release);
         }
     }
 
@@ -625,6 +807,30 @@ pub unsafe extern "system" fn localmulti_bridge_init(_param: *mut c_void) -> u32
         let _ = LAN_BROADCAST_TARGETS.set(targets);
     }
 
+    if let Ok(raw_redirects) = std::env::var("LOCALMULTI_FILE_REDIRECTS") {
+        let mut validated = Vec::new();
+        for (name_lower, target_path) in parse_file_redirects(&raw_redirects) {
+            let p = Path::new(&target_path);
+            if p.is_file()
+                && fs::symlink_metadata(p)
+                    .map(|m| !m.file_type().is_symlink())
+                    .unwrap_or(false)
+            {
+                log_bridge(&format!(
+                    "Configured file redirect: {name_lower} -> {target_path}"
+                ));
+                validated.push((
+                    name_lower,
+                    to_utf16_nul(&target_path),
+                    to_ansi_nul(&target_path),
+                ));
+            }
+        }
+        if !validated.is_empty() {
+            let _ = FILE_REDIRECTS.set(validated);
+        }
+    }
+
     patch_all_loaded_modules();
     0
 }
@@ -666,5 +872,23 @@ mod tests {
         assert_eq!(targets.len(), 2);
         assert_eq!(targets[0], u32::from(Ipv4Addr::new(127, 0, 0, 1)).to_be());
         assert_eq!(targets[1], u32::from(Ipv4Addr::new(10, 10, 0, 2)).to_be());
+    }
+
+    #[test]
+    fn parses_and_matches_file_redirects() {
+        let parsed =
+            parse_file_redirects("Assembly-CSharp.dll=C:\\Data\\Assembly-CSharp.dll; ; bad_entry");
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].0, "assembly-csharp.dll");
+        assert_eq!(parsed[0].1, r"C:\Data\Assembly-CSharp.dll");
+
+        assert!(match_file_redirect_name(
+            r"Love Locks_Data\Managed\Assembly-CSharp.dll",
+            "assembly-csharp.dll"
+        ));
+        assert!(!match_file_redirect_name(
+            r"Love Locks_Data\Managed\UnityEngine.dll",
+            "assembly-csharp.dll"
+        ));
     }
 }

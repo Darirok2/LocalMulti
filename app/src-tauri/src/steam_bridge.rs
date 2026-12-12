@@ -525,76 +525,13 @@ fn sanitize_archive_name(raw: &str) -> String {
     }
 }
 
-/// Downloads the latest official `Detanup01/gbe_fork` Windows release from GitHub on user request,
-/// extracts `steam_api64.dll` / `steam_api.dll` into `steam_bridge_dir`, and cleans temporary files.
-pub fn install_gbe_fork_steam_bridge(
-    data_root: &Path,
+fn extract_and_install_archive(
+    tmp_root: &Path,
+    archive_path: &Path,
+    asset_name: &str,
     steam_bridge_dir: &Path,
+    tag_name: String,
 ) -> Result<SteamBridgeInstallResult, String> {
-    let tmp_root = data_root
-        .join("tmp")
-        .join(format!("gbe_install_{}", std::process::id()));
-    let _ = fs::remove_dir_all(&tmp_root);
-    fs::create_dir_all(&tmp_root)
-        .map_err(|e| format!("Не удалось создать временную папку установки: {e}"))?;
-    let _cleanup = TempDirGuard {
-        path: tmp_root.clone(),
-    };
-
-    let curl = system32_tool("curl.exe");
-    let mut meta_cmd = Command::new(&curl);
-    meta_cmd.args([
-        "-fsSL",
-        "--connect-timeout",
-        "15",
-        "--max-time",
-        "60",
-        "-H",
-        "User-Agent: LocalMulti",
-        "-H",
-        "Accept: application/vnd.github+json",
-        GBE_LATEST_RELEASE_API,
-    ]);
-    #[cfg(windows)]
-    meta_cmd.creation_flags(CREATE_NO_WINDOW);
-
-    let meta_out = meta_cmd
-        .output()
-        .map_err(|e| format!("Не удалось запустить curl.exe для запроса GitHub: {e}"))?;
-    if !meta_out.status.success() {
-        let err_tail = String::from_utf8_lossy(&meta_out.stderr).trim().to_string();
-        return Err(format!("Ошибка запроса GitHub Releases API: {err_tail}"));
-    }
-
-    let release_json = String::from_utf8_lossy(&meta_out.stdout);
-    let (tag_name, asset_name, download_url) = select_gbe_release_asset(&release_json)?;
-    validate_github_release_url(&download_url)?;
-
-    let archive_path = tmp_root.join(sanitize_archive_name(&asset_name));
-    let mut dl_cmd = Command::new(&curl);
-    dl_cmd.args([
-        "-fsSL",
-        "--connect-timeout",
-        "15",
-        "--max-time",
-        "180",
-        "-H",
-        "User-Agent: LocalMulti",
-        "-o",
-        &archive_path.to_string_lossy(),
-        &download_url,
-    ]);
-    #[cfg(windows)]
-    dl_cmd.creation_flags(CREATE_NO_WINDOW);
-
-    let dl_out = dl_cmd
-        .output()
-        .map_err(|e| format!("Не удалось скачать архив {asset_name}: {e}"))?;
-    if !dl_out.status.success() {
-        let err_tail = String::from_utf8_lossy(&dl_out.stderr).trim().to_string();
-        return Err(format!("Ошибка скачивания {asset_name}: {err_tail}"));
-    }
-
     let extract_dir = tmp_root.join("extracted");
     fs::create_dir_all(&extract_dir)
         .map_err(|e| format!("Не удалось создать папку распаковки: {e}"))?;
@@ -667,6 +604,98 @@ pub fn install_gbe_fork_steam_bridge(
         installed_files,
         steam_bridge_dir: steam_bridge_dir.to_string_lossy().to_string(),
     })
+}
+
+/// Downloads the latest official `Detanup01/gbe_fork` Windows release from GitHub via native
+/// Rust WinHTTP, extracts `steam_api64.dll` / `steam_api.dll` into `steam_bridge_dir`, and cleans temp files.
+pub fn install_gbe_fork_steam_bridge(
+    data_root: &Path,
+    steam_bridge_dir: &Path,
+) -> Result<SteamBridgeInstallResult, String> {
+    let tmp_root = data_root
+        .join("tmp")
+        .join(format!("gbe_install_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp_root);
+    fs::create_dir_all(&tmp_root)
+        .map_err(|e| format!("Не удалось создать временную папку установки: {e}"))?;
+    let _cleanup = TempDirGuard {
+        path: tmp_root.clone(),
+    };
+
+    let meta_bytes = crate::http_client::https_get_bytes(
+        GBE_LATEST_RELEASE_API,
+        2 * 1024 * 1024,
+        Some("application/vnd.github+json"),
+    )?;
+    let release_json = String::from_utf8_lossy(&meta_bytes);
+    let (tag_name, asset_name, download_url) = select_gbe_release_asset(&release_json)?;
+    validate_github_release_url(&download_url)?;
+
+    let archive_path = tmp_root.join(sanitize_archive_name(&asset_name));
+    crate::http_client::https_download_to_file(&download_url, &archive_path, 128 * 1024 * 1024)?;
+
+    extract_and_install_archive(
+        &tmp_root,
+        &archive_path,
+        &asset_name,
+        steam_bridge_dir,
+        tag_name,
+    )
+}
+
+/// Imports an external Steam LAN bridge from a local `.7z`/`.zip` archive or `.dll` file.
+pub fn import_steam_bridge_from_path(
+    data_root: &Path,
+    steam_bridge_dir: &Path,
+    source_path: &Path,
+) -> Result<SteamBridgeInstallResult, String> {
+    ensure_regular_file(source_path)?;
+    let file_name = source_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("bridge");
+    let lower = file_name.to_ascii_lowercase();
+
+    if lower.ends_with(".dll") {
+        validate_pe_dll_file(source_path)?;
+        fs::create_dir_all(steam_bridge_dir)
+            .map_err(|e| format!("Не удалось создать папку Steam-моста: {e}"))?;
+        let target_name = if lower == "steam_api.dll" {
+            "steam_api.dll"
+        } else {
+            "steam_api64.dll"
+        };
+        let dst = steam_bridge_dir.join(target_name);
+        fs::copy(source_path, &dst)
+            .map_err(|e| format!("Не удалось скопировать {target_name}: {e}"))?;
+        return Ok(SteamBridgeInstallResult {
+            tag_name: "локальный импорт".to_string(),
+            variant: "DLL".to_string(),
+            installed_files: vec![target_name.to_string()],
+            steam_bridge_dir: steam_bridge_dir.to_string_lossy().to_string(),
+        });
+    }
+
+    if lower.ends_with(".7z") || lower.ends_with(".zip") {
+        let tmp_root = data_root
+            .join("tmp")
+            .join(format!("gbe_import_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp_root);
+        fs::create_dir_all(&tmp_root)
+            .map_err(|e| format!("Не удалось создать временную папку импорта: {e}"))?;
+        let _cleanup = TempDirGuard {
+            path: tmp_root.clone(),
+        };
+        return extract_and_install_archive(
+            &tmp_root,
+            source_path,
+            file_name,
+            steam_bridge_dir,
+            "локальный архив".to_string(),
+        );
+    }
+
+    Err("Поддерживаются только архивы .7z / .zip или файлы .dll".to_string())
 }
 
 #[cfg(test)]
@@ -806,6 +835,28 @@ mod tests {
             .to_ascii_lowercase()
             .contains("experimental"));
         assert!(variant.contains("experimental"));
+
+        let _ = fs::remove_dir_all(&temp_root);
+    }
+
+    #[test]
+    fn imports_steam_bridge_directly_from_dll_file() {
+        let temp_root =
+            std::env::temp_dir().join(format!("localmulti_dll_imp_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&temp_root);
+        let data_root = temp_root.join("data");
+        let bridge_dir = temp_root.join("bridge_dst");
+        fs::create_dir_all(&temp_root).unwrap();
+
+        let src_dll = temp_root.join("steam_api64.dll");
+        let mut fake_dll = vec![0u8; 40 * 1024];
+        fake_dll[0] = b'M';
+        fake_dll[1] = b'Z';
+        fs::write(&src_dll, &fake_dll).unwrap();
+
+        let res = import_steam_bridge_from_path(&data_root, &bridge_dir, &src_dll).unwrap();
+        assert_eq!(res.installed_files, vec!["steam_api64.dll".to_string()]);
+        assert!(bridge_dir.join("steam_api64.dll").is_file());
 
         let _ = fs::remove_dir_all(&temp_root);
     }

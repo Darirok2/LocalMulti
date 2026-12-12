@@ -114,7 +114,9 @@
     diagSteamBridgeDir: document.getElementById("diagSteamBridgeDir"),
     diagPortholePath: document.getElementById("diagPortholePath"),
     steamOverlayCheck: document.getElementById("steamOverlayCheck"),
+    offlineCloudPatchCheck: document.getElementById("offlineCloudPatchCheck"),
     installSteamBridgeBtn: document.getElementById("installSteamBridgeBtn"),
+    importSteamBridgeBtn: document.getElementById("importSteamBridgeBtn"),
     openSteamBridgeBtn: document.getElementById("openSteamBridgeBtn"),
     openPortholeGuiBtn: document.getElementById("openPortholeGuiBtn"),
     pickPortholeBtn: document.getElementById("pickPortholeBtn"),
@@ -483,8 +485,8 @@
         (bridgesStatus.steamBridgePresent ? " (готов)" : " (не установлен)");
       if (el.installSteamBridgeBtn && !el.installSteamBridgeBtn.disabled) {
         el.installSteamBridgeBtn.textContent = bridgesStatus.steamBridgePresent
-          ? "Обновить Steam-мост"
-          : "Установить Steam-мост";
+          ? "Обновить мост"
+          : "Установить мост";
       }
     }
     el.diagPortholePath.textContent =
@@ -816,11 +818,15 @@
           ? Number.parseInt(el.gamePortInput.value, 10) || 47584
           : 47584;
         const enableOverlay = el.steamOverlayCheck ? el.steamOverlayCheck.checked : true;
+        const enableOfflineCloudPatch = el.offlineCloudPatchCheck
+          ? el.offlineCloudPatchCheck.checked
+          : true;
         await invoke("launch_game", {
           gameId: game.id,
           launchMode,
           gamePort,
           enableOverlay,
+          enableOfflineCloudPatch,
         });
         const label =
           launchMode === "steam"
@@ -1055,8 +1061,32 @@
         } finally {
           el.installSteamBridgeBtn.disabled = false;
           el.installSteamBridgeBtn.textContent = bridgesStatus?.steamBridgePresent
-            ? "Обновить Steam-мост"
-            : "Установить Steam-мост";
+            ? "Обновить мост"
+            : "Установить мост";
+        }
+      });
+    }
+
+    if (el.importSteamBridgeBtn) {
+      el.importSteamBridgeBtn.addEventListener("click", async () => {
+        showError("");
+        try {
+          const filePath = await invoke("pick_bridge_file");
+          if (!filePath) return;
+          el.importSteamBridgeBtn.disabled = true;
+          el.importSteamBridgeBtn.textContent = "Импорт…";
+          const res = await invoke("import_steam_bridge", { filePath });
+          bridgesStatus = await invoke("get_bridges_status");
+          const filesList = (res.installedFiles || []).join(", ");
+          const msg = `Steam-мост импортирован (${res.variant}): ${filesList}`;
+          showInfo(msg);
+          appendLog(msg);
+          renderAll();
+        } catch (err) {
+          showError(String(err));
+        } finally {
+          el.importSteamBridgeBtn.disabled = false;
+          el.importSteamBridgeBtn.textContent = "Импорт .7z/.dll";
         }
       });
     }
