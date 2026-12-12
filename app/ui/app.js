@@ -502,6 +502,32 @@
     el.infoBanner.classList.remove("hidden");
   }
 
+  function pickMissingSharedBridge(session) {
+    if (!session || session.status !== "joined") return null;
+    if (session.sharedSteamBridge && !bridgesStatus?.steamBridgePresent) {
+      return {
+        cmd: "accept_shared_steam_bridge",
+        label: "Steam LAN-мост",
+        offer: session.sharedSteamBridge,
+      };
+    }
+    if (session.sharedEosBridge && !bridgesStatus?.eosBridgePresent) {
+      return {
+        cmd: "accept_shared_eos_bridge",
+        label: "EOS LAN-мост",
+        offer: session.sharedEosBridge,
+      };
+    }
+    if (session.sharedBepinexLoader && !bridgesStatus?.bepinexLoaderPresent) {
+      return {
+        cmd: "accept_shared_bepinex_loader",
+        label: "загрузчик BepInEx",
+        offer: session.sharedBepinexLoader,
+      };
+    }
+    return null;
+  }
+
   function makePingPill(pingMs) {
     const pill = document.createElement("span");
     if (typeof pingMs !== "number" || !Number.isFinite(pingMs)) {
@@ -1334,10 +1360,10 @@
     }
 
     if (el.sgSharedBridgeBanner && el.sgSharedBridgeText) {
-      const bridgeOffer = session.sharedSteamBridge;
-      if (session.status === "joined" && bridgeOffer && !bridgesStatus?.steamBridgePresent) {
+      const missingBridge = pickMissingSharedBridge(session);
+      if (missingBridge) {
         el.sgSharedBridgeBanner.classList.remove("hidden");
-        el.sgSharedBridgeText.textContent = `У хоста есть готовый Steam LAN-мост (${formatBytes(bridgeOffer.sizeBytes || 0)}) — скачать по P2P без GitHub`;
+        el.sgSharedBridgeText.textContent = `У хоста есть готовый ${missingBridge.label} (${formatBytes(missingBridge.offer.sizeBytes || 0)}) — скачать по P2P без GitHub`;
       } else {
         el.sgSharedBridgeBanner.classList.add("hidden");
       }
@@ -1669,10 +1695,10 @@
     }
 
     if (el.sharedBridgeBannerPro && el.sharedBridgeTextPro) {
-      const bridgeOffer = session.sharedSteamBridge;
-      if (session.status === "joined" && bridgeOffer && !bridgesStatus?.steamBridgePresent) {
+      const missingBridge = pickMissingSharedBridge(session);
+      if (missingBridge) {
         el.sharedBridgeBannerPro.classList.remove("hidden");
-        el.sharedBridgeTextPro.textContent = `У хоста есть готовый Steam LAN-мост (${formatBytes(bridgeOffer.sizeBytes || 0)}) — скачать по P2P без GitHub`;
+        el.sharedBridgeTextPro.textContent = `У хоста есть готовый ${missingBridge.label} (${formatBytes(missingBridge.offer.sizeBytes || 0)}) — скачать по P2P без GitHub`;
       } else {
         el.sharedBridgeBannerPro.classList.add("hidden");
       }
@@ -2400,6 +2426,9 @@
     }
 
     const acceptSharedSteamBridgeNow = async (btn) => {
+      const missingBridge = pickMissingSharedBridge(state?.session);
+      const cmdName = missingBridge ? missingBridge.cmd : "accept_shared_steam_bridge";
+      const label = missingBridge ? missingBridge.label : "Steam LAN-мост";
       showError("");
       showInfo("");
       const origLabel = btn ? btn.textContent : "";
@@ -2408,9 +2437,9 @@
         btn.textContent = "Загрузка…";
       }
       try {
-        bridgesStatus = await invoke("accept_shared_steam_bridge");
+        bridgesStatus = await invoke(cmdName);
         renderAll();
-        const msg = "Steam LAN-мост скачан у хоста и установлен!";
+        const msg = `${label} скачан у хоста и установлен!`;
         showInfo(msg);
         appendLog(msg);
       } catch (err) {

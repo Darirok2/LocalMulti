@@ -17,6 +17,8 @@ const MAX_SYNC_FILE_BYTES: u64 = 100 * 1024 * 1024;
 const SYNC_IO_TIMEOUT: Duration = Duration::from_secs(10);
 pub const SHARED_SAVE_SYNC_KEY: &str = "__localmulti_shared_save__.lmsave";
 pub const SHARED_STEAM_BRIDGE_SYNC_KEY: &str = "__localmulti_steam_bridge__.lmbridge";
+pub const SHARED_EOS_BRIDGE_SYNC_KEY: &str = "__localmulti_eos_bridge__.lmbridge";
+pub const SHARED_BEPINEX_LOADER_SYNC_KEY: &str = "__localmulti_bepinex_loader__.lmbridge";
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

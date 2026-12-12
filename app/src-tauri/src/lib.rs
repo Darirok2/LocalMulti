@@ -501,25 +501,66 @@ fn set_profile(
     expect_state(payload)
 }
 
-fn publish_host_steam_bridge_if_ready(app: &AppState) -> Option<DaemonStateSnapshot> {
-    let root = local_data_root();
-    let steam_dir = root.join("bridges").join("steamworks");
-    if !steam_dir.join("steam_api64.dll").is_file() {
+fn publish_one_bridge(
+    app: &AppState,
+    kind: &str,
+    src_dir: &Path,
+    marker_file: &str,
+    bundle_name: &str,
+    variant: &str,
+) -> Option<DaemonStateSnapshot> {
+    if !src_dir.join(marker_file).is_file() {
         return None;
     }
-    let tmp_dir = root.join("tmp");
+    let tmp_dir = local_data_root().join("tmp");
     let _ = std::fs::create_dir_all(&tmp_dir);
-    let bundle_path = tmp_dir.join("shared_steam_bridge.lmbridge");
-    save_manager::pack_snapshot_to_bundle(&steam_dir, &bundle_path).ok()?;
+    let bundle_path = tmp_dir.join(bundle_name);
+    save_manager::pack_snapshot_to_bundle(src_dir, &bundle_path).ok()?;
     let payload = app
         .daemon
         .send_command(IpcCommand::PublishSharedBridge {
-            kind: "steam".to_string(),
+            kind: kind.to_string(),
             bundle_path: bundle_path.to_string_lossy().to_string(),
-            variant: "Steam LAN-мост".to_string(),
+            variant: variant.to_string(),
         })
         .ok()?;
     expect_state(payload).ok()
+}
+
+fn publish_host_bridges_if_ready(app: &AppState) -> Option<DaemonStateSnapshot> {
+    let root = local_data_root();
+    let mut latest = None;
+    if let Some(snap) = publish_one_bridge(
+        app,
+        "steam",
+        &root.join("bridges").join("steamworks"),
+        "steam_api64.dll",
+        "shared_steam_bridge.lmbridge",
+        "Steam LAN-мост",
+    ) {
+        latest = Some(snap);
+    }
+    if let Some(snap) = publish_one_bridge(
+        app,
+        "eos",
+        &root.join("bridges").join("eos"),
+        "EOSSDK-Win64-Shipping.dll",
+        "shared_eos_bridge.lmbridge",
+        "EOS LAN-мост",
+    ) {
+        latest = Some(snap);
+    }
+    if let Some(snap) = publish_one_bridge(
+        app,
+        "bepinex",
+        &root.join("loaders").join("bepinex"),
+        "winhttp.dll",
+        "shared_bepinex_loader.lmbridge",
+        "BepInEx Zero-Overwrite",
+    ) {
+        latest = Some(snap);
+    }
+    latest
 }
 
 fn game_uses_photon(snapshot: &DaemonStateSnapshot, game_id: &str) -> bool {
@@ -609,7 +650,7 @@ fn host_room(
     })?;
     let initial = expect_state(payload)?;
     ensure_photon_server_for_game(&app, &initial, &game_id);
-    Ok(publish_host_steam_bridge_if_ready(&app).unwrap_or(initial))
+    Ok(publish_host_bridges_if_ready(&app).unwrap_or(initial))
 }
 
 #[tauri::command]
@@ -718,7 +759,7 @@ async fn install_steam_bridge(
     })
     .await
     .map_err(|e| format!("Ошибка фоновой задачи установки Steam-моста: {e}"))??;
-    let _ = publish_host_steam_bridge_if_ready(&app);
+    let _ = publish_host_bridges_if_ready(&app);
     Ok(res)
 }
 
@@ -734,37 +775,37 @@ async fn import_steam_bridge(
     })
     .await
     .map_err(|e| format!("Ошибка фоновой задачи импорта Steam-моста: {e}"))??;
-    let _ = publish_host_steam_bridge_if_ready(&app);
+    let _ = publish_host_bridges_if_ready(&app);
     Ok(res)
 }
 
-#[tauri::command]
-fn accept_shared_steam_bridge(app: State<'_, AppState>) -> Result<BridgesStatus, String> {
+fn accept_shared_bridge_bundle<F>(
+    app: &State<'_, AppState>,
+    kind: &str,
+    tmp_prefix: &str,
+    installer: F,
+) -> Result<BridgesStatus, String>
+where
+    F: FnOnce(&Path, &Path) -> Result<(), String>,
+{
     let payload = app.daemon.send_command(IpcCommand::DownloadSharedBridge {
-        kind: "steam".to_string(),
+        kind: kind.to_string(),
     })?;
     let bundle_path = match payload {
         Some(IpcPayload::PathValue { path }) => PathBuf::from(path),
-        _ => return Err("Демон не вернул путь к скачанному Steam-мосту".to_string()),
+        _ => {
+            return Err(format!("Демон не вернул путь к скачанному пакету ({kind})"));
+        }
     };
 
     let data_root = local_data_root();
     let extract_dir = data_root
         .join("tmp")
-        .join(format!("steam_bridge_in_{}", std::process::id()));
+        .join(format!("{tmp_prefix}_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&extract_dir);
     let unpack_res: Result<(), String> = (|| {
         save_manager::unpack_bundle_to_dir(&bundle_path, &extract_dir)?;
-        let (api64_src, api32_opt, _) = steam_bridge::find_extracted_steam_dlls(&extract_dir)?;
-        let steam_dir = data_root.join("bridges").join("steamworks");
-        std::fs::create_dir_all(&steam_dir)
-            .map_err(|e| format!("Не удалось создать папку Steam-моста: {e}"))?;
-        std::fs::copy(&api64_src, steam_dir.join("steam_api64.dll"))
-            .map_err(|e| format!("Не удалось сохранить steam_api64.dll: {e}"))?;
-        if let Some(api32_src) = api32_opt {
-            let _ = std::fs::copy(&api32_src, steam_dir.join("steam_api.dll"));
-        }
-        Ok(())
+        installer(&data_root, &extract_dir)
     })();
 
     let _ = std::fs::remove_dir_all(&extract_dir);
@@ -774,16 +815,57 @@ fn accept_shared_steam_bridge(app: State<'_, AppState>) -> Result<BridgesStatus,
 }
 
 #[tauri::command]
+fn accept_shared_steam_bridge(app: State<'_, AppState>) -> Result<BridgesStatus, String> {
+    accept_shared_bridge_bundle(
+        &app,
+        "steam",
+        "steam_bridge_in",
+        |data_root, extract_dir| {
+            let (api64_src, api32_opt, _) = steam_bridge::find_extracted_steam_dlls(extract_dir)?;
+            let steam_dir = data_root.join("bridges").join("steamworks");
+            std::fs::create_dir_all(&steam_dir)
+                .map_err(|e| format!("Не удалось создать папку Steam-моста: {e}"))?;
+            std::fs::copy(&api64_src, steam_dir.join("steam_api64.dll"))
+                .map_err(|e| format!("Не удалось сохранить steam_api64.dll: {e}"))?;
+            if let Some(api32_src) = api32_opt {
+                let _ = std::fs::copy(&api32_src, steam_dir.join("steam_api.dll"));
+            }
+            Ok(())
+        },
+    )
+}
+
+#[tauri::command]
+fn accept_shared_eos_bridge(app: State<'_, AppState>) -> Result<BridgesStatus, String> {
+    accept_shared_bridge_bundle(&app, "eos", "eos_bridge_in", |data_root, extract_dir| {
+        let eos_dir = data_root.join("bridges").join("eos");
+        let _ = eos_bridge::install_eos_from_extracted(extract_dir, &eos_dir)?;
+        Ok(())
+    })
+}
+
+#[tauri::command]
+fn accept_shared_bepinex_loader(app: State<'_, AppState>) -> Result<BridgesStatus, String> {
+    accept_shared_bridge_bundle(&app, "bepinex", "bepinex_in", |data_root, extract_dir| {
+        let _ = mod_loader::install_bepinex_from_extracted(data_root, extract_dir)?;
+        Ok(())
+    })
+}
+
+#[tauri::command]
 async fn import_eos_bridge(
+    app: State<'_, AppState>,
     file_path: String,
 ) -> Result<eos_bridge::EosBridgeInstallResult, String> {
-    tauri::async_runtime::spawn_blocking(move || {
+    let res = tauri::async_runtime::spawn_blocking(move || {
         let data_root = local_data_root();
         let eos_dir = data_root.join("bridges").join("eos");
         eos_bridge::import_eos_bridge_from_path(&data_root, &eos_dir, Path::new(&file_path))
     })
     .await
-    .map_err(|e| format!("Ошибка фоновой задачи импорта EOS-моста: {e}"))?
+    .map_err(|e| format!("Ошибка фоновой задачи импорта EOS-моста: {e}"))??;
+    let _ = publish_host_bridges_if_ready(&app);
+    Ok(res)
 }
 
 fn resolve_unreal_shipping_exe(game_dir: &Path, fallback_exe: &Path) -> PathBuf {
@@ -1121,22 +1203,29 @@ fn accept_shared_save(app: State<'_, AppState>, game_id: String) -> Result<usize
 
 #[tauri::command]
 async fn import_bepinex_loader(
+    app: State<'_, AppState>,
     file_path: String,
 ) -> Result<mod_loader::BepInExInstallResult, String> {
-    tauri::async_runtime::spawn_blocking(move || {
+    let res = tauri::async_runtime::spawn_blocking(move || {
         mod_loader::import_bepinex_loader_from_path(&local_data_root(), Path::new(&file_path))
     })
     .await
-    .map_err(|e| format!("Ошибка фонового импорта BepInEx: {e}"))?
+    .map_err(|e| format!("Ошибка фонового импорта BepInEx: {e}"))??;
+    let _ = publish_host_bridges_if_ready(&app);
+    Ok(res)
 }
 
 #[tauri::command]
-async fn install_bepinex_loader() -> Result<mod_loader::BepInExInstallResult, String> {
-    tauri::async_runtime::spawn_blocking(|| {
+async fn install_bepinex_loader(
+    app: State<'_, AppState>,
+) -> Result<mod_loader::BepInExInstallResult, String> {
+    let res = tauri::async_runtime::spawn_blocking(|| {
         mod_loader::install_latest_bepinex_loader(&local_data_root())
     })
     .await
-    .map_err(|e| format!("Ошибка фоновой установки BepInEx: {e}"))?
+    .map_err(|e| format!("Ошибка фоновой установки BepInEx: {e}"))??;
+    let _ = publish_host_bridges_if_ready(&app);
+    Ok(res)
 }
 
 #[tauri::command]
@@ -2136,6 +2225,8 @@ pub fn run() {
             install_steam_bridge,
             import_steam_bridge,
             accept_shared_steam_bridge,
+            accept_shared_eos_bridge,
+            accept_shared_bepinex_loader,
             import_eos_bridge,
             launch_game,
             spawn_second_instance

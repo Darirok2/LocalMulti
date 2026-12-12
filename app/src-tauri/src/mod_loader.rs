@@ -151,7 +151,7 @@ pub fn is_bepinex_loader_present(data_root: &Path) -> bool {
     find_doorstop_and_core(&loader_dir, 0).is_some()
 }
 
-fn install_bepinex_from_extracted(
+pub(crate) fn install_bepinex_from_extracted(
     data_root: &Path,
     extract_dir: &Path,
 ) -> Result<BepInExInstallResult, String> {

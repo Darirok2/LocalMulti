@@ -50,6 +50,10 @@ pub enum LanPacket {
         shared_save: Option<SharedSaveOffer>,
         #[serde(default)]
         shared_steam_bridge: Option<SharedBridgeOffer>,
+        #[serde(default)]
+        shared_eos_bridge: Option<SharedBridgeOffer>,
+        #[serde(default)]
+        shared_bepinex_loader: Option<SharedBridgeOffer>,
     },
     #[serde(rename_all = "camelCase")]
     JoinReject { reason: String },
@@ -186,6 +190,8 @@ impl LanPacket {
                 host_manifest,
                 shared_save,
                 shared_steam_bridge,
+                shared_eos_bridge,
+                shared_bepinex_loader,
             } => {
                 *room_id = sanitize_text(room_id, 64);
                 *room_name = sanitize_text(room_name, MAX_ROOM_NAME_LEN);
@@ -200,6 +206,12 @@ impl LanPacket {
                     sanitize_shared_save_offer(offer);
                 }
                 if let Some(bridge) = shared_steam_bridge {
+                    sanitize_shared_bridge_offer(bridge);
+                }
+                if let Some(bridge) = shared_eos_bridge {
+                    sanitize_shared_bridge_offer(bridge);
+                }
+                if let Some(bridge) = shared_bepinex_loader {
                     sanitize_shared_bridge_offer(bridge);
                 }
                 for s in &mut mod_diff.missing_on_client {

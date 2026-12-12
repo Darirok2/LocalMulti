@@ -4,7 +4,8 @@ use crate::inspector::{
 };
 use crate::mod_sync::{
     build_host_allowlist, download_single_file, game_mod_library_dir, import_mod_file,
-    sync_missing_mods, ModSyncServer, SHARED_SAVE_SYNC_KEY, SHARED_STEAM_BRIDGE_SYNC_KEY,
+    sync_missing_mods, ModSyncServer, SHARED_BEPINEX_LOADER_SYNC_KEY, SHARED_EOS_BRIDGE_SYNC_KEY,
+    SHARED_SAVE_SYNC_KEY, SHARED_STEAM_BRIDGE_SYNC_KEY,
 };
 use crate::storage::{ConfigStorage, PersistedConfig};
 use localmulti_protocol::net::LanPacket;
@@ -53,6 +54,71 @@ struct DiscoveredRoomEntry {
     last_seen: Instant,
 }
 
+#[derive(Debug, Clone, Default)]
+struct SharedBridgeSlots {
+    steam: Option<SharedBridgeOffer>,
+    eos: Option<SharedBridgeOffer>,
+    bepinex: Option<SharedBridgeOffer>,
+}
+
+impl SharedBridgeSlots {
+    fn slot(&self, kind: &str) -> Option<&Option<SharedBridgeOffer>> {
+        match kind.to_ascii_lowercase().as_str() {
+            "steam" => Some(&self.steam),
+            "eos" => Some(&self.eos),
+            "bepinex" => Some(&self.bepinex),
+            _ => None,
+        }
+    }
+
+    fn slot_mut(&mut self, kind: &str) -> Option<&mut Option<SharedBridgeOffer>> {
+        match kind.to_ascii_lowercase().as_str() {
+            "steam" => Some(&mut self.steam),
+            "eos" => Some(&mut self.eos),
+            "bepinex" => Some(&mut self.bepinex),
+            _ => None,
+        }
+    }
+}
+
+fn bridge_sync_meta(
+    kind: &str,
+) -> Result<
+    (
+        &'static str,
+        &'static str,
+        &'static str,
+        &'static str,
+        &'static str,
+    ),
+    String,
+> {
+    match kind.to_ascii_lowercase().as_str() {
+        "steam" => Ok((
+            "steam",
+            SHARED_STEAM_BRIDGE_SYNC_KEY,
+            "steam_bridge.lmbridge",
+            "Steam-моста",
+            "incoming_steam_bridge.lmbridge",
+        )),
+        "eos" => Ok((
+            "eos",
+            SHARED_EOS_BRIDGE_SYNC_KEY,
+            "eos_bridge.lmbridge",
+            "EOS-моста",
+            "incoming_eos_bridge.lmbridge",
+        )),
+        "bepinex" => Ok((
+            "bepinex",
+            SHARED_BEPINEX_LOADER_SYNC_KEY,
+            "bepinex_loader.lmbridge",
+            "загрузчика BepInEx",
+            "incoming_bepinex_loader.lmbridge",
+        )),
+        other => Err(format!("Неподдерживаемый тип P2P-моста: {other}")),
+    }
+}
+
 enum ActiveSession {
     Idle {
         error_message: Option<String>,
@@ -67,7 +133,7 @@ enum ActiveSession {
         host_manifest: ModManifest,
         mod_sync_server: Option<ModSyncServer>,
         shared_save: Option<SharedSaveOffer>,
-        shared_steam_bridge: Option<SharedBridgeOffer>,
+        shared_bridges: SharedBridgeSlots,
         remote_peers: Vec<RemotePeer>,
         last_beacon_at: Instant,
     },
@@ -85,7 +151,7 @@ enum ActiveSession {
         host_addr: SocketAddr,
         max_players: u8,
         shared_save: Option<SharedSaveOffer>,
-        shared_steam_bridge: Option<SharedBridgeOffer>,
+        shared_bridges: SharedBridgeSlots,
         last_attempt_at: Instant,
         attempts: u8,
     },
@@ -101,7 +167,7 @@ enum ActiveSession {
         mod_sync_port: Option<u16>,
         host_manifest: Option<ModManifest>,
         shared_save: Option<SharedSaveOffer>,
-        shared_steam_bridge: Option<SharedBridgeOffer>,
+        shared_bridges: SharedBridgeSlots,
         last_heartbeat_sent: Instant,
         last_host_seen: Instant,
     },
@@ -228,7 +294,7 @@ impl SessionManager {
                 max_players,
                 mod_sync_server,
                 shared_save,
-                shared_steam_bridge,
+                shared_bridges,
                 remote_peers,
                 ..
             } => {
@@ -263,7 +329,9 @@ impl SessionManager {
                     mod_sync_port: mod_sync_server.as_ref().map(|s| s.port()),
                     host_manifest: None,
                     shared_save: shared_save.clone(),
-                    shared_steam_bridge: shared_steam_bridge.clone(),
+                    shared_steam_bridge: shared_bridges.steam.clone(),
+                    shared_eos_bridge: shared_bridges.eos.clone(),
+                    shared_bepinex_loader: shared_bridges.bepinex.clone(),
                 }
             }
             ActiveSession::Joining {
@@ -287,6 +355,8 @@ impl SessionManager {
                 host_manifest: None,
                 shared_save: None,
                 shared_steam_bridge: None,
+                shared_eos_bridge: None,
+                shared_bepinex_loader: None,
             },
             ActiveSession::Reconnecting {
                 room_id,
@@ -296,7 +366,7 @@ impl SessionManager {
                 host_addr,
                 max_players,
                 shared_save,
-                shared_steam_bridge,
+                shared_bridges,
                 attempts,
                 ..
             } => SessionStateSnapshot {
@@ -316,7 +386,9 @@ impl SessionManager {
                 mod_sync_port: None,
                 host_manifest: None,
                 shared_save: shared_save.clone(),
-                shared_steam_bridge: shared_steam_bridge.clone(),
+                shared_steam_bridge: shared_bridges.steam.clone(),
+                shared_eos_bridge: shared_bridges.eos.clone(),
+                shared_bepinex_loader: shared_bridges.bepinex.clone(),
             },
             ActiveSession::Joined {
                 room_id,
@@ -330,7 +402,7 @@ impl SessionManager {
                 mod_sync_port,
                 host_manifest,
                 shared_save,
-                shared_steam_bridge,
+                shared_bridges,
                 ..
             } => SessionStateSnapshot {
                 status: "joined".to_string(),
@@ -347,7 +419,9 @@ impl SessionManager {
                 mod_sync_port: *mod_sync_port,
                 host_manifest: host_manifest.clone(),
                 shared_save: shared_save.clone(),
-                shared_steam_bridge: shared_steam_bridge.clone(),
+                shared_steam_bridge: shared_bridges.steam.clone(),
+                shared_eos_bridge: shared_bridges.eos.clone(),
+                shared_bepinex_loader: shared_bridges.bepinex.clone(),
             },
         };
 
@@ -623,7 +697,7 @@ impl SessionManager {
             host_manifest: game.inspection.mod_manifest,
             mod_sync_server,
             shared_save: None,
-            shared_steam_bridge: None,
+            shared_bridges: SharedBridgeSlots::default(),
             remote_peers: Vec::new(),
             last_beacon_at: Instant::now() - BEACON_INTERVAL,
         };
@@ -815,14 +889,12 @@ impl SessionManager {
         bundle_path: &str,
         variant: &str,
     ) -> Result<(), String> {
-        if !kind.eq_ignore_ascii_case("steam") {
-            return Err(format!("Неподдерживаемый тип P2P-моста: {kind}"));
-        }
+        let (norm_kind, sync_key, default_name, label, _) = bridge_sync_meta(kind)?;
         let (path, file_name, sha, size_bytes) =
-            Self::read_validated_bundle(bundle_path, "steam_bridge.lmbridge", "Steam-моста")?;
+            Self::read_validated_bundle(bundle_path, default_name, label)?;
 
         let offer = SharedBridgeOffer {
-            kind: "steam".to_string(),
+            kind: norm_kind.to_string(),
             file_name,
             sha256: sha,
             size_bytes,
@@ -833,20 +905,25 @@ impl SessionManager {
             ActiveSession::Hosting {
                 room_id,
                 mod_sync_server,
-                shared_steam_bridge,
+                shared_bridges,
                 remote_peers,
                 ..
             } => {
                 let srv = mod_sync_server.as_ref().ok_or_else(|| {
                     "TCP-канал передачи файлов для этой комнаты не запущен".to_string()
                 })?;
-                srv.register_file(SHARED_STEAM_BRIDGE_SYNC_KEY.to_string(), path);
-                *shared_steam_bridge = Some(offer.clone());
+                srv.register_file(sync_key.to_string(), path);
+                if let Some(slot) = shared_bridges.slot_mut(norm_kind) {
+                    *slot = Some(offer.clone());
+                }
                 let peers: Vec<SocketAddr> = remote_peers.iter().map(|rp| rp.sock_addr).collect();
                 (room_id.clone(), peers)
             }
             _ => {
-                return Err("Раздача LAN-моста по P2P доступна только хосту комнаты".to_string());
+                return Err(
+                    "Раздача LAN-мостов и загрузчиков по P2P доступна только хосту комнаты"
+                        .to_string(),
+                );
             }
         };
 
@@ -862,21 +939,20 @@ impl SessionManager {
     }
 
     pub fn download_shared_bridge(&mut self, kind: &str) -> Result<String, String> {
-        if !kind.eq_ignore_ascii_case("steam") {
-            return Err(format!("Неподдерживаемый тип P2P-моста: {kind}"));
-        }
+        let (norm_kind, sync_key, _, label, incoming_name) = bridge_sync_meta(kind)?;
         let (host_ip, sync_port, offer) = match &self.active {
             ActiveSession::Joined {
                 host_addr,
                 mod_sync_port,
-                shared_steam_bridge,
+                shared_bridges,
                 ..
             } => {
                 let port = mod_sync_port
                     .ok_or_else(|| "Хост не открыл TCP-канал передачи файлов".to_string())?;
-                let offer = shared_steam_bridge
-                    .clone()
-                    .ok_or_else(|| "Хост не поделился Steam LAN-мостом".to_string())?;
+                let offer = shared_bridges
+                    .slot(norm_kind)
+                    .and_then(|s| s.clone())
+                    .ok_or_else(|| format!("Хост не поделился {label} по P2P"))?;
                 (host_addr.ip().to_string(), port, offer)
             }
             _ => {
@@ -890,10 +966,10 @@ impl SessionManager {
         let out_path = download_single_file(
             &host_ip,
             sync_port,
-            SHARED_STEAM_BRIDGE_SYNC_KEY,
+            sync_key,
             &offer.sha256,
             &dest_dir,
-            "incoming_steam_bridge.lmbridge",
+            incoming_name,
         )?;
         Ok(out_path.to_string_lossy().to_string())
     }
@@ -992,7 +1068,7 @@ impl SessionManager {
                 host_addr,
                 max_players,
                 shared_save,
-                shared_steam_bridge,
+                shared_bridges,
                 last_heartbeat_sent,
                 last_host_seen,
                 ..
@@ -1007,7 +1083,7 @@ impl SessionManager {
                         host_addr: *host_addr,
                         max_players: *max_players,
                         shared_save: shared_save.clone(),
-                        shared_steam_bridge: shared_steam_bridge.clone(),
+                        shared_bridges: shared_bridges.clone(),
                         last_attempt_at: now,
                         attempts: 1,
                     };
@@ -1150,7 +1226,7 @@ impl SessionManager {
                     host_manifest,
                     mod_sync_server,
                     shared_save,
-                    shared_steam_bridge,
+                    shared_bridges,
                     remote_peers,
                     ..
                 } = &mut self.active
@@ -1232,7 +1308,9 @@ impl SessionManager {
                         mod_sync_port,
                         host_manifest: host_manifest.clone(),
                         shared_save: shared_save.clone(),
-                        shared_steam_bridge: shared_steam_bridge.clone(),
+                        shared_steam_bridge: shared_bridges.steam.clone(),
+                        shared_eos_bridge: shared_bridges.eos.clone(),
+                        shared_bepinex_loader: shared_bridges.bepinex.clone(),
                     };
                     let _ = self.transport.send_packet(from, &accept);
 
@@ -1255,6 +1333,8 @@ impl SessionManager {
                 host_manifest,
                 shared_save,
                 shared_steam_bridge,
+                shared_eos_bridge,
+                shared_bepinex_loader,
             } => {
                 let (expected_host, was_reconnecting) = match &self.active {
                     ActiveSession::Joining { host_addr, .. } => (Some(*host_addr), false),
@@ -1274,7 +1354,11 @@ impl SessionManager {
                         mod_sync_port,
                         host_manifest: Some(host_manifest),
                         shared_save,
-                        shared_steam_bridge,
+                        shared_bridges: SharedBridgeSlots {
+                            steam: shared_steam_bridge,
+                            eos: shared_eos_bridge,
+                            bepinex: shared_bepinex_loader,
+                        },
                         last_heartbeat_sent: now,
                         last_host_seen: now,
                     };
@@ -1337,15 +1421,21 @@ impl SessionManager {
                 if let ActiveSession::Joined {
                     room_id: active_room,
                     host_addr,
-                    shared_steam_bridge,
+                    shared_bridges,
                     last_host_seen,
                     ..
                 } = &mut self.active
                 {
                     if *host_addr == from && *active_room == room_id {
-                        *shared_steam_bridge = offer;
+                        if let Some(o) = offer {
+                            if let Some(slot) = shared_bridges.slot_mut(&o.kind) {
+                                *slot = Some(o);
+                            }
+                        } else {
+                            *shared_bridges = SharedBridgeSlots::default();
+                        }
                         *last_host_seen = now;
-                        logs.push("Хост раздал LAN-мост по P2P".to_string());
+                        logs.push("Хост раздал LAN-мост/лоадер по P2P".to_string());
                         self.dirty = true;
                     }
                 }
@@ -1991,6 +2081,44 @@ mod tests {
         assert_eq!(
             fs::read(&downloaded).unwrap(),
             b"LMSV1\0\0\0bridge-dll-bundle"
+        );
+
+        let eos_bundle = root_a.join("eos.lmbridge");
+        fs::write(&eos_bundle, b"LMSV1\0\0\0eos-dll-bundle").unwrap();
+        mgr_a
+            .publish_shared_bridge("eos", eos_bundle.to_str().unwrap(), "Nemirtingas")
+            .unwrap();
+
+        let bep_bundle = root_a.join("bep.lmbridge");
+        fs::write(&bep_bundle, b"LMSV1\0\0\0bepinex-bundle").unwrap();
+        mgr_a
+            .publish_shared_bridge("bepinex", bep_bundle.to_str().unwrap(), "BepInEx 5")
+            .unwrap();
+
+        for _ in 0..15 {
+            mgr_a.tick();
+            mgr_b.tick();
+            let sess = mgr_b.snapshot().session;
+            if sess.shared_eos_bridge.is_some() && sess.shared_bepinex_loader.is_some() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(
+            mgr_b.snapshot().session.shared_eos_bridge.unwrap().kind,
+            "eos"
+        );
+        assert_eq!(
+            mgr_b.snapshot().session.shared_bepinex_loader.unwrap().kind,
+            "bepinex"
+        );
+        assert_eq!(
+            fs::read(mgr_b.download_shared_bridge("eos").unwrap()).unwrap(),
+            b"LMSV1\0\0\0eos-dll-bundle"
+        );
+        assert_eq!(
+            fs::read(mgr_b.download_shared_bridge("bepinex").unwrap()).unwrap(),
+            b"LMSV1\0\0\0bepinex-bundle"
         );
 
         let _ = fs::remove_dir_all(&root_a);

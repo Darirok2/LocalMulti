@@ -266,6 +266,10 @@ pub struct SessionStateSnapshot {
     pub shared_save: Option<SharedSaveOffer>,
     #[serde(default)]
     pub shared_steam_bridge: Option<SharedBridgeOffer>,
+    #[serde(default)]
+    pub shared_eos_bridge: Option<SharedBridgeOffer>,
+    #[serde(default)]
+    pub shared_bepinex_loader: Option<SharedBridgeOffer>,
 }
 
 impl Default for SessionStateSnapshot {
@@ -286,6 +290,8 @@ impl Default for SessionStateSnapshot {
             host_manifest: None,
             shared_save: None,
             shared_steam_bridge: None,
+            shared_eos_bridge: None,
+            shared_bepinex_loader: None,
         }
     }
 }

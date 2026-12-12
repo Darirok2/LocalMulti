@@ -321,7 +321,7 @@ fn detect_networking_stack(dir: &Path) -> Vec<String> {
             } else if path.join("Binaries").is_dir() {
                 collect_stack_files_recursive(
                     &path.join("Binaries"),
-                    3,
+                    4,
                     &mut file_names,
                     &mut steamworks_sdk_ver,
                 );
@@ -429,8 +429,10 @@ fn recommend_mode(stack: &[String]) -> String {
     let has_photon = stack.iter().any(|s| s == "Photon");
     let has_unity_auth = stack.iter().any(|s| s == "Unity.Services.Authentication");
 
-    if has_photon && !has_steam && !has_eos {
-        "Облако Photon (требуется Steam или мод-транспорт)".to_string()
+    if has_photon && has_steam {
+        "Мультиплеер (Steamworks + Локальный Photon)".to_string()
+    } else if has_photon && !has_eos {
+        "Мультиплеер (Локальный Photon-сервер Zero-Overwrite)".to_string()
     } else if has_steam && has_purr {
         "Мультиплеер (Steamworks / PurrNet LAN Bridge)".to_string()
     } else if has_steam && has_unity_auth {
@@ -1427,5 +1429,29 @@ mod tests {
         assert!(!rels.contains(&"BepInEx/config/Huge.cfg"));
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn inspects_installed_photon_and_eos_steam_games_read_only_if_present() {
+        let repo_dir = Path::new(r"C:\Program Files (x86)\Steam\steamapps\common\REPO");
+        if repo_dir.is_dir() {
+            let insp = inspect_game_dir(repo_dir).unwrap();
+            assert!(insp.networking_stack.iter().any(|s| s == "Photon"));
+            assert!(insp
+                .networking_stack
+                .iter()
+                .any(|s| s.starts_with("Steamworks")));
+            assert!(insp.recommended_mode.contains("Photon"));
+        }
+
+        let solarpunk_dir = Path::new(r"C:\Program Files (x86)\Steam\steamapps\common\Solarpunk");
+        if solarpunk_dir.is_dir() {
+            let insp = inspect_game_dir(solarpunk_dir).unwrap();
+            assert_eq!(insp.engine, "Unreal Engine");
+            assert!(insp
+                .networking_stack
+                .iter()
+                .any(|s| s == "Epic Online Services"));
+        }
     }
 }

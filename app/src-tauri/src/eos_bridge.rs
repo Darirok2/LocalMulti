@@ -167,6 +167,37 @@ fn collect_eos_candidates(
     }
 }
 
+pub(crate) fn install_eos_from_extracted(
+    extract_dir: &Path,
+    eos_bridge_dir: &Path,
+) -> Result<Vec<String>, String> {
+    let mut cands_64 = Vec::new();
+    let mut cands_32 = Vec::new();
+    collect_eos_candidates(extract_dir, 0, &mut cands_64, &mut cands_32);
+
+    let src64 = cands_64
+        .into_iter()
+        .next()
+        .ok_or_else(|| "В архиве не найден EOSSDK-Win64-Shipping.dll".to_string())?;
+    validate_pe_dll_file(&src64)?;
+
+    fs::create_dir_all(eos_bridge_dir)
+        .map_err(|e| format!("Не удалось создать папку EOS-моста: {e}"))?;
+    let mut installed_files = Vec::new();
+    fs::copy(&src64, eos_bridge_dir.join("EOSSDK-Win64-Shipping.dll"))
+        .map_err(|e| format!("Не удалось скопировать EOSSDK-Win64-Shipping.dll: {e}"))?;
+    installed_files.push("EOSSDK-Win64-Shipping.dll".to_string());
+
+    if let Some(src32) = cands_32.into_iter().next() {
+        if validate_pe_dll_file(&src32).is_ok() {
+            fs::copy(&src32, eos_bridge_dir.join("EOSSDK-Win32-Shipping.dll"))
+                .map_err(|e| format!("Не удалось скопировать EOSSDK-Win32-Shipping.dll: {e}"))?;
+            installed_files.push("EOSSDK-Win32-Shipping.dll".to_string());
+        }
+    }
+    Ok(installed_files)
+}
+
 /// Imports an external EOS LAN emulator (`EOSSDK-Win64-Shipping.dll`) from a local `.7z`/`.zip` archive or `.dll` file.
 pub fn import_eos_bridge_from_path(
     data_root: &Path,
@@ -212,32 +243,7 @@ pub fn import_eos_bridge_from_path(
 
         let extract_dir = tmp_root.join("extracted");
         extract_archive_to_dir(source_path, file_name, &extract_dir)?;
-
-        let mut cands_64 = Vec::new();
-        let mut cands_32 = Vec::new();
-        collect_eos_candidates(&extract_dir, 0, &mut cands_64, &mut cands_32);
-
-        let src64 = cands_64
-            .into_iter()
-            .next()
-            .ok_or_else(|| "В архиве не найден EOSSDK-Win64-Shipping.dll".to_string())?;
-        validate_pe_dll_file(&src64)?;
-
-        fs::create_dir_all(eos_bridge_dir)
-            .map_err(|e| format!("Не удалось создать папку EOS-моста: {e}"))?;
-        let mut installed_files = Vec::new();
-        fs::copy(&src64, eos_bridge_dir.join("EOSSDK-Win64-Shipping.dll"))
-            .map_err(|e| format!("Не удалось скопировать EOSSDK-Win64-Shipping.dll: {e}"))?;
-        installed_files.push("EOSSDK-Win64-Shipping.dll".to_string());
-
-        if let Some(src32) = cands_32.into_iter().next() {
-            if validate_pe_dll_file(&src32).is_ok() {
-                fs::copy(&src32, eos_bridge_dir.join("EOSSDK-Win32-Shipping.dll")).map_err(
-                    |e| format!("Не удалось скопировать EOSSDK-Win32-Shipping.dll: {e}"),
-                )?;
-                installed_files.push("EOSSDK-Win32-Shipping.dll".to_string());
-            }
-        }
+        let installed_files = install_eos_from_extracted(&extract_dir, eos_bridge_dir)?;
 
         return Ok(EosBridgeInstallResult {
             variant: "Nemirtingas / EOS архив".to_string(),

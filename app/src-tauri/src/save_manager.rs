@@ -92,7 +92,36 @@ fn name_variants(game_name: &str) -> Vec<String> {
     vars
 }
 
-/// Read-only discovery of a user's save directory for Unity / Unreal / general PC games.
+/// Reads Unity `<Game>_Data/app.info` read-only (`line 1 = company`, `line 2 = product`).
+pub fn read_unity_app_info(game_dir: &Path) -> Option<(String, String)> {
+    let entries = fs::read_dir(game_dir).ok()?;
+    for entry in entries.flatten() {
+        let p = entry.path();
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if !ft.is_dir() || ft.is_symlink() {
+            continue;
+        }
+        let is_data = p
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.to_ascii_lowercase().ends_with("_data"));
+        if !is_data {
+            continue;
+        }
+        let app_info = p.join("app.info");
+        if let Ok(content) = fs::read_to_string(&app_info) {
+            let mut lines = content.lines().map(str::trim).filter(|s| !s.is_empty());
+            if let (Some(company), Some(product)) = (lines.next(), lines.next()) {
+                return Some((company.to_string(), product.to_string()));
+            }
+        }
+    }
+    None
+}
+
+/// Read-only discovery of a user's save directory for Unity / Unreal / Godot / general PC games.
 pub fn resolve_game_save_dir(
     game_name: &str,
     engine: &str,
@@ -110,6 +139,17 @@ pub fn resolve_game_save_dir(
 
     if let Ok(profile) = std::env::var("USERPROFILE") {
         let local_low = PathBuf::from(&profile).join("AppData").join("LocalLow");
+        if engine.contains("Unity") {
+            if let Some((company, product)) = read_unity_app_info(game_dir) {
+                let exact = local_low.join(company).join(product);
+                if exact.is_dir()
+                    && validate_save_dir_safe(&exact, game_dir).is_ok()
+                    && dir_contains_files(&exact)
+                {
+                    return Some(exact);
+                }
+            }
+        }
         if engine.contains("Unity") && local_low.is_dir() {
             if let Ok(pubs) = fs::read_dir(&local_low) {
                 for pub_entry in pubs.flatten() {
@@ -126,6 +166,19 @@ pub fn resolve_game_save_dir(
                             return Some(candidate);
                         }
                     }
+                }
+            }
+        }
+
+        let my_games = PathBuf::from(&profile).join("Documents").join("My Games");
+        if my_games.is_dir() {
+            for v in &variants {
+                let candidate = my_games.join(v);
+                if candidate.is_dir()
+                    && validate_save_dir_safe(&candidate, game_dir).is_ok()
+                    && dir_contains_files(&candidate)
+                {
+                    return Some(candidate);
                 }
             }
         }
@@ -153,6 +206,18 @@ pub fn resolve_game_save_dir(
 
     if let Ok(roaming) = std::env::var("APPDATA") {
         let base = PathBuf::from(roaming);
+        if engine.contains("Godot") {
+            let godot_data = base.join("Godot").join("app_userdata");
+            for v in &variants {
+                let candidate = godot_data.join(v);
+                if candidate.is_dir()
+                    && validate_save_dir_safe(&candidate, game_dir).is_ok()
+                    && dir_contains_files(&candidate)
+                {
+                    return Some(candidate);
+                }
+            }
+        }
         for v in &variants {
             let candidate = base.join(v);
             if candidate.is_dir()
@@ -644,5 +709,26 @@ mod tests {
         assert!(validate_safe_rel_path("../evil.dll").is_err());
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn parses_unity_app_info_and_reads_installed_repo_read_only_if_present() {
+        let root = temp_root("appinfo");
+        let data_dir = root.join("CoolCoop_Data");
+        fs::create_dir_all(&data_dir).unwrap();
+        fs::write(data_dir.join("app.info"), "Indie Studio\nCool Coop\n").unwrap();
+        assert_eq!(
+            read_unity_app_info(&root),
+            Some(("Indie Studio".to_string(), "Cool Coop".to_string()))
+        );
+        let _ = fs::remove_dir_all(&root);
+
+        let repo_dir = Path::new(r"C:\Program Files (x86)\Steam\steamapps\common\REPO");
+        if repo_dir.is_dir() {
+            assert_eq!(
+                read_unity_app_info(repo_dir),
+                Some(("semiwork".to_string(), "REPO".to_string()))
+            );
+        }
     }
 }
