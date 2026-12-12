@@ -754,6 +754,22 @@ impl SessionManager {
 
         self.leave_or_close_internal();
 
+        if parsed_ip.is_loopback()
+            && self.transport.effective_bind_ip() != Ipv4Addr::UNSPECIFIED
+            && !self.transport.effective_bind_ip().is_loopback()
+        {
+            self.transport
+                .update_network(
+                    Ipv4Addr::UNSPECIFIED,
+                    self.transport.local_session_port(),
+                    self.broadcast_addrs.clone(),
+                    self.local_loopback_discovery,
+                )
+                .map_err(|e| {
+                    format!("Не удалось переключить локальный UDP-сокет на loopback: {e}")
+                })?;
+        }
+
         let host_addr = SocketAddr::V4(SocketAddrV4::new(parsed_ip, session_port));
         self.send_join_request_for_game(host_addr, &game)?;
 

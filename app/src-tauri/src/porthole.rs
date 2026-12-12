@@ -28,6 +28,13 @@ pub struct PortholeStatus {
     pub game_endpoint: Option<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PortholeReadyPort {
+    pub proto: String,
+    pub remote_port: u16,
+    pub local_endpoint: String,
+}
+
 #[derive(Default)]
 struct PortholeState {
     custom_exe: Option<PathBuf>,
@@ -218,6 +225,8 @@ impl PortholeManager {
 
         st.clear_active();
 
+        let target_session_port = expected_session_port.unwrap_or(47821);
+        let remap_arg = format!("{target_session_port}:0");
         let cfg_path = ensure_isolated_config_file()?;
         let mut cmd = Command::new(&exe);
         if let Some(dir) = exe.parent() {
@@ -229,6 +238,8 @@ impl PortholeManager {
             &cfg_path.to_string_lossy(),
             "connect",
             "--auto-approve",
+            "--remap",
+            &remap_arg,
             &valid_code,
         ])
         .stdin(Stdio::null())
@@ -244,8 +255,8 @@ impl PortholeManager {
 
         let stdout = child.stdout.take();
         let stderr = child.stderr.take();
-        let endpoints = match wait_for_local_endpoints(stdout, stderr) {
-            Ok(eps) => eps,
+        let (ready_ports, fallback_endpoints) = match wait_for_local_endpoints(stdout, stderr) {
+            Ok(res) => res,
             Err(err) => {
                 let _ = child.kill();
                 let _ = child.wait();
@@ -254,7 +265,7 @@ impl PortholeManager {
         };
 
         let (primary_ep, secondary_ep) =
-            select_session_and_game_endpoints(&endpoints, expected_session_port);
+            select_ready_ports(&ready_ports, &fallback_endpoints, expected_session_port);
         let secondary_port = secondary_ep.as_deref().and_then(extract_endpoint_port);
 
         st.active_child = Some(child);
@@ -619,11 +630,74 @@ fn collect_loopback_endpoints_in_value(val: &Value, out: &mut Vec<String>) {
     }
 }
 
+pub fn parse_port_ready_from_line(line: &str) -> Option<PortholeReadyPort> {
+    let trimmed = line.trim();
+    if !trimmed.starts_with('{') {
+        return None;
+    }
+    let v = serde_json::from_str::<Value>(trimmed).ok()?;
+    if v.get("event").and_then(|x| x.as_str()) != Some("port_ready") {
+        return None;
+    }
+    let local_raw = v.get("local").and_then(|x| x.as_str())?.trim();
+    let port_local = local_raw
+        .strip_prefix("127.0.0.1:")
+        .and_then(|p| p.parse::<u16>().ok())
+        .filter(|&p| p >= 1024)?;
+    let local_endpoint = format!("127.0.0.1:{port_local}");
+    let remote_port = v
+        .get("port")
+        .and_then(|x| x.as_u64())
+        .and_then(|p| u16::try_from(p).ok())
+        .unwrap_or(port_local);
+    let proto = v
+        .get("proto")
+        .and_then(|x| x.as_str())
+        .unwrap_or("udp")
+        .to_ascii_lowercase();
+    Some(PortholeReadyPort {
+        proto,
+        remote_port,
+        local_endpoint,
+    })
+}
+
+pub fn parse_porthole_denied_from_line(line: &str) -> Option<String> {
+    let trimmed = line.trim();
+    if !trimmed.starts_with('{') {
+        return None;
+    }
+    let v = serde_json::from_str::<Value>(trimmed).ok()?;
+    if v.get("event").and_then(|x| x.as_str()) != Some("denied") {
+        return None;
+    }
+    let reason = v
+        .get("reason")
+        .and_then(|x| x.as_str())
+        .unwrap_or("unknown");
+    Some(match reason {
+        "friends_only" => {
+            "Porthole отклонил вход: хост и участник должны быть в друзьях в Steam".to_string()
+        }
+        other => format!("Porthole отклонил подключение ({other})"),
+    })
+}
+
 pub fn extract_loopback_endpoints_from_line(line: &str) -> Vec<String> {
     let trimmed = line.trim();
     let mut out = Vec::new();
     if trimmed.starts_with('{') {
         if let Ok(v) = serde_json::from_str::<Value>(trimmed) {
+            let ev = v.get("event").and_then(|x| x.as_str()).unwrap_or("");
+            if ev == "port_offered" {
+                return out;
+            }
+            if ev == "port_ready" {
+                if let Some(local_val) = v.get("local") {
+                    collect_loopback_endpoints_in_value(local_val, &mut out);
+                }
+                return out;
+            }
             collect_loopback_endpoints_in_value(&v, &mut out);
             return out;
         }
@@ -705,13 +779,31 @@ fn wait_for_share_code(
     spawn_pipe_collector(stderr, tx, true);
 
     let deadline = std::time::Instant::now() + Duration::from_secs(12);
+    let mut lobby_deadline: Option<std::time::Instant> = None;
+    let mut found_code: Option<String> = None;
     let mut last_lines = Vec::new();
-    while std::time::Instant::now() < deadline {
-        if let Ok(item) = rx.recv_timeout(Duration::from_millis(200)) {
+    loop {
+        let now = std::time::Instant::now();
+        let active_deadline = lobby_deadline.map_or(deadline, |ld| ld.min(deadline));
+        if now >= active_deadline {
+            break;
+        }
+        let wait = (active_deadline - now).min(Duration::from_millis(200));
+        if let Ok(item) = rx.recv_timeout(wait) {
             let line = match item {
                 PipeLine::Stdout(s) => {
                     if let Some(code) = parse_share_code_from_line(&s) {
-                        return Ok(code);
+                        found_code = Some(code);
+                        if lobby_deadline.is_none() {
+                            lobby_deadline =
+                                Some(std::time::Instant::now() + Duration::from_secs(2));
+                        }
+                    }
+                    if found_code.is_some()
+                        && s.contains("\"event\"")
+                        && s.contains("\"lobby_ready\"")
+                    {
+                        break;
                     }
                     s
                 }
@@ -722,6 +814,9 @@ fn wait_for_share_code(
                 last_lines.push(line);
             }
         }
+    }
+    if let Some(code) = found_code {
+        return Ok(code);
     }
     Err(format_porthole_error(
         "Не удалось получить SHARE_CODE от Porthole",
@@ -800,6 +895,45 @@ pub fn select_session_and_game_endpoints(
     (primary_ep, secondary_ep)
 }
 
+pub fn select_ready_ports(
+    ready: &[PortholeReadyPort],
+    fallback_eps: &[String],
+    expected_session_port: Option<u16>,
+) -> (Option<String>, Option<String>) {
+    if ready.is_empty() {
+        return select_session_and_game_endpoints(fallback_eps, expected_session_port);
+    }
+
+    let target_session_port = expected_session_port.unwrap_or(47821);
+    let primary = ready
+        .iter()
+        .find(|p| p.proto == "udp" && p.remote_port == target_session_port)
+        .or_else(|| {
+            ready
+                .iter()
+                .find(|p| p.proto == "udp" && !matches!(p.remote_port, 47584 | 5055 | 5056 | 5058))
+        })
+        .or_else(|| ready.first());
+
+    let primary_remote = primary.map(|p| p.remote_port);
+    let primary_local = primary.map(|p| p.local_endpoint.as_str());
+
+    let secondary = ready
+        .iter()
+        .find(|p| p.remote_port == 47584 && Some(p.local_endpoint.as_str()) != primary_local)
+        .or_else(|| {
+            ready.iter().find(|p| {
+                Some(p.remote_port) != primary_remote
+                    && Some(p.local_endpoint.as_str()) != primary_local
+            })
+        });
+
+    (
+        primary.map(|p| p.local_endpoint.clone()),
+        secondary.map(|p| p.local_endpoint.clone()),
+    )
+}
+
 fn extract_endpoint_port(ep: &str) -> Option<u16> {
     ep.rsplit_once(':').and_then(|(_, p)| p.parse::<u16>().ok())
 }
@@ -807,11 +941,12 @@ fn extract_endpoint_port(ep: &str) -> Option<u16> {
 fn wait_for_local_endpoints(
     stdout: Option<std::process::ChildStdout>,
     stderr: Option<std::process::ChildStderr>,
-) -> Result<Vec<String>, String> {
+) -> Result<(Vec<PortholeReadyPort>, Vec<String>), String> {
     let (tx, rx) = mpsc::channel();
     spawn_pipe_collector(stdout, tx.clone(), false);
     spawn_pipe_collector(stderr, tx, true);
 
+    let mut ready_ports: Vec<PortholeReadyPort> = Vec::new();
     let mut endpoints = Vec::new();
     let deadline = std::time::Instant::now() + Duration::from_secs(20);
     let mut drain_deadline: Option<std::time::Instant> = None;
@@ -827,6 +962,22 @@ fn wait_for_local_endpoints(
         if let Ok(item) = rx.recv_timeout(wait_ms) {
             let line = match item {
                 PipeLine::Stdout(s) => {
+                    if let Some(denied_err) = parse_porthole_denied_from_line(&s) {
+                        return Err(denied_err);
+                    }
+                    if let Some(rp) = parse_port_ready_from_line(&s) {
+                        if !endpoints.contains(&rp.local_endpoint) {
+                            endpoints.push(rp.local_endpoint.clone());
+                        }
+                        if !ready_ports.contains(&rp) {
+                            ready_ports.push(rp);
+                        }
+                        if drain_deadline.is_none() {
+                            drain_deadline =
+                                Some(std::time::Instant::now() + Duration::from_millis(750));
+                        }
+                        continue;
+                    }
                     let parsed = extract_loopback_endpoints_from_line(&s);
                     if !parsed.is_empty() {
                         for ep in parsed {
@@ -836,13 +987,18 @@ fn wait_for_local_endpoints(
                         }
                         if drain_deadline.is_none() {
                             drain_deadline =
-                                Some(std::time::Instant::now() + Duration::from_millis(450));
+                                Some(std::time::Instant::now() + Duration::from_millis(750));
                         }
                         continue;
                     }
                     s
                 }
-                PipeLine::Stderr(s) => s,
+                PipeLine::Stderr(s) => {
+                    if let Some(denied_err) = parse_porthole_denied_from_line(&s) {
+                        return Err(denied_err);
+                    }
+                    s
+                }
             };
             if !line.is_empty() && !line.starts_with("{\"event\":\"tick\"") && last_lines.len() < 8
             {
@@ -851,13 +1007,13 @@ fn wait_for_local_endpoints(
         }
     }
 
-    if endpoints.is_empty() {
+    if ready_ports.is_empty() && endpoints.is_empty() {
         Err(format_porthole_error(
             "Не удалось получить локальный адрес туннеля Porthole",
             &last_lines,
         ))
     } else {
-        Ok(endpoints)
+        Ok((ready_ports, endpoints))
     }
 }
 
@@ -965,5 +1121,35 @@ mod tests {
             build_expose_backends("0.0.0.0", 27150, None, true),
             "udp/127.0.0.1:27150,udp/127.0.0.1:5058,udp/127.0.0.1:5055,udp/127.0.0.1:5056"
         );
+    }
+
+    #[test]
+    fn ignores_port_offered_and_selects_remapped_port_ready() {
+        let offered =
+            r#"{"event":"port_offered","label":"127.0.0.1:47821","port":47821,"proto":"udp"}"#;
+        assert!(extract_loopback_endpoints_from_line(offered).is_empty());
+        assert_eq!(parse_port_ready_from_line(offered), None);
+
+        let ready_game =
+            r#"{"event":"port_ready","local":"127.0.0.1:47584","port":47584,"proto":"udp"}"#;
+        let ready_sess =
+            r#"{"event":"port_ready","local":"127.0.0.1:59406","port":47821,"proto":"udp"}"#;
+        assert_eq!(
+            extract_loopback_endpoints_from_line(ready_sess),
+            vec!["127.0.0.1:59406".to_string()]
+        );
+
+        let ready = vec![
+            parse_port_ready_from_line(ready_game).unwrap(),
+            parse_port_ready_from_line(ready_sess).unwrap(),
+        ];
+        let (primary, secondary) = select_ready_ports(&ready, &[], Some(47821));
+        assert_eq!(primary.as_deref(), Some("127.0.0.1:59406"));
+        assert_eq!(secondary.as_deref(), Some("127.0.0.1:47584"));
+
+        let denied = r#"{"event":"denied","reason":"friends_only","wait_seconds":0}"#;
+        assert!(parse_porthole_denied_from_line(denied)
+            .unwrap()
+            .contains("друзьях"));
     }
 }
