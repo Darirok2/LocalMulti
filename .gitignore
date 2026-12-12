@@ -2,8 +2,6 @@
 target/
 dist/
 installer/payload/*.lmpak
-**/bin/
-**/obj/
 **/*.user
 **/*.suo
 .vs/
