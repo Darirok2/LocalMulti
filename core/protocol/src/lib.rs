@@ -234,6 +234,16 @@ pub struct SharedSaveOffer {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
+pub struct SharedBridgeOffer {
+    pub kind: String,
+    pub file_name: String,
+    pub sha256: String,
+    pub size_bytes: u64,
+    pub variant: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
 pub struct SessionStateSnapshot {
     pub status: String,
     pub room_id: Option<String>,
@@ -252,6 +262,8 @@ pub struct SessionStateSnapshot {
     pub host_manifest: Option<ModManifest>,
     #[serde(default)]
     pub shared_save: Option<SharedSaveOffer>,
+    #[serde(default)]
+    pub shared_steam_bridge: Option<SharedBridgeOffer>,
 }
 
 impl Default for SessionStateSnapshot {
@@ -271,6 +283,7 @@ impl Default for SessionStateSnapshot {
             mod_sync_port: None,
             host_manifest: None,
             shared_save: None,
+            shared_steam_bridge: None,
         }
     }
 }

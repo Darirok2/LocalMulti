@@ -1726,6 +1726,7 @@ name = "localmulti-app"
 version = "0.4.1"
 dependencies = [
  "base64 0.23.1",
+ "flate2",
  "localmulti-protocol",
  "serde",
  "serde_json",

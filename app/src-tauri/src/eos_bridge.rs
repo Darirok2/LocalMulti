@@ -91,6 +91,7 @@ pub fn prepare_eos_bridge_runtime(
     let (broadcast_targets, broadcast_ipv4s) = collect_broadcast_lists(
         params.host_addr.as_deref(),
         &params.peer_addrs,
+        &[],
         params.porthole_game_endpoint.as_deref(),
     );
 

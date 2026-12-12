@@ -462,6 +462,27 @@ fn set_profile(
     expect_state(payload)
 }
 
+fn publish_host_steam_bridge_if_ready(app: &AppState) -> Option<DaemonStateSnapshot> {
+    let root = local_data_root();
+    let steam_dir = root.join("bridges").join("steamworks");
+    if !steam_dir.join("steam_api64.dll").is_file() {
+        return None;
+    }
+    let tmp_dir = root.join("tmp");
+    let _ = std::fs::create_dir_all(&tmp_dir);
+    let bundle_path = tmp_dir.join("shared_steam_bridge.lmbridge");
+    save_manager::pack_snapshot_to_bundle(&steam_dir, &bundle_path).ok()?;
+    let payload = app
+        .daemon
+        .send_command(IpcCommand::PublishSharedBridge {
+            kind: "steam".to_string(),
+            bundle_path: bundle_path.to_string_lossy().to_string(),
+            variant: "Steam LAN-мост".to_string(),
+        })
+        .ok()?;
+    expect_state(payload).ok()
+}
+
 #[tauri::command]
 fn host_room(
     app: State<'_, AppState>,
@@ -476,7 +497,8 @@ fn host_room(
         max_players,
         session_port,
     })?;
-    expect_state(payload)
+    let initial = expect_state(payload)?;
+    Ok(publish_host_steam_bridge_if_ready(&app).unwrap_or(initial))
 }
 
 #[tauri::command]
@@ -568,27 +590,69 @@ fn read_bridge_log() -> Result<String, String> {
 }
 
 #[tauri::command]
-async fn install_steam_bridge() -> Result<steam_bridge::SteamBridgeInstallResult, String> {
-    tauri::async_runtime::spawn_blocking(|| {
+async fn install_steam_bridge(
+    app: State<'_, AppState>,
+) -> Result<steam_bridge::SteamBridgeInstallResult, String> {
+    let res = tauri::async_runtime::spawn_blocking(|| {
         let data_root = local_data_root();
         let steam_dir = data_root.join("bridges").join("steamworks");
         steam_bridge::install_gbe_fork_steam_bridge(&data_root, &steam_dir)
     })
     .await
-    .map_err(|e| format!("Ошибка фоновой задачи установки Steam-моста: {e}"))?
+    .map_err(|e| format!("Ошибка фоновой задачи установки Steam-моста: {e}"))??;
+    let _ = publish_host_steam_bridge_if_ready(&app);
+    Ok(res)
 }
 
 #[tauri::command]
 async fn import_steam_bridge(
+    app: State<'_, AppState>,
     file_path: String,
 ) -> Result<steam_bridge::SteamBridgeInstallResult, String> {
-    tauri::async_runtime::spawn_blocking(move || {
+    let res = tauri::async_runtime::spawn_blocking(move || {
         let data_root = local_data_root();
         let steam_dir = data_root.join("bridges").join("steamworks");
         steam_bridge::import_steam_bridge_from_path(&data_root, &steam_dir, Path::new(&file_path))
     })
     .await
-    .map_err(|e| format!("Ошибка фоновой задачи импорта Steam-моста: {e}"))?
+    .map_err(|e| format!("Ошибка фоновой задачи импорта Steam-моста: {e}"))??;
+    let _ = publish_host_steam_bridge_if_ready(&app);
+    Ok(res)
+}
+
+#[tauri::command]
+fn accept_shared_steam_bridge(app: State<'_, AppState>) -> Result<BridgesStatus, String> {
+    let payload = app.daemon.send_command(IpcCommand::DownloadSharedBridge {
+        kind: "steam".to_string(),
+    })?;
+    let bundle_path = match payload {
+        Some(IpcPayload::PathValue { path }) => PathBuf::from(path),
+        _ => return Err("Демон не вернул путь к скачанному Steam-мосту".to_string()),
+    };
+
+    let data_root = local_data_root();
+    let extract_dir = data_root
+        .join("tmp")
+        .join(format!("steam_bridge_in_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&extract_dir);
+    let unpack_res: Result<(), String> = (|| {
+        save_manager::unpack_bundle_to_dir(&bundle_path, &extract_dir)?;
+        let (api64_src, api32_opt, _) = steam_bridge::find_extracted_steam_dlls(&extract_dir)?;
+        let steam_dir = data_root.join("bridges").join("steamworks");
+        std::fs::create_dir_all(&steam_dir)
+            .map_err(|e| format!("Не удалось создать папку Steam-моста: {e}"))?;
+        std::fs::copy(&api64_src, steam_dir.join("steam_api64.dll"))
+            .map_err(|e| format!("Не удалось сохранить steam_api64.dll: {e}"))?;
+        if let Some(api32_src) = api32_opt {
+            let _ = std::fs::copy(&api32_src, steam_dir.join("steam_api.dll"));
+        }
+        Ok(())
+    })();
+
+    let _ = std::fs::remove_dir_all(&extract_dir);
+    let _ = std::fs::remove_file(&bundle_path);
+    unpack_res?;
+    Ok(compute_bridges_status())
 }
 
 #[tauri::command]
@@ -1267,6 +1331,7 @@ fn launch_game(
                 session_role: state.session.status.clone(),
                 host_addr: state.session.host_addr.clone(),
                 peer_addrs: peer_addrs.clone(),
+                extra_broadcast_addrs: state.broadcast_addrs.clone(),
                 porthole_game_endpoint: porthole_status.game_endpoint.clone(),
                 custom_game_port: game_port,
                 overlay_enabled: enable_overlay.unwrap_or(true),
@@ -1317,6 +1382,7 @@ fn launch_game(
             broadcast_ipv4s = steam_bridge::collect_broadcast_lists(
                 state.session.host_addr.as_deref(),
                 &peer_addrs,
+                &state.broadcast_addrs,
                 porthole_status.game_endpoint.as_deref(),
             )
             .1;
@@ -1516,6 +1582,7 @@ pub fn run() {
             read_bridge_log,
             install_steam_bridge,
             import_steam_bridge,
+            accept_shared_steam_bridge,
             import_eos_bridge,
             launch_game,
             spawn_second_instance

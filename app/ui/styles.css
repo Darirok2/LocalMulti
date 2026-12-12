@@ -1649,6 +1649,61 @@ select:focus {
   flex-shrink: 0;
 }
 
+.lib-rooms-banner {
+  padding: 12px 15px;
+  gap: 9px;
+  border-color: var(--ok-border);
+  background: rgba(19, 24, 34, 0.92);
+  flex-shrink: 0;
+}
+
+.lib-rooms-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.lib-rooms-title-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.lib-rooms-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.lib-room-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 8px 11px;
+  border-radius: 5px;
+  background: var(--input);
+  border: 1px solid var(--border);
+  min-width: 0;
+}
+
+.lib-room-meta {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  overflow: hidden;
+  flex-wrap: wrap;
+  font-size: 12.5px;
+}
+
+.lib-room-name {
+  font-weight: 600;
+  color: var(--text);
+}
+
 #sgQuickJoinCodeInput {
   width: 175px;
   height: 28px;

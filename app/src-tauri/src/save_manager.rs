@@ -458,24 +458,17 @@ fn validate_safe_rel_path(rel: &str) -> Result<PathBuf, String> {
     Ok(clean)
 }
 
-/// Unpacks an `LMSV1` `.lmsave` bundle into `target_save_dir` after creating a local pre-overwrite backup.
-pub fn unpack_bundle_to_save_dir(
-    bundle_path: &Path,
-    target_save_dir: &Path,
-    game_dir: &Path,
-    data_root: &Path,
-    game_id: &str,
-) -> Result<usize, String> {
-    let valid_target = validate_save_dir_safe(target_save_dir, game_dir)?;
-    let raw = fs::read(bundle_path)
-        .map_err(|e| format!("Не удалось прочитать полученное сохранение: {e}"))?;
+/// Unpacks a verified `LMSV1` bundle directly into an isolated staging directory.
+pub fn unpack_bundle_to_dir(bundle_path: &Path, target_dir: &Path) -> Result<usize, String> {
+    let raw =
+        fs::read(bundle_path).map_err(|e| format!("Не удалось прочитать пакет LMSV1: {e}"))?;
     if raw.len() < 12 || &raw[0..8] != SAVE_BUNDLE_MAGIC {
-        return Err("Некорректный формат пакета сохранения (ожидается LMSV1)".to_string());
+        return Err("Некорректный формат пакета (ожидается LMSV1)".to_string());
     }
 
     let count = u32::from_le_bytes(raw[8..12].try_into().unwrap()) as usize;
     if count == 0 || count > 10_000 {
-        return Err("Недопустимое число файлов в пакете сохранения".to_string());
+        return Err("Недопустимое число файлов в пакете LMSV1".to_string());
     }
 
     let mut pos = 12usize;
@@ -506,6 +499,27 @@ pub fn unpack_bundle_to_save_dir(
         staged.push((clean_rel, data));
     }
 
+    for (rel, data) in &staged {
+        let dst = target_dir.join(rel);
+        if let Some(parent) = dst.parent() {
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("Не удалось создать папку {}: {e}", parent.display()))?;
+        }
+        fs::write(&dst, data)
+            .map_err(|e| format!("Не удалось записать файл {}: {e}", dst.display()))?;
+    }
+    Ok(staged.len())
+}
+
+/// Unpacks an `LMSV1` `.lmsave` bundle into `target_save_dir` after creating a local pre-overwrite backup.
+pub fn unpack_bundle_to_save_dir(
+    bundle_path: &Path,
+    target_save_dir: &Path,
+    game_dir: &Path,
+    data_root: &Path,
+    game_id: &str,
+) -> Result<usize, String> {
+    let valid_target = validate_save_dir_safe(target_save_dir, game_dir)?;
     if dir_contains_files(&valid_target) {
         let _ = create_save_snapshot(
             data_root,
@@ -515,17 +529,7 @@ pub fn unpack_bundle_to_save_dir(
             "Перед принятием мира",
         );
     }
-
-    for (rel, data) in &staged {
-        let dst = valid_target.join(rel);
-        if let Some(parent) = dst.parent() {
-            fs::create_dir_all(parent)
-                .map_err(|e| format!("Не удалось создать папку {}: {e}", parent.display()))?;
-        }
-        fs::write(&dst, data)
-            .map_err(|e| format!("Не удалось записать файл {}: {e}", dst.display()))?;
-    }
-    Ok(staged.len())
+    unpack_bundle_to_dir(bundle_path, &valid_target)
 }
 
 /// Automatically snapshots saves before game launch if the newest snapshot is older than 60s.

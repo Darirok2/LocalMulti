@@ -354,6 +354,29 @@ fn handle_command(
             ),
             Err(e) => (IpcResponse::failure(id, e), false),
         },
+        IpcCommand::PublishSharedBridge {
+            kind,
+            bundle_path,
+            variant,
+        } => match manager.publish_shared_bridge(&kind, &bundle_path, &variant) {
+            Ok(()) => (
+                IpcResponse::success(
+                    id,
+                    Some(IpcPayload::State {
+                        state: manager.snapshot(),
+                    }),
+                ),
+                false,
+            ),
+            Err(e) => (IpcResponse::failure(id, e), false),
+        },
+        IpcCommand::DownloadSharedBridge { kind } => match manager.download_shared_bridge(&kind) {
+            Ok(path) => (
+                IpcResponse::success(id, Some(IpcPayload::PathValue { path })),
+                false,
+            ),
+            Err(e) => (IpcResponse::failure(id, e), false),
+        },
         IpcCommand::RefreshDiscovery => {
             manager.refresh_discovery();
             (

@@ -57,8 +57,8 @@ mod win {
         WinHttpOpenRequest, WinHttpQueryDataAvailable, WinHttpQueryHeaders, WinHttpReadData,
         WinHttpReceiveResponse, WinHttpSendRequest, WinHttpSetOption, WinHttpSetTimeouts,
         WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_ACCESS_TYPE_NAMED_PROXY,
-        WINHTTP_ADDREQ_FLAG_ADD, WINHTTP_ADDREQ_FLAG_REPLACE, WINHTTP_FLAG_SECURE,
-        WINHTTP_OPTION_REDIRECT_POLICY, WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS,
+        WINHTTP_ACCESS_TYPE_NO_PROXY, WINHTTP_ADDREQ_FLAG_ADD, WINHTTP_ADDREQ_FLAG_REPLACE,
+        WINHTTP_FLAG_SECURE, WINHTTP_OPTION_REDIRECT_POLICY, WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS,
         WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_STATUS_CODE,
     };
 
@@ -95,21 +95,23 @@ mod win {
         None
     }
 
-    pub fn stream_https_get(
-        url: &str,
+    fn stream_https_get_once(
+        parsed: &ParsedHttpsUrl,
         accept: Option<&str>,
         max_bytes: usize,
+        proxy_cfg: Option<&str>,
+        force_no_proxy: bool,
         sink: &mut impl Write,
     ) -> Result<u64, String> {
-        let parsed = parse_https_url(url)?;
-        let ua_w = to_utf16_nul("LocalMulti/0.3");
-        let proxy_cfg = detect_env_proxy();
-        let proxy_w = proxy_cfg.as_deref().map(to_utf16_nul);
+        let ua_w = to_utf16_nul("LocalMulti/0.4");
+        let proxy_w = proxy_cfg.map(to_utf16_nul);
 
         // SAFETY: WinHTTP synchronous session -> connect -> request -> read stream with RAII handle cleanup.
         unsafe {
             let (access_type, proxy_ptr) = if let Some(ref pw) = proxy_w {
                 (WINHTTP_ACCESS_TYPE_NAMED_PROXY, pw.as_ptr())
+            } else if force_no_proxy {
+                (WINHTTP_ACCESS_TYPE_NO_PROXY, std::ptr::null())
             } else {
                 (WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, std::ptr::null())
             };
@@ -120,7 +122,7 @@ mod win {
             }
             let _g_session = WinHttpGuard(h_session);
 
-            let _ = WinHttpSetTimeouts(h_session, 12_000, 15_000, 20_000, 45_000);
+            let _ = WinHttpSetTimeouts(h_session, 15_000, 20_000, 25_000, 90_000);
             let mut redir_policy = WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS;
             let _ = WinHttpSetOption(
                 h_session,
@@ -172,7 +174,7 @@ mod win {
             if WinHttpSendRequest(h_req, std::ptr::null(), 0, std::ptr::null(), 0, 0, 0) == 0 {
                 let code = GetLastError();
                 return Err(format!(
-                    "Таймаут или ошибка TLS/сети при обращении к {} (WinHTTP код {}). Если GitHub заблокирован вне браузера, воспользуйтесь кнопкой «Импорт .7z/.dll».",
+                    "Таймаут или ошибка TLS/сети при обращении к {} (WinHTTP код {}).",
                     parsed.host, code
                 ));
             }
@@ -180,7 +182,7 @@ mod win {
             if WinHttpReceiveResponse(h_req, std::ptr::null_mut()) == 0 {
                 let code = GetLastError();
                 return Err(format!(
-                    "Нет ответа от {} (WinHTTP код {}). Если GitHub заблокирован вне браузера, воспользуйтесь кнопкой «Импорт .7z/.dll».",
+                    "Нет ответа от {} (WinHTTP код {}).",
                     parsed.host, code
                 ));
             }
@@ -245,6 +247,31 @@ mod win {
             }
 
             Ok(total as u64)
+        }
+    }
+
+    pub fn stream_https_get(
+        url: &str,
+        accept: Option<&str>,
+        max_bytes: usize,
+        sink: &mut impl Write,
+    ) -> Result<u64, String> {
+        let parsed = parse_https_url(url)?;
+        let proxy_cfg = detect_env_proxy();
+        match stream_https_get_once(
+            &parsed,
+            accept,
+            max_bytes,
+            proxy_cfg.as_deref(),
+            false,
+            sink,
+        ) {
+            Ok(n) => Ok(n),
+            Err(first_err) if proxy_cfg.is_none() => {
+                stream_https_get_once(&parsed, accept, max_bytes, None, true, sink)
+                    .map_err(|_| first_err)
+            }
+            Err(err) => Err(err),
         }
     }
 }

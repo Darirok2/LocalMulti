@@ -1,9 +1,10 @@
+use flate2::read::DeflateDecoder;
 use serde::Serialize;
 use serde_json::Value;
 use std::fs;
-use std::io::Read;
+use std::io::{Cursor, Read};
 use std::net::Ipv4Addr;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 
 #[cfg(windows)]
@@ -13,8 +14,15 @@ use std::os::windows::process::CommandExt;
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const GBE_LATEST_RELEASE_API: &str =
     "https://api.github.com/repos/Detanup01/gbe_fork/releases/latest";
+const GBE_MIRROR_RELEASE_APIS: &[&str] = &[
+    "https://ghfast.top/https://api.github.com/repos/Detanup01/gbe_fork/releases/latest",
+    "https://gh-proxy.com/https://api.github.com/repos/Detanup01/gbe_fork/releases/latest",
+];
+const GBE_MIRROR_PREFIXES: &[&str] = &["https://ghfast.top/", "https://gh-proxy.com/"];
 const MIN_VALID_DLL_BYTES: u64 = 32 * 1024;
 const MAX_VALID_DLL_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_ZIP_ENTRIES: usize = 4096;
+const MAX_ZIP_TOTAL_BYTES: u64 = 256 * 1024 * 1024;
 
 pub const STEAM_LAN_DEFAULT_PORT: u16 = 47584;
 pub const STEAM_LAN_PORTHOLE_CLIENT_PORT: u16 = 47586;
@@ -28,6 +36,7 @@ pub struct SteamBridgeLaunchParams {
     pub session_role: String,
     pub host_addr: Option<String>,
     pub peer_addrs: Vec<String>,
+    pub extra_broadcast_addrs: Vec<String>,
     pub porthole_game_endpoint: Option<String>,
     pub custom_game_port: Option<u16>,
     pub overlay_enabled: bool,
@@ -71,6 +80,19 @@ pub fn deterministic_steam_id64(player_name: &str, instance_id: u32) -> u64 {
     76_561_198_000_000_000u64 + (hash % 999_999_999u64)
 }
 
+/// Computes a machine-salted SteamID64 to avoid collisions if two friends keep the same default name.
+pub fn machine_salted_steam_id64(player_name: &str, instance_id: u32) -> u64 {
+    let host_salt = std::env::var("COMPUTERNAME")
+        .or_else(|_| std::env::var("HOSTNAME"))
+        .unwrap_or_default();
+    if host_salt.trim().is_empty() {
+        deterministic_steam_id64(player_name, instance_id)
+    } else {
+        let salted = format!("{}@{}", player_name.trim(), host_salt.trim());
+        deterministic_steam_id64(&salted, instance_id)
+    }
+}
+
 pub(crate) fn sanitize_game_slug(game_id: &str) -> String {
     let slug: String = game_id
         .chars()
@@ -103,10 +125,11 @@ fn push_unique(list: &mut Vec<String>, value: String) {
     }
 }
 
-/// Collects deduplicated broadcast targets and IPv4 addresses from room peers and Porthole endpoints.
+/// Collects deduplicated broadcast targets and IPv4 addresses from room peers, subnet broadcasts, and Porthole endpoints.
 pub fn collect_broadcast_lists(
     host_addr: Option<&str>,
     peer_addrs: &[String],
+    extra_broadcast_addrs: &[String],
     porthole_game_endpoint: Option<&str>,
 ) -> (Vec<String>, Vec<String>) {
     let mut targets = Vec::new();
@@ -125,6 +148,7 @@ pub fn collect_broadcast_lists(
     for raw in host_addr
         .into_iter()
         .chain(peer_addrs.iter().map(String::as_str))
+        .chain(extra_broadcast_addrs.iter().map(String::as_str))
     {
         if let Some(ip) = extract_ipv4(raw) {
             let ip_str = ip.to_string();
@@ -221,6 +245,7 @@ pub fn prepare_steam_bridge_runtime(
     let (broadcast_targets, broadcast_ipv4s) = collect_broadcast_lists(
         params.host_addr.as_deref(),
         &params.peer_addrs,
+        &params.extra_broadcast_addrs,
         params.porthole_game_endpoint.as_deref(),
     );
 
@@ -231,7 +256,7 @@ pub fn prepare_steam_bridge_runtime(
     } else {
         params.player_name.trim().to_string()
     };
-    let steam_id64 = deterministic_steam_id64(&effective_name, params.instance_id);
+    let steam_id64 = machine_salted_steam_id64(&effective_name, params.instance_id);
 
     // Classic Goldberg text config files
     fs::write(settings_dir.join("force_account_name.txt"), &effective_name)
@@ -277,7 +302,7 @@ pub fn prepare_steam_bridge_runtime(
         .map_err(|e| format!("Ошибка записи configs.user.ini: {e}"))?;
 
     let main_ini = format!(
-        "[main::connectivity]\nlisten_port={listen_port}\ndisable_networking=0\ndisable_lan_only=0\n"
+        "[main::connectivity]\nlisten_port={listen_port}\ndisable_networking=0\ndisable_lan_only=0\ndisable_lobby_creation=0\noffline=0\n"
     );
     fs::write(settings_dir.join("configs.main.ini"), main_ini)
         .map_err(|e| format!("Ошибка записи configs.main.ini: {e}"))?;
@@ -525,6 +550,209 @@ fn sanitize_archive_name(raw: &str) -> String {
     }
 }
 
+fn safe_zip_rel_path(raw: &str) -> Result<Option<PathBuf>, String> {
+    let normalized = raw.replace('\\', "/");
+    if normalized.ends_with('/') {
+        return Ok(None);
+    }
+    let mut out = PathBuf::new();
+    for comp in Path::new(&normalized).components() {
+        match comp {
+            Component::Normal(part) => out.push(part),
+            Component::CurDir => {}
+            _ => {
+                return Err(format!(
+                    "Опасный путь внутри ZIP-архива (path traversal): {raw}"
+                ));
+            }
+        }
+    }
+    if out.as_os_str().is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(out))
+}
+
+fn read_le_u16(buf: &[u8], off: usize) -> Result<u16, String> {
+    let slice: [u8; 2] = buf
+        .get(off..off.saturating_add(2))
+        .and_then(|s| s.try_into().ok())
+        .ok_or_else(|| "Повреждённый ZIP-заголовок (u16)".to_string())?;
+    Ok(u16::from_le_bytes(slice))
+}
+
+fn read_le_u32(buf: &[u8], off: usize) -> Result<u32, String> {
+    let slice: [u8; 4] = buf
+        .get(off..off.saturating_add(4))
+        .and_then(|s| s.try_into().ok())
+        .ok_or_else(|| "Повреждённый ZIP-заголовок (u32)".to_string())?;
+    Ok(u32::from_le_bytes(slice))
+}
+
+/// Pure-Rust ZIP extractor supporting Store (0) and Deflate (8) without spawning external executables.
+pub fn extract_zip_pure_rust(archive_path: &Path, extract_dir: &Path) -> Result<usize, String> {
+    let data = fs::read(archive_path).map_err(|e| {
+        format!(
+            "Не удалось прочитать ZIP-архив {}: {e}",
+            archive_path.display()
+        )
+    })?;
+    if data.len() < 22 {
+        return Err("Файл слишком мал для корректного ZIP-архива".to_string());
+    }
+
+    let min_off = data.len().saturating_sub(22 + 65_535);
+    let mut eocd_off = None;
+    let mut i = data.len() - 22;
+    loop {
+        if data[i..i + 4] == [0x50, 0x4B, 0x05, 0x06] {
+            let cmt_len = read_le_u16(&data, i + 20)? as usize;
+            if i + 22 + cmt_len == data.len() {
+                eocd_off = Some(i);
+                break;
+            }
+        }
+        if i == min_off {
+            break;
+        }
+        i -= 1;
+    }
+
+    let eocd = eocd_off.ok_or_else(|| "Не найден каталог ZIP-архива (EOCD)".to_string())?;
+    let total_entries = read_le_u16(&data, eocd + 10)? as usize;
+    if total_entries > MAX_ZIP_ENTRIES {
+        return Err("В ZIP-архиве слишком много файлов".to_string());
+    }
+    let cd_size = read_le_u32(&data, eocd + 12)? as usize;
+    let cd_offset = read_le_u32(&data, eocd + 16)? as usize;
+    if cd_offset.saturating_add(cd_size) > eocd {
+        return Err("Повреждён центральный каталог ZIP-архива".to_string());
+    }
+
+    fs::create_dir_all(extract_dir)
+        .map_err(|e| format!("Не удалось создать папку распаковки: {e}"))?;
+
+    let mut pos = cd_offset;
+    let mut extracted_count = 0usize;
+    let mut total_uncompressed: u64 = 0;
+
+    for _ in 0..total_entries {
+        if pos + 46 > cd_offset + cd_size || data[pos..pos + 4] != [0x50, 0x4B, 0x01, 0x02] {
+            return Err("Некорректная запись центрального каталога ZIP".to_string());
+        }
+        let method = read_le_u16(&data, pos + 10)?;
+        let comp_size = read_le_u32(&data, pos + 20)? as usize;
+        let uncomp_size = read_le_u32(&data, pos + 24)? as u64;
+        let fname_len = read_le_u16(&data, pos + 28)? as usize;
+        let extra_len = read_le_u16(&data, pos + 30)? as usize;
+        let cmt_len = read_le_u16(&data, pos + 32)? as usize;
+        let local_off = read_le_u32(&data, pos + 42)? as usize;
+
+        let name_end = pos + 46 + fname_len;
+        if name_end > cd_offset + cd_size {
+            return Err("Некорректная длина имени файла в ZIP".to_string());
+        }
+        let raw_name = String::from_utf8_lossy(&data[pos + 46..name_end]).to_string();
+        pos = name_end + extra_len + cmt_len;
+
+        let Some(rel_path) = safe_zip_rel_path(&raw_name)? else {
+            continue;
+        };
+
+        if local_off + 30 > data.len() || data[local_off..local_off + 4] != [0x50, 0x4B, 0x03, 0x04]
+        {
+            return Err(format!("Повреждён локальный заголовок ZIP для {raw_name}"));
+        }
+        let local_fname_len = read_le_u16(&data, local_off + 26)? as usize;
+        let local_extra_len = read_le_u16(&data, local_off + 28)? as usize;
+        let data_start = local_off + 30 + local_fname_len + local_extra_len;
+        let data_end = data_start
+            .checked_add(comp_size)
+            .ok_or_else(|| "Переполнение смещения в ZIP".to_string())?;
+        if data_end > data.len() {
+            return Err(format!("Обрезаны данные файла {raw_name} в ZIP"));
+        }
+
+        total_uncompressed = total_uncompressed.saturating_add(uncomp_size);
+        if total_uncompressed > MAX_ZIP_TOTAL_BYTES {
+            return Err("Суммарный размер распакованного ZIP превышает лимит".to_string());
+        }
+
+        let compressed = &data[data_start..data_end];
+        let payload = match method {
+            0 => compressed.to_vec(),
+            8 => {
+                let mut decoder = DeflateDecoder::new(Cursor::new(compressed));
+                let mut buf = Vec::new();
+                decoder
+                    .read_to_end(&mut buf)
+                    .map_err(|e| format!("Ошибка распаковки Deflate для {raw_name}: {e}"))?;
+                buf
+            }
+            other => {
+                return Err(format!(
+                    "Неподдерживаемый метод сжатия ZIP ({other}) для {raw_name}"
+                ));
+            }
+        };
+
+        let dst = extract_dir.join(&rel_path);
+        if let Some(parent) = dst.parent() {
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("Не удалось создать папку {}: {e}", parent.display()))?;
+        }
+        fs::write(&dst, payload)
+            .map_err(|e| format!("Не удалось записать {}: {e}", dst.display()))?;
+        extracted_count += 1;
+    }
+
+    Ok(extracted_count)
+}
+
+fn find_external_7z_tool() -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    let mut push_if_file = |p: PathBuf| {
+        if p.is_file() && !found.contains(&p) {
+            found.push(p);
+        }
+    };
+
+    if let Ok(path_var) = std::env::var("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            for bin in ["7z.exe", "7za.exe", "7zr.exe"] {
+                push_if_file(dir.join(bin));
+            }
+        }
+    }
+    for dir in [r"C:\Program Files\7-Zip", r"C:\Program Files (x86)\7-Zip"] {
+        for bin in ["7z.exe", "7za.exe"] {
+            push_if_file(Path::new(dir).join(bin));
+        }
+    }
+    if let Ok(local_app) = std::env::var("LOCALAPPDATA") {
+        push_if_file(
+            Path::new(&local_app)
+                .join("Programs")
+                .join("7-Zip")
+                .join("7z.exe"),
+        );
+    }
+    found
+}
+
+fn find_winrar_or_unrar_tool() -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    for dir in [r"C:\Program Files\WinRAR", r"C:\Program Files (x86)\WinRAR"] {
+        for bin in ["UnRAR.exe", "WinRAR.exe"] {
+            let p = Path::new(dir).join(bin);
+            if p.is_file() && !found.contains(&p) {
+                found.push(p);
+            }
+        }
+    }
+    found
+}
+
 pub(crate) fn extract_archive_to_dir(
     archive_path: &Path,
     asset_name: &str,
@@ -533,6 +761,60 @@ pub(crate) fn extract_archive_to_dir(
     fs::create_dir_all(extract_dir)
         .map_err(|e| format!("Не удалось создать папку распаковки: {e}"))?;
 
+    let mut magic = [0u8; 6];
+    let magic_len = fs::File::open(archive_path)
+        .ok()
+        .and_then(|mut f| f.read(&mut magic).ok())
+        .unwrap_or(0);
+    let is_zip_magic = magic_len >= 4 && magic[..4] == [0x50, 0x4B, 0x03, 0x04];
+    let is_7z_magic = magic_len >= 6 && magic[..6] == [0x37, 0x7A, 0xBC, 0xAF, 0x27, 0x1C];
+    let is_zip_ext = asset_name.to_ascii_lowercase().ends_with(".zip");
+
+    // 1. Pure-Rust ZIP extractor handles all standard .zip files directly.
+    if (is_zip_magic || (is_zip_ext && !is_7z_magic))
+        && extract_zip_pure_rust(archive_path, extract_dir).is_ok()
+    {
+        return Ok(());
+    }
+
+    // 2. For .7z (e.g., gbe_fork uses BCJ2 filter unsupported by Windows bsdtar), try 7-Zip / WinRAR first.
+    if is_7z_magic || !is_zip_ext {
+        for exe_7z in find_external_7z_tool() {
+            let mut cmd = Command::new(&exe_7z);
+            cmd.args([
+                "x",
+                "-y",
+                &format!("-o{}", extract_dir.to_string_lossy()),
+                &archive_path.to_string_lossy(),
+            ]);
+            #[cfg(windows)]
+            cmd.creation_flags(CREATE_NO_WINDOW);
+            if let Ok(out) = cmd.output() {
+                if out.status.success() {
+                    return Ok(());
+                }
+            }
+        }
+        for exe_rar in find_winrar_or_unrar_tool() {
+            let mut cmd = Command::new(&exe_rar);
+            cmd.args([
+                "x",
+                "-o+",
+                "-ibck",
+                &archive_path.to_string_lossy(),
+                &format!("{}\\", extract_dir.to_string_lossy()),
+            ]);
+            #[cfg(windows)]
+            cmd.creation_flags(CREATE_NO_WINDOW);
+            if let Ok(out) = cmd.output() {
+                if out.status.success() {
+                    return Ok(());
+                }
+            }
+        }
+    }
+
+    // 3. Fallback to Windows built-in tar.exe
     let tar = system32_tool("tar.exe");
     let mut tar_cmd = Command::new(&tar);
     tar_cmd.args([
@@ -549,32 +831,13 @@ pub(crate) fn extract_archive_to_dir(
         .map_err(|e| format!("Не удалось запустить tar.exe для распаковки: {e}"))?;
 
     if !tar_out.status.success() {
-        let is_zip = asset_name.to_ascii_lowercase().ends_with(".zip");
-        if is_zip {
-            let ps = system32_tool(r"WindowsPowerShell\v1.0\powershell.exe");
-            let mut ps_cmd = Command::new(ps);
-            ps_cmd.args([
-                "-NoProfile",
-                "-Command",
-                &format!(
-                    "Expand-Archive -LiteralPath '{}' -DestinationPath '{}' -Force",
-                    archive_path.to_string_lossy().replace('\'', "''"),
-                    extract_dir.to_string_lossy().replace('\'', "''")
-                ),
-            ]);
-            #[cfg(windows)]
-            ps_cmd.creation_flags(CREATE_NO_WINDOW);
-            let ps_out = ps_cmd
-                .output()
-                .map_err(|e| format!("Не удалось распаковать ZIP через PowerShell: {e}"))?;
-            if !ps_out.status.success() {
-                let err_tail = String::from_utf8_lossy(&tar_out.stderr).trim().to_string();
-                return Err(format!("Ошибка распаковки архива {asset_name}: {err_tail}"));
-            }
-        } else {
-            let err_tail = String::from_utf8_lossy(&tar_out.stderr).trim().to_string();
-            return Err(format!("Ошибка распаковки {asset_name}: {err_tail}"));
+        let err_tail = String::from_utf8_lossy(&tar_out.stderr).trim().to_string();
+        if is_7z_magic || asset_name.to_ascii_lowercase().ends_with(".7z") {
+            return Err(format!(
+                "Встроенный Windows tar.exe не поддерживает сжатие BCJ2 в этом .7z-архиве ({err_tail}). Установите 7-Zip, выберите уже распакованный файл steam_api64.dll (через experimental/x64), либо перепакуйте архив в .zip."
+            ));
         }
+        return Err(format!("Ошибка распаковки {asset_name}: {err_tail}"));
     }
     Ok(())
 }
@@ -615,8 +878,62 @@ fn extract_and_install_archive(
     })
 }
 
-/// Downloads the latest official `Detanup01/gbe_fork` Windows release from GitHub via native
-/// Rust WinHTTP, extracts `steam_api64.dll` / `steam_api.dll` into `steam_bridge_dir`, and cleans temp files.
+/// Fetches the latest gbe_fork release metadata from GitHub API with fallback mirrors.
+fn fetch_latest_gbe_release_metadata() -> Result<(String, String, String), String> {
+    let mut last_err = String::new();
+    for api_url in
+        std::iter::once(GBE_LATEST_RELEASE_API).chain(GBE_MIRROR_RELEASE_APIS.iter().copied())
+    {
+        match crate::http_client::https_get_bytes(
+            api_url,
+            2 * 1024 * 1024,
+            Some("application/vnd.github+json"),
+        ) {
+            Ok(bytes) => {
+                let release_json = String::from_utf8_lossy(&bytes);
+                if let Ok(parsed) = select_gbe_release_asset(&release_json) {
+                    return Ok(parsed);
+                }
+            }
+            Err(e) => last_err = e,
+        }
+    }
+    Err(format!(
+        "Не удалось получить метаданные релиза gbe_fork ({last_err}). Можно импортировать steam_api64.dll вручную или принять от хоста по P2P."
+    ))
+}
+
+fn download_release_archive_with_mirrors(
+    download_url: &str,
+    archive_path: &Path,
+) -> Result<(), String> {
+    validate_github_release_url(download_url)?;
+    let mut last_err = match crate::http_client::https_download_to_file(
+        download_url,
+        archive_path,
+        128 * 1024 * 1024,
+    ) {
+        Ok(_) => return Ok(()),
+        Err(e) => e,
+    };
+
+    for prefix in GBE_MIRROR_PREFIXES {
+        let mirrored = format!("{prefix}{download_url}");
+        let _ = fs::remove_file(archive_path);
+        match crate::http_client::https_download_to_file(&mirrored, archive_path, 128 * 1024 * 1024)
+        {
+            Ok(_) => return Ok(()),
+            Err(e) => last_err = e,
+        }
+    }
+
+    Err(format!(
+        "Не удалось скачать архив gbe_fork ни напрямую, ни через зеркала ({last_err}). Если вы подключаетесь к хосту, попросите его нажать «Передать» или примите мост в окне комнаты."
+    ))
+}
+
+/// Downloads the latest official `Detanup01/gbe_fork` Windows release from GitHub (or mirror fallback)
+/// via native Rust WinHTTP, extracts `steam_api64.dll` / `steam_api.dll`, and cleans temp files.
 pub fn install_gbe_fork_steam_bridge(
     data_root: &Path,
     steam_bridge_dir: &Path,
@@ -631,17 +948,9 @@ pub fn install_gbe_fork_steam_bridge(
         path: tmp_root.clone(),
     };
 
-    let meta_bytes = crate::http_client::https_get_bytes(
-        GBE_LATEST_RELEASE_API,
-        2 * 1024 * 1024,
-        Some("application/vnd.github+json"),
-    )?;
-    let release_json = String::from_utf8_lossy(&meta_bytes);
-    let (tag_name, asset_name, download_url) = select_gbe_release_asset(&release_json)?;
-    validate_github_release_url(&download_url)?;
-
+    let (tag_name, asset_name, download_url) = fetch_latest_gbe_release_metadata()?;
     let archive_path = tmp_root.join(sanitize_archive_name(&asset_name));
-    crate::http_client::https_download_to_file(&download_url, &archive_path, 128 * 1024 * 1024)?;
+    download_release_archive_with_mirrors(&download_url, &archive_path)?;
 
     extract_and_install_archive(
         &tmp_root,
@@ -741,6 +1050,7 @@ mod tests {
             session_role: "client".to_string(),
             host_addr: Some("10.8.0.1:47821".to_string()),
             peer_addrs: vec!["10.8.0.2:47821".to_string(), "10.8.0.1:47821".to_string()],
+            extra_broadcast_addrs: vec!["10.8.0.255".to_string()],
             porthole_game_endpoint: Some("127.0.0.1:47584".to_string()),
             custom_game_port: None,
             overlay_enabled: true,
@@ -755,6 +1065,7 @@ mod tests {
             .any(|t| t == "127.0.0.1:47584"));
         assert!(prep.broadcast_ipv4s.contains(&"127.0.0.1".to_string()));
         assert!(prep.broadcast_ipv4s.contains(&"10.8.0.1".to_string()));
+        assert!(prep.broadcast_ipv4s.contains(&"10.8.0.255".to_string()));
 
         let settings = prep.runtime_dir.join("steam_settings");
         assert_eq!(
@@ -866,6 +1177,89 @@ mod tests {
         let res = import_steam_bridge_from_path(&data_root, &bridge_dir, &src_dll).unwrap();
         assert_eq!(res.installed_files, vec!["steam_api64.dll".to_string()]);
         assert!(bridge_dir.join("steam_api64.dll").is_file());
+
+        let _ = fs::remove_dir_all(&temp_root);
+    }
+
+    fn build_minimal_zip(entries: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut cd = Vec::new();
+        for &(name, data) in entries {
+            let local_off = out.len() as u32;
+            let name_bytes = name.as_bytes();
+            let size = data.len() as u32;
+            out.extend_from_slice(&[0x50, 0x4B, 0x03, 0x04]);
+            out.extend_from_slice(&20u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes()); // Store
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u32.to_le_bytes());
+            out.extend_from_slice(&size.to_le_bytes());
+            out.extend_from_slice(&size.to_le_bytes());
+            out.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(name_bytes);
+            out.extend_from_slice(data);
+
+            cd.extend_from_slice(&[0x50, 0x4B, 0x01, 0x02]);
+            cd.extend_from_slice(&20u16.to_le_bytes());
+            cd.extend_from_slice(&20u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u32.to_le_bytes());
+            cd.extend_from_slice(&size.to_le_bytes());
+            cd.extend_from_slice(&size.to_le_bytes());
+            cd.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u32.to_le_bytes());
+            cd.extend_from_slice(&local_off.to_le_bytes());
+            cd.extend_from_slice(name_bytes);
+        }
+        let cd_off = out.len() as u32;
+        let cd_size = cd.len() as u32;
+        let count = entries.len() as u16;
+        out.extend_from_slice(&cd);
+        out.extend_from_slice(&[0x50, 0x4B, 0x05, 0x06]);
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&count.to_le_bytes());
+        out.extend_from_slice(&count.to_le_bytes());
+        out.extend_from_slice(&cd_size.to_le_bytes());
+        out.extend_from_slice(&cd_off.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out
+    }
+
+    #[test]
+    fn extracts_zip_in_pure_rust_and_rejects_traversal() {
+        let temp_root =
+            std::env::temp_dir().join(format!("localmulti_zip_rs_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&temp_root);
+        fs::create_dir_all(&temp_root).unwrap();
+
+        let good_zip = temp_root.join("good.zip");
+        let out_dir = temp_root.join("out");
+        fs::write(
+            &good_zip,
+            build_minimal_zip(&[("release/experimental/x64/steam_api64.dll", b"MZ_TEST")]),
+        )
+        .unwrap();
+        let cnt = extract_zip_pure_rust(&good_zip, &out_dir).unwrap();
+        assert_eq!(cnt, 1);
+        assert_eq!(
+            fs::read(out_dir.join("release/experimental/x64/steam_api64.dll")).unwrap(),
+            b"MZ_TEST"
+        );
+
+        let bad_zip = temp_root.join("evil.zip");
+        fs::write(&bad_zip, build_minimal_zip(&[("../evil.dll", b"MZ")])).unwrap();
+        assert!(extract_zip_pure_rust(&bad_zip, &out_dir).is_err());
 
         let _ = fs::remove_dir_all(&temp_root);
     }

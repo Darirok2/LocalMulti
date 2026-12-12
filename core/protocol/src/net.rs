@@ -1,12 +1,14 @@
 use crate::{
     sanitize_text, validate_max_players, validate_player_name, validate_port, validate_room_name,
-    ModDiff, ModEntry, ModManifest, PeerInfo, SharedSaveOffer, MAX_GAME_NAME_LEN, MAX_MOD_COUNT,
-    MAX_PLAYER_NAME_LEN, MAX_ROOM_NAME_LEN, MAX_UDP_PACKET_SIZE, PROTOCOL_VERSION,
+    ModDiff, ModEntry, ModManifest, PeerInfo, SharedBridgeOffer, SharedSaveOffer,
+    MAX_GAME_NAME_LEN, MAX_MOD_COUNT, MAX_PLAYER_NAME_LEN, MAX_ROOM_NAME_LEN, MAX_UDP_PACKET_SIZE,
+    PROTOCOL_VERSION,
 };
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "type", rename_all = "camelCase")]
+#[allow(clippy::large_enum_variant)]
 pub enum LanPacket {
     #[serde(rename_all = "camelCase")]
     DiscoveryBeacon {
@@ -46,6 +48,8 @@ pub enum LanPacket {
         host_manifest: ModManifest,
         #[serde(default)]
         shared_save: Option<SharedSaveOffer>,
+        #[serde(default)]
+        shared_steam_bridge: Option<SharedBridgeOffer>,
     },
     #[serde(rename_all = "camelCase")]
     JoinReject { reason: String },
@@ -58,6 +62,11 @@ pub enum LanPacket {
     SaveOfferSync {
         room_id: String,
         offer: Option<SharedSaveOffer>,
+    },
+    #[serde(rename_all = "camelCase")]
+    BridgeOfferSync {
+        room_id: String,
+        offer: Option<SharedBridgeOffer>,
     },
     #[serde(rename_all = "camelCase")]
     Heartbeat { room_id: String, peer_id: String },
@@ -89,6 +98,13 @@ fn sanitize_shared_save_offer(offer: &mut SharedSaveOffer) {
     offer.sha256 = sanitize_text(&offer.sha256, 64);
     offer.created_at_display = sanitize_text(&offer.created_at_display, 32);
     offer.host_name = sanitize_text(&offer.host_name, MAX_PLAYER_NAME_LEN);
+}
+
+fn sanitize_shared_bridge_offer(offer: &mut SharedBridgeOffer) {
+    offer.kind = sanitize_text(&offer.kind, 24);
+    offer.file_name = sanitize_text(&offer.file_name, 128);
+    offer.sha256 = sanitize_text(&offer.sha256, 64);
+    offer.variant = sanitize_text(&offer.variant, 64);
 }
 
 impl LanPacket {
@@ -157,6 +173,7 @@ impl LanPacket {
                 mod_sync_port,
                 host_manifest,
                 shared_save,
+                shared_steam_bridge,
             } => {
                 *room_id = sanitize_text(room_id, 64);
                 *room_name = sanitize_text(room_name, MAX_ROOM_NAME_LEN);
@@ -169,6 +186,9 @@ impl LanPacket {
                 sanitize_manifest(host_manifest);
                 if let Some(offer) = shared_save {
                     sanitize_shared_save_offer(offer);
+                }
+                if let Some(bridge) = shared_steam_bridge {
+                    sanitize_shared_bridge_offer(bridge);
                 }
                 for s in &mut mod_diff.missing_on_client {
                     *s = sanitize_text(s, 128);
@@ -200,6 +220,12 @@ impl LanPacket {
                 *room_id = sanitize_text(room_id, 64);
                 if let Some(o) = offer {
                     sanitize_shared_save_offer(o);
+                }
+            }
+            LanPacket::BridgeOfferSync { room_id, offer } => {
+                *room_id = sanitize_text(room_id, 64);
+                if let Some(o) = offer {
+                    sanitize_shared_bridge_offer(o);
                 }
             }
             LanPacket::Heartbeat { room_id, peer_id } | LanPacket::Leave { room_id, peer_id } => {

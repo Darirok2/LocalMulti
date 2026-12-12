@@ -70,6 +70,16 @@ pub enum IpcCommand {
         created_at_display: String,
     },
     DownloadSharedSave,
+    #[serde(rename_all = "camelCase")]
+    PublishSharedBridge {
+        kind: String,
+        bundle_path: String,
+        variant: String,
+    },
+    #[serde(rename_all = "camelCase")]
+    DownloadSharedBridge {
+        kind: String,
+    },
     RefreshDiscovery,
     Shutdown,
 }

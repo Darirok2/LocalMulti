@@ -102,6 +102,9 @@
     autoDiscoverBtn: document.getElementById("autoDiscoverBtn"),
     addSingleGameBtn: document.getElementById("addSingleGameBtn"),
     libraryScanBtn: document.getElementById("libraryScanBtn"),
+    libLanRoomsBanner: document.getElementById("libLanRoomsBanner"),
+    libLanRoomsCount: document.getElementById("libLanRoomsCount"),
+    libLanRoomsList: document.getElementById("libLanRoomsList"),
     gamesGrid: document.getElementById("gamesGrid"),
     emptyLibraryHint: document.getElementById("emptyLibraryHint"),
     emptyAutoDiscoverBtn: document.getElementById("emptyAutoDiscoverBtn"),
@@ -156,6 +159,10 @@
     sgSharedSaveBanner: document.getElementById("sgSharedSaveBanner"),
     sgSharedSaveText: document.getElementById("sgSharedSaveText"),
     sgAcceptSaveBtn: document.getElementById("sgAcceptSaveBtn"),
+    sgSharedBridgeBanner: document.getElementById("sgSharedBridgeBanner"),
+    sgSharedBridgeText: document.getElementById("sgSharedBridgeText"),
+    sgAcceptBridgeBtn: document.getElementById("sgAcceptBridgeBtn"),
+    sgActiveHint: document.getElementById("sgActiveHint"),
 
     sgPeersCard: document.getElementById("sgPeersCard"),
     sgPeersCount: document.getElementById("sgPeersCount"),
@@ -221,6 +228,9 @@
     sharedSaveBannerPro: document.getElementById("sharedSaveBannerPro"),
     sharedSaveTextPro: document.getElementById("sharedSaveTextPro"),
     acceptSaveBtnPro: document.getElementById("acceptSaveBtnPro"),
+    sharedBridgeBannerPro: document.getElementById("sharedBridgeBannerPro"),
+    sharedBridgeTextPro: document.getElementById("sharedBridgeTextPro"),
+    acceptBridgeBtnPro: document.getElementById("acceptBridgeBtnPro"),
     portholeShareBanner: document.getElementById("portholeShareBanner"),
     portholeShareCodeText: document.getElementById("portholeShareCodeText"),
     copyPortholeCodeBtn: document.getElementById("copyPortholeCodeBtn"),
@@ -918,6 +928,80 @@
     el.libraryStats.textContent = `Игр: ${games.length} · Комнат в LAN: ${rooms.length}`;
     el.emptyLibraryHint.classList.toggle("hidden", games.length > 0);
 
+    if (el.libLanRoomsBanner && el.libLanRoomsList && el.libLanRoomsCount) {
+      const showBanner = rooms.length > 0 && state?.session?.status === "idle";
+      el.libLanRoomsBanner.classList.toggle("hidden", !showBanner);
+      el.libLanRoomsCount.textContent = String(rooms.length);
+      while (el.libLanRoomsList.firstChild) {
+        el.libLanRoomsList.removeChild(el.libLanRoomsList.firstChild);
+      }
+      if (showBanner) {
+        for (const r of rooms) {
+          const item = document.createElement("div");
+          item.className = "lib-room-item";
+
+          const meta = document.createElement("div");
+          meta.className = "lib-room-meta";
+
+          const nameSpan = document.createElement("span");
+          nameSpan.className = "lib-room-name";
+          nameSpan.textContent = r.roomName;
+
+          const gameBadge = document.createElement("span");
+          gameBadge.className = "badge badge-accent";
+          gameBadge.textContent = r.gameName;
+
+          const hostSpan = document.createElement("span");
+          hostSpan.className = "muted";
+          hostSpan.textContent = `Хост: ${r.hostName} · ${r.currentPlayers}/${r.maxPlayers} · ${r.hostIp}:${r.sessionPort}`;
+
+          meta.appendChild(nameSpan);
+          meta.appendChild(gameBadge);
+          meta.appendChild(hostSpan);
+
+          const joinBtn = document.createElement("button");
+          joinBtn.type = "button";
+          joinBtn.className = "btn btn-primary btn-sm";
+          joinBtn.textContent = "Присоединиться";
+          joinBtn.addEventListener("click", async () => {
+            showError("");
+            showInfo("");
+            const matched = games.find(
+              (g) =>
+                g.id === r.gameId ||
+                g.inspection.gameName.toLowerCase() === r.gameName.toLowerCase()
+            );
+            if (!matched) {
+              showError(
+                `Игра «${r.gameName}» пока не добавлена в вашу библиотеку — добавьте её или нажмите «Найти из магазинов».`
+              );
+              return;
+            }
+            joinBtn.disabled = true;
+            joinBtn.textContent = "Вход…";
+            try {
+              state = await invoke("join_room", {
+                hostIp: r.hostIp,
+                sessionPort: r.sessionPort,
+                gameId: matched.id,
+              });
+              await openGamePage(matched.id);
+              showInfo(`Подключение к комнате «${r.roomName}» (${r.hostName})`);
+            } catch (err) {
+              showError(String(err));
+            } finally {
+              joinBtn.disabled = false;
+              joinBtn.textContent = "Присоединиться";
+            }
+          });
+
+          item.appendChild(meta);
+          item.appendChild(joinBtn);
+          el.libLanRoomsList.appendChild(item);
+        }
+      }
+    }
+
     for (const game of filtered) {
       const insp = game.inspection;
       const compat = chooseGameCompatibility(insp);
@@ -1055,6 +1139,10 @@
       session && (session.status === "hosting" || session.status === "joined");
     const isReconnecting = session?.status === "reconnecting";
     const isRoomVisible = Boolean(isActive || isReconnecting);
+    if (el.sgLaunchBtn) {
+      el.sgLaunchBtn.textContent =
+        session?.status === "joined" ? "▶ Запустить и войти к хосту" : "▶ Запустить игру";
+    }
     const isModsOk =
       profile === "vanilla" ||
       !isActive ||
@@ -1084,6 +1172,7 @@
     if (!isRoomVisible) {
       if (el.sgReconnectBanner) el.sgReconnectBanner.classList.add("hidden");
       if (el.sgSharedSaveBanner) el.sgSharedSaveBanner.classList.add("hidden");
+      if (el.sgSharedBridgeBanner) el.sgSharedBridgeBanner.classList.add("hidden");
       renderSimpleLanRooms(game);
       return;
     }
@@ -1101,6 +1190,7 @@
           session.errorMessage || "Потеряна связь с хостом — идёт авто-переподключение…";
       }
       if (el.sgSharedSaveBanner) el.sgSharedSaveBanner.classList.add("hidden");
+      if (el.sgSharedBridgeBanner) el.sgSharedBridgeBanner.classList.add("hidden");
       if (el.sgSyncBanner) el.sgSyncBanner.classList.add("hidden");
       return;
     }
@@ -1134,6 +1224,23 @@
       } else {
         el.sgSharedSaveBanner.classList.add("hidden");
       }
+    }
+
+    if (el.sgSharedBridgeBanner && el.sgSharedBridgeText) {
+      const bridgeOffer = session.sharedSteamBridge;
+      if (session.status === "joined" && bridgeOffer && !bridgesStatus?.steamBridgePresent) {
+        el.sgSharedBridgeBanner.classList.remove("hidden");
+        el.sgSharedBridgeText.textContent = `У хоста есть готовый Steam LAN-мост (${formatBytes(bridgeOffer.sizeBytes || 0)}) — скачать по P2P без GitHub`;
+      } else {
+        el.sgSharedBridgeBanner.classList.add("hidden");
+      }
+    }
+
+    if (el.sgActiveHint) {
+      el.sgActiveHint.textContent =
+        session.status === "hosting"
+          ? "Как пригласить друга: создайте лобби в игре → нажмите Shift+Tab → кликните по другу → «Пригласить в игру»."
+          : "Как войти к хосту: нажмите «Запустить и войти к хосту» → в игре откройте Shift+Tab → нажмите «Присоединиться» напротив хоста.";
     }
 
     // Sync banner inside Simple Mode
@@ -1378,6 +1485,7 @@
     if (!isRoomVisible) {
       if (el.reconnectBannerPro) el.reconnectBannerPro.classList.add("hidden");
       if (el.sharedSaveBannerPro) el.sharedSaveBannerPro.classList.add("hidden");
+      if (el.sharedBridgeBannerPro) el.sharedBridgeBannerPro.classList.add("hidden");
       el.hostRoomBtn.textContent =
         session.status === "joining" ? "Подключение…" : "Создать комнату";
       renderDiscoveredRooms(game);
@@ -1399,6 +1507,7 @@
       el.modDiffBanner.classList.add("hidden");
       el.syncModsBtn.classList.add("hidden");
       if (el.sharedSaveBannerPro) el.sharedSaveBannerPro.classList.add("hidden");
+      if (el.sharedBridgeBannerPro) el.sharedBridgeBannerPro.classList.add("hidden");
       if (el.reconnectBannerPro) {
         el.reconnectBannerPro.classList.remove("hidden");
         el.reconnectBannerTextPro.textContent =
@@ -1445,6 +1554,16 @@
         el.sharedSaveTextPro.textContent = `Хост поделился миром (${formatBytes(session.sharedSave.sizeBytes || 0)} · ${session.sharedSave.createdAtDisplay})`;
       } else {
         el.sharedSaveBannerPro.classList.add("hidden");
+      }
+    }
+
+    if (el.sharedBridgeBannerPro && el.sharedBridgeTextPro) {
+      const bridgeOffer = session.sharedSteamBridge;
+      if (session.status === "joined" && bridgeOffer && !bridgesStatus?.steamBridgePresent) {
+        el.sharedBridgeBannerPro.classList.remove("hidden");
+        el.sharedBridgeTextPro.textContent = `У хоста есть готовый Steam LAN-мост (${formatBytes(bridgeOffer.sizeBytes || 0)}) — скачать по P2P без GitHub`;
+      } else {
+        el.sharedBridgeBannerPro.classList.add("hidden");
       }
     }
 
@@ -2164,6 +2283,41 @@
     }
     if (el.acceptSaveBtnPro) {
       el.acceptSaveBtnPro.addEventListener("click", () => acceptWorldSaveNow(el.acceptSaveBtnPro));
+    }
+
+    const acceptSharedSteamBridgeNow = async (btn) => {
+      showError("");
+      showInfo("");
+      const origLabel = btn ? btn.textContent : "";
+      if (btn) {
+        btn.disabled = true;
+        btn.textContent = "Загрузка…";
+      }
+      try {
+        bridgesStatus = await invoke("accept_shared_steam_bridge");
+        renderAll();
+        const msg = "Steam LAN-мост скачан у хоста и установлен!";
+        showInfo(msg);
+        appendLog(msg);
+      } catch (err) {
+        showError(String(err));
+      } finally {
+        if (btn) {
+          btn.disabled = false;
+          btn.textContent = origLabel;
+        }
+      }
+    };
+
+    if (el.sgAcceptBridgeBtn) {
+      el.sgAcceptBridgeBtn.addEventListener("click", () =>
+        acceptSharedSteamBridgeNow(el.sgAcceptBridgeBtn)
+      );
+    }
+    if (el.acceptBridgeBtnPro) {
+      el.acceptBridgeBtnPro.addEventListener("click", () =>
+        acceptSharedSteamBridgeNow(el.acceptBridgeBtnPro)
+      );
     }
 
     el.sgHostBtn.addEventListener("click", async () => {

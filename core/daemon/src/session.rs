@@ -4,14 +4,15 @@ use crate::inspector::{
 };
 use crate::mod_sync::{
     build_host_allowlist, download_single_file, game_mod_library_dir, import_mod_file,
-    sync_missing_mods, ModSyncServer, SHARED_SAVE_SYNC_KEY,
+    sync_missing_mods, ModSyncServer, SHARED_SAVE_SYNC_KEY, SHARED_STEAM_BRIDGE_SYNC_KEY,
 };
 use crate::storage::{ConfigStorage, PersistedConfig};
 use localmulti_protocol::net::LanPacket;
 use localmulti_protocol::{
     compute_mod_diff, sanitize_text, validate_max_players, validate_player_name, validate_port,
     validate_room_name, DaemonStateSnapshot, GameInspection, GameProfile, ModDiff, ModManifest,
-    PeerInfo, RoomSummary, SessionStateSnapshot, SharedSaveOffer, PROTOCOL_VERSION,
+    PeerInfo, RoomSummary, SessionStateSnapshot, SharedBridgeOffer, SharedSaveOffer,
+    PROTOCOL_VERSION,
 };
 use localmulti_transport::lan::LanTransport;
 use localmulti_transport::Transport;
@@ -59,6 +60,7 @@ enum ActiveSession {
         host_manifest: ModManifest,
         mod_sync_server: Option<ModSyncServer>,
         shared_save: Option<SharedSaveOffer>,
+        shared_steam_bridge: Option<SharedBridgeOffer>,
         remote_peers: Vec<RemotePeer>,
         last_beacon_at: Instant,
     },
@@ -76,6 +78,7 @@ enum ActiveSession {
         host_addr: SocketAddr,
         max_players: u8,
         shared_save: Option<SharedSaveOffer>,
+        shared_steam_bridge: Option<SharedBridgeOffer>,
         last_attempt_at: Instant,
         attempts: u8,
     },
@@ -91,6 +94,7 @@ enum ActiveSession {
         mod_sync_port: Option<u16>,
         host_manifest: Option<ModManifest>,
         shared_save: Option<SharedSaveOffer>,
+        shared_steam_bridge: Option<SharedBridgeOffer>,
         last_heartbeat_sent: Instant,
         last_host_seen: Instant,
     },
@@ -217,6 +221,7 @@ impl SessionManager {
                 max_players,
                 mod_sync_server,
                 shared_save,
+                shared_steam_bridge,
                 remote_peers,
                 ..
             } => {
@@ -250,6 +255,7 @@ impl SessionManager {
                     mod_sync_port: mod_sync_server.as_ref().map(|s| s.port()),
                     host_manifest: None,
                     shared_save: shared_save.clone(),
+                    shared_steam_bridge: shared_steam_bridge.clone(),
                 }
             }
             ActiveSession::Joining {
@@ -272,6 +278,7 @@ impl SessionManager {
                 mod_sync_port: None,
                 host_manifest: None,
                 shared_save: None,
+                shared_steam_bridge: None,
             },
             ActiveSession::Reconnecting {
                 room_id,
@@ -281,6 +288,7 @@ impl SessionManager {
                 host_addr,
                 max_players,
                 shared_save,
+                shared_steam_bridge,
                 attempts,
                 ..
             } => SessionStateSnapshot {
@@ -300,6 +308,7 @@ impl SessionManager {
                 mod_sync_port: None,
                 host_manifest: None,
                 shared_save: shared_save.clone(),
+                shared_steam_bridge: shared_steam_bridge.clone(),
             },
             ActiveSession::Joined {
                 room_id,
@@ -313,6 +322,7 @@ impl SessionManager {
                 mod_sync_port,
                 host_manifest,
                 shared_save,
+                shared_steam_bridge,
                 ..
             } => SessionStateSnapshot {
                 status: "joined".to_string(),
@@ -329,6 +339,7 @@ impl SessionManager {
                 mod_sync_port: *mod_sync_port,
                 host_manifest: host_manifest.clone(),
                 shared_save: shared_save.clone(),
+                shared_steam_bridge: shared_steam_bridge.clone(),
             },
         };
 
@@ -604,6 +615,7 @@ impl SessionManager {
             host_manifest: game.inspection.mod_manifest,
             mod_sync_server,
             shared_save: None,
+            shared_steam_bridge: None,
             remote_peers: Vec::new(),
             last_beacon_at: Instant::now() - BEACON_INTERVAL,
         };
@@ -670,35 +682,53 @@ impl SessionManager {
         Ok(())
     }
 
-    pub fn publish_shared_save(
-        &mut self,
+    fn read_validated_bundle(
         bundle_path: &str,
-        created_at_display: &str,
-    ) -> Result<(), String> {
+        fallback_name: &str,
+        err_label: &str,
+    ) -> Result<(std::path::PathBuf, String, String, u64), String> {
         let path = Path::new(bundle_path);
-        let meta = std::fs::symlink_metadata(path)
-            .map_err(|e| format!("Файл сохранения недоступен: {e}"))?;
+        let meta =
+            std::fs::symlink_metadata(path).map_err(|e| format!("{err_label} недоступен: {e}"))?;
         if meta.file_type().is_symlink() || !meta.is_file() {
-            return Err("Недопустимый файл передачи сохранения".to_string());
+            return Err(format!("Недопустимый файл передачи ({err_label})"));
         }
         if meta.len() == 0 || meta.len() > MAX_SHARED_SAVE_BYTES {
-            return Err("Размер сохранения для передачи превышает лимит 100 MiB".to_string());
+            return Err(format!(
+                "Размер файла передачи ({err_label}) превышает лимит 100 MiB"
+            ));
         }
 
-        let bytes = std::fs::read(path)
-            .map_err(|e| format!("Не удалось прочитать файл сохранения: {e}"))?;
+        let bytes =
+            std::fs::read(path).map_err(|e| format!("Не удалось прочитать {err_label}: {e}"))?;
         let mut hasher = Sha256::new();
         hasher.update(&bytes);
         let sha = hex_encode(&hasher.finalize());
         let file_name = path
             .file_name()
             .and_then(|s| s.to_str())
-            .unwrap_or("world.lmsave");
+            .unwrap_or(fallback_name);
+
+        Ok((
+            path.to_path_buf(),
+            sanitize_text(file_name, 128),
+            sha,
+            meta.len(),
+        ))
+    }
+
+    pub fn publish_shared_save(
+        &mut self,
+        bundle_path: &str,
+        created_at_display: &str,
+    ) -> Result<(), String> {
+        let (path, file_name, sha, size_bytes) =
+            Self::read_validated_bundle(bundle_path, "world.lmsave", "сохранения")?;
 
         let offer = SharedSaveOffer {
-            file_name: sanitize_text(file_name, 128),
+            file_name,
             sha256: sha,
-            size_bytes: meta.len(),
+            size_bytes,
             created_at_display: sanitize_text(created_at_display, 32),
             host_name: self.player_name.clone(),
         };
@@ -767,6 +797,95 @@ impl SessionManager {
             &offer.sha256,
             &dest_dir,
             &dest_name,
+        )?;
+        Ok(out_path.to_string_lossy().to_string())
+    }
+
+    pub fn publish_shared_bridge(
+        &mut self,
+        kind: &str,
+        bundle_path: &str,
+        variant: &str,
+    ) -> Result<(), String> {
+        if !kind.eq_ignore_ascii_case("steam") {
+            return Err(format!("Неподдерживаемый тип P2P-моста: {kind}"));
+        }
+        let (path, file_name, sha, size_bytes) =
+            Self::read_validated_bundle(bundle_path, "steam_bridge.lmbridge", "Steam-моста")?;
+
+        let offer = SharedBridgeOffer {
+            kind: "steam".to_string(),
+            file_name,
+            sha256: sha,
+            size_bytes,
+            variant: sanitize_text(variant, 64),
+        };
+
+        let (active_room_id, peers_to_notify) = match &mut self.active {
+            ActiveSession::Hosting {
+                room_id,
+                mod_sync_server,
+                shared_steam_bridge,
+                remote_peers,
+                ..
+            } => {
+                let srv = mod_sync_server.as_ref().ok_or_else(|| {
+                    "TCP-канал передачи файлов для этой комнаты не запущен".to_string()
+                })?;
+                srv.register_file(SHARED_STEAM_BRIDGE_SYNC_KEY.to_string(), path);
+                *shared_steam_bridge = Some(offer.clone());
+                let peers: Vec<SocketAddr> = remote_peers.iter().map(|rp| rp.sock_addr).collect();
+                (room_id.clone(), peers)
+            }
+            _ => {
+                return Err("Раздача LAN-моста по P2P доступна только хосту комнаты".to_string());
+            }
+        };
+
+        let sync_pkt = LanPacket::BridgeOfferSync {
+            room_id: active_room_id,
+            offer: Some(offer),
+        };
+        for addr in peers_to_notify {
+            let _ = self.transport.send_packet(addr, &sync_pkt);
+        }
+        self.dirty = true;
+        Ok(())
+    }
+
+    pub fn download_shared_bridge(&mut self, kind: &str) -> Result<String, String> {
+        if !kind.eq_ignore_ascii_case("steam") {
+            return Err(format!("Неподдерживаемый тип P2P-моста: {kind}"));
+        }
+        let (host_ip, sync_port, offer) = match &self.active {
+            ActiveSession::Joined {
+                host_addr,
+                mod_sync_port,
+                shared_steam_bridge,
+                ..
+            } => {
+                let port = mod_sync_port
+                    .ok_or_else(|| "Хост не открыл TCP-канал передачи файлов".to_string())?;
+                let offer = shared_steam_bridge
+                    .clone()
+                    .ok_or_else(|| "Хост не поделился Steam LAN-мостом".to_string())?;
+                (host_addr.ip().to_string(), port, offer)
+            }
+            _ => {
+                return Err(
+                    "Получение моста от хоста доступно только участнику комнаты".to_string()
+                );
+            }
+        };
+
+        let dest_dir = self.storage.data_dir().join("tmp");
+        let out_path = download_single_file(
+            &host_ip,
+            sync_port,
+            SHARED_STEAM_BRIDGE_SYNC_KEY,
+            &offer.sha256,
+            &dest_dir,
+            "incoming_steam_bridge.lmbridge",
         )?;
         Ok(out_path.to_string_lossy().to_string())
     }
@@ -865,6 +984,7 @@ impl SessionManager {
                 host_addr,
                 max_players,
                 shared_save,
+                shared_steam_bridge,
                 last_heartbeat_sent,
                 last_host_seen,
                 ..
@@ -879,6 +999,7 @@ impl SessionManager {
                         host_addr: *host_addr,
                         max_players: *max_players,
                         shared_save: shared_save.clone(),
+                        shared_steam_bridge: shared_steam_bridge.clone(),
                         last_attempt_at: now,
                         attempts: 1,
                     };
@@ -1020,6 +1141,7 @@ impl SessionManager {
                     host_manifest,
                     mod_sync_server,
                     shared_save,
+                    shared_steam_bridge,
                     remote_peers,
                     ..
                 } = &mut self.active
@@ -1099,6 +1221,7 @@ impl SessionManager {
                         mod_sync_port,
                         host_manifest: host_manifest.clone(),
                         shared_save: shared_save.clone(),
+                        shared_steam_bridge: shared_steam_bridge.clone(),
                     };
                     let _ = self.transport.send_packet(from, &accept);
 
@@ -1120,6 +1243,7 @@ impl SessionManager {
                 mod_sync_port,
                 host_manifest,
                 shared_save,
+                shared_steam_bridge,
             } => {
                 let (expected_host, was_reconnecting) = match &self.active {
                     ActiveSession::Joining { host_addr, .. } => (Some(*host_addr), false),
@@ -1139,6 +1263,7 @@ impl SessionManager {
                         mod_sync_port,
                         host_manifest: Some(host_manifest),
                         shared_save,
+                        shared_steam_bridge,
                         last_heartbeat_sent: now,
                         last_host_seen: now,
                     };
@@ -1193,6 +1318,23 @@ impl SessionManager {
                         *shared_save = offer;
                         *last_host_seen = now;
                         logs.push("Хост поделился новым сохранением мира".to_string());
+                        self.dirty = true;
+                    }
+                }
+            }
+            LanPacket::BridgeOfferSync { room_id, offer } => {
+                if let ActiveSession::Joined {
+                    room_id: active_room,
+                    host_addr,
+                    shared_steam_bridge,
+                    last_host_seen,
+                    ..
+                } = &mut self.active
+                {
+                    if *host_addr == from && *active_room == room_id {
+                        *shared_steam_bridge = offer;
+                        *last_host_seen = now;
+                        logs.push("Хост раздал LAN-мост по P2P".to_string());
                         self.dirty = true;
                     }
                 }
@@ -1677,6 +1819,76 @@ mod tests {
         assert_eq!(
             fs::read(&downloaded).unwrap(),
             b"LMSV1\0\0\0sample-world-payload"
+        );
+
+        let _ = fs::remove_dir_all(&root_a);
+        let _ = fs::remove_dir_all(&root_b);
+    }
+
+    #[test]
+    fn host_publishes_and_client_downloads_shared_bridge_over_loopback() {
+        let root_a = std::env::temp_dir().join("lm_bridge_share_a");
+        let root_b = std::env::temp_dir().join("lm_bridge_share_b");
+        let _ = fs::remove_dir_all(&root_a);
+        let _ = fs::remove_dir_all(&root_b);
+        let game_a = root_a.join("Game");
+        let game_b = root_b.join("Game");
+        fs::create_dir_all(&game_a).unwrap();
+        fs::create_dir_all(&game_b).unwrap();
+        fs::write(game_a.join("Game.exe"), b"MZ").unwrap();
+        fs::write(game_b.join("Game.exe"), b"MZ").unwrap();
+
+        let bridge_bundle = root_a.join("steam_bridge.lmbridge");
+        fs::write(&bridge_bundle, b"LMSV1\0\0\0bridge-dll-bundle").unwrap();
+
+        let storage_a = ConfigStorage::new(root_a.join("data")).unwrap();
+        let storage_b = ConfigStorage::new(root_b.join("data")).unwrap();
+
+        let mut mgr_a = SessionManager::new(storage_a, 47971, 47976).unwrap();
+        let mut mgr_b = SessionManager::new(storage_b, 47971, 47977).unwrap();
+        mgr_a
+            .set_profile("HostBridge".into(), "127.0.0.1".into(), vec![], true)
+            .unwrap();
+        mgr_b
+            .set_profile("ClientBridge".into(), "127.0.0.1".into(), vec![], true)
+            .unwrap();
+        let prof_a = mgr_a.add_game(game_a.to_str().unwrap()).unwrap();
+        let prof_b = mgr_b.add_game(game_b.to_str().unwrap()).unwrap();
+        mgr_a
+            .host_room(&prof_a.id, "BridgeRoom".into(), 4, 47976)
+            .unwrap();
+        mgr_b.join_room("127.0.0.1", 47976, &prof_b.id).unwrap();
+
+        for _ in 0..15 {
+            mgr_a.tick();
+            mgr_b.tick();
+            if mgr_b.snapshot().session.status == "joined" {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(mgr_b.snapshot().session.status, "joined");
+
+        mgr_a
+            .publish_shared_bridge("steam", bridge_bundle.to_str().unwrap(), "experimental")
+            .unwrap();
+
+        for _ in 0..15 {
+            mgr_a.tick();
+            mgr_b.tick();
+            if mgr_b.snapshot().session.shared_steam_bridge.is_some() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let offer = mgr_b.snapshot().session.shared_steam_bridge.unwrap();
+        assert_eq!(offer.kind, "steam");
+        assert_eq!(offer.variant, "experimental");
+
+        let downloaded = mgr_b.download_shared_bridge("steam").unwrap();
+        assert_eq!(
+            fs::read(&downloaded).unwrap(),
+            b"LMSV1\0\0\0bridge-dll-bundle"
         );
 
         let _ = fs::remove_dir_all(&root_a);

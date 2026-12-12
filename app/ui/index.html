@@ -128,6 +128,17 @@
         </div>
       </div>
 
+      <div id="libLanRoomsBanner" class="card lib-rooms-banner hidden">
+        <div class="lib-rooms-head">
+          <div class="lib-rooms-title-row">
+            <span class="status-dot dot-ok"></span>
+            <h3>Найдены активные комнаты в сети (<span id="libLanRoomsCount">0</span>)</h3>
+          </div>
+          <span class="muted sg-help-text">Можно присоединиться к хосту в 1 клик прямо отсюда</span>
+        </div>
+        <div id="libLanRoomsList" class="lib-rooms-list"></div>
+      </div>
+
       <div id="gamesGrid" class="games-grid"></div>
       <div id="emptyLibraryHint" class="empty-library hidden">
         <p class="empty-title">Игры ещё не добавлены</p>
@@ -262,6 +273,11 @@
                 <button id="sgAcceptSaveBtn" class="btn btn-primary btn-sm" type="button">Принять мир</button>
               </div>
 
+              <div id="sgSharedBridgeBanner" class="alert alert-warn hidden">
+                <span id="sgSharedBridgeText"></span>
+                <button id="sgAcceptBridgeBtn" class="btn btn-primary btn-sm" type="button">Скачать мост у хоста</button>
+              </div>
+
               <div class="invite-main-row">
                 <div class="invite-code-wrap">
                   <div class="invite-label">Код-приглашение для друга</div>
@@ -274,7 +290,7 @@
                 </div>
               </div>
 
-              <div class="muted sg-help-text">
+              <div id="sgActiveHint" class="muted sg-help-text">
                 Друг вставляет этот код на главном экране — LocalMulti сам выберет игру, туннель и докачает моды.
               </div>
             </div>
@@ -449,6 +465,11 @@
             <div id="sharedSaveBannerPro" class="alert alert-ok hidden">
               <span id="sharedSaveTextPro"></span>
               <button id="acceptSaveBtnPro" class="btn btn-primary btn-sm" type="button">Принять мир</button>
+            </div>
+
+            <div id="sharedBridgeBannerPro" class="alert alert-warn hidden">
+              <span id="sharedBridgeTextPro"></span>
+              <button id="acceptBridgeBtnPro" class="btn btn-primary btn-sm" type="button">Скачать мост у хоста</button>
             </div>
 
             <div id="portholeShareBanner" class="alert alert-ok hidden">
