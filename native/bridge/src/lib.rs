@@ -210,6 +210,26 @@ unsafe fn load_steam_bridge_redirect(requested_path: &str, via: &str) -> Option<
     Some(hmod)
 }
 
+unsafe fn find_file_redirect_w(requested_path: &str) -> Option<(&'static str, *const u16)> {
+    let redirects = FILE_REDIRECTS.get()?;
+    for (target_name, redir_w, _) in redirects {
+        if match_file_redirect_name(requested_path, target_name) {
+            return Some((target_name.as_str(), redir_w.as_ptr()));
+        }
+    }
+    None
+}
+
+unsafe fn find_file_redirect_a(requested_path: &str) -> Option<(&'static str, *const u8)> {
+    let redirects = FILE_REDIRECTS.get()?;
+    for (target_name, _, redir_a) in redirects {
+        if match_file_redirect_name(requested_path, target_name) {
+            return Some((target_name.as_str(), redir_a.as_ptr()));
+        }
+    }
+    None
+}
+
 unsafe fn patch_newly_loaded_module(hmod: HMODULE) {
     if hmod == 0 {
         return;
@@ -227,38 +247,60 @@ unsafe fn patch_newly_loaded_module(hmod: HMODULE) {
 }
 
 unsafe extern "system" fn hooked_load_library_a(lp_lib_file_name: *const u8) -> HMODULE {
+    let mut active_ptr = lp_lib_file_name;
+    let mut redirected_file = false;
     if let Some(path) = ansi_ptr_to_string(lp_lib_file_name) {
         if let Some(hmod) = load_steam_bridge_redirect(&path, "LoadLibraryA") {
             return hmod;
+        }
+        if let Some((target_name, redir_a)) = find_file_redirect_a(&path) {
+            log_bridge(&format!(
+                "Redirecting LoadLibraryA({path}) -> Zero-Overwrite runtime file ({target_name})"
+            ));
+            active_ptr = redir_a;
+            redirected_file = true;
         }
     }
     let orig = ORIG_LOAD_LIBRARY_A.load(Ordering::Acquire);
     let hmod = if orig != 0 {
         // SAFETY: `ORIG_LOAD_LIBRARY_A` holds kernel32!LoadLibraryA.
         let f: FnLoadLibraryA = std::mem::transmute(orig);
-        f(lp_lib_file_name)
+        f(active_ptr)
     } else {
-        LoadLibraryA(lp_lib_file_name)
+        LoadLibraryA(active_ptr)
     };
-    patch_newly_loaded_module(hmod);
+    if !redirected_file {
+        patch_newly_loaded_module(hmod);
+    }
     hmod
 }
 
 unsafe extern "system" fn hooked_load_library_w(lp_lib_file_name: *const u16) -> HMODULE {
+    let mut active_ptr = lp_lib_file_name;
+    let mut redirected_file = false;
     if let Some(path) = utf16_ptr_to_string(lp_lib_file_name) {
         if let Some(hmod) = load_steam_bridge_redirect(&path, "LoadLibraryW") {
             return hmod;
+        }
+        if let Some((target_name, redir_w)) = find_file_redirect_w(&path) {
+            log_bridge(&format!(
+                "Redirecting LoadLibraryW({path}) -> Zero-Overwrite runtime file ({target_name})"
+            ));
+            active_ptr = redir_w;
+            redirected_file = true;
         }
     }
     let orig = ORIG_LOAD_LIBRARY_W.load(Ordering::Acquire);
     let hmod = if orig != 0 {
         // SAFETY: `ORIG_LOAD_LIBRARY_W` holds kernel32!LoadLibraryW.
         let f: FnLoadLibraryW = std::mem::transmute(orig);
-        f(lp_lib_file_name)
+        f(active_ptr)
     } else {
-        LoadLibraryW(lp_lib_file_name)
+        LoadLibraryW(active_ptr)
     };
-    patch_newly_loaded_module(hmod);
+    if !redirected_file {
+        patch_newly_loaded_module(hmod);
+    }
     hmod
 }
 
@@ -267,20 +309,31 @@ unsafe extern "system" fn hooked_load_library_ex_a(
     h_file: HANDLE,
     dw_flags: LOAD_LIBRARY_FLAGS,
 ) -> HMODULE {
+    let mut active_ptr = lp_lib_file_name;
+    let mut redirected_file = false;
     if let Some(path) = ansi_ptr_to_string(lp_lib_file_name) {
         if let Some(hmod) = load_steam_bridge_redirect(&path, "LoadLibraryExA") {
             return hmod;
+        }
+        if let Some((target_name, redir_a)) = find_file_redirect_a(&path) {
+            log_bridge(&format!(
+                "Redirecting LoadLibraryExA({path}) -> Zero-Overwrite runtime file ({target_name})"
+            ));
+            active_ptr = redir_a;
+            redirected_file = true;
         }
     }
     let orig = ORIG_LOAD_LIBRARY_EX_A.load(Ordering::Acquire);
     let hmod = if orig != 0 {
         // SAFETY: `ORIG_LOAD_LIBRARY_EX_A` holds kernel32!LoadLibraryExA.
         let f: FnLoadLibraryExA = std::mem::transmute(orig);
-        f(lp_lib_file_name, h_file, dw_flags)
+        f(active_ptr, h_file, dw_flags)
     } else {
-        LoadLibraryExA(lp_lib_file_name, h_file, dw_flags)
+        LoadLibraryExA(active_ptr, h_file, dw_flags)
     };
-    patch_newly_loaded_module(hmod);
+    if !redirected_file {
+        patch_newly_loaded_module(hmod);
+    }
     hmod
 }
 
@@ -289,20 +342,31 @@ unsafe extern "system" fn hooked_load_library_ex_w(
     h_file: HANDLE,
     dw_flags: LOAD_LIBRARY_FLAGS,
 ) -> HMODULE {
+    let mut active_ptr = lp_lib_file_name;
+    let mut redirected_file = false;
     if let Some(path) = utf16_ptr_to_string(lp_lib_file_name) {
         if let Some(hmod) = load_steam_bridge_redirect(&path, "LoadLibraryExW") {
             return hmod;
+        }
+        if let Some((target_name, redir_w)) = find_file_redirect_w(&path) {
+            log_bridge(&format!(
+                "Redirecting LoadLibraryExW({path}) -> Zero-Overwrite runtime file ({target_name})"
+            ));
+            active_ptr = redir_w;
+            redirected_file = true;
         }
     }
     let orig = ORIG_LOAD_LIBRARY_EX_W.load(Ordering::Acquire);
     let hmod = if orig != 0 {
         // SAFETY: `ORIG_LOAD_LIBRARY_EX_W` holds kernel32!LoadLibraryExW.
         let f: FnLoadLibraryExW = std::mem::transmute(orig);
-        f(lp_lib_file_name, h_file, dw_flags)
+        f(active_ptr, h_file, dw_flags)
     } else {
-        LoadLibraryExW(lp_lib_file_name, h_file, dw_flags)
+        LoadLibraryExW(active_ptr, h_file, dw_flags)
     };
-    patch_newly_loaded_module(hmod);
+    if !redirected_file {
+        patch_newly_loaded_module(hmod);
+    }
     hmod
 }
 
