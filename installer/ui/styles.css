@@ -459,6 +459,10 @@ body {
   cursor: pointer;
 }
 
+.check-item-wide {
+  grid-column: 1 / -1;
+}
+
 .check-item input {
   accent-color: var(--accent);
 }

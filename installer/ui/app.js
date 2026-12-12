@@ -6,6 +6,7 @@
 
   let currentStep = 1;
   let installedExecutable = "";
+  let isInstalling = false;
 
   const el = {
     titlebar: document.getElementById("titlebar"),
@@ -29,7 +30,6 @@
     chkDesktop: document.getElementById("chkDesktop"),
     chkStartMenu: document.getElementById("chkStartMenu"),
     chkRegister: document.getElementById("chkRegister"),
-    chkAutoLaunch: document.getElementById("chkAutoLaunch"),
     backToStep1Btn: document.getElementById("backToStep1Btn"),
     startInstallBtn: document.getElementById("startInstallBtn"),
 
@@ -83,7 +83,9 @@
     });
   }
 
-  async function runInstallation(autoLaunchAfter) {
+  async function runInstallation() {
+    if (isInstalling) return;
+    isInstalling = true;
     showError("");
     goToStep(3);
     updateProgressUI(1, 5, "Инициализация установщика…");
@@ -101,17 +103,14 @@
       el.finishedPathText.textContent = `Установлено в: ${result.installDir}`;
       updateProgressUI(4, 100, "Установка успешно завершена!");
 
-      setTimeout(async () => {
+      setTimeout(() => {
         goToStep(4);
-        if (autoLaunchAfter && installedExecutable) {
-          try {
-            await invoke("launch_installed_app", { executablePath: installedExecutable });
-          } catch {}
-        }
       }, 420);
     } catch (err) {
       showError(String(err));
       goToStep(2);
+    } finally {
+      isInstalling = false;
     }
   }
 
@@ -137,11 +136,11 @@
     });
 
     el.quickInstallBtn.addEventListener("click", () => {
-      runInstallation(true);
+      runInstallation();
     });
 
     el.startInstallBtn.addEventListener("click", () => {
-      runInstallation(el.chkAutoLaunch.checked);
+      runInstallation();
     });
 
     el.browseDirBtn.addEventListener("click", async () => {
@@ -154,11 +153,13 @@
     });
 
     el.launchAppBtn.addEventListener("click", async () => {
-      if (!installedExecutable) return;
+      if (!installedExecutable || el.launchAppBtn.disabled) return;
+      el.launchAppBtn.disabled = true;
       try {
         await invoke("launch_installed_app", { executablePath: installedExecutable });
         await invoke("window_close");
       } catch (err) {
+        el.launchAppBtn.disabled = false;
         showError(String(err));
       }
     });
