@@ -2,6 +2,7 @@ mod daemon_client;
 mod injector;
 mod network;
 mod porthole;
+mod steam_bridge;
 
 use base64::Engine;
 use daemon_client::DaemonClient;
@@ -451,8 +452,12 @@ fn get_porthole_status(app: State<'_, AppState>) -> PortholeStatus {
 }
 
 #[tauri::command]
-fn porthole_expose(app: State<'_, AppState>, port: u16) -> Result<PortholeStatus, String> {
-    app.porthole.expose_udp(port)
+fn porthole_expose(
+    app: State<'_, AppState>,
+    port: u16,
+    game_port: Option<u16>,
+) -> Result<PortholeStatus, String> {
+    app.porthole.expose_udp(port, game_port)
 }
 
 #[tauri::command]
@@ -475,11 +480,32 @@ fn open_porthole_gui(app: State<'_, AppState>) -> Result<(), String> {
 }
 
 #[tauri::command]
+fn read_bridge_log() -> Result<String, String> {
+    let log_path = local_data_root().join("bridge.log");
+    if !log_path.is_file() {
+        return Ok(
+            "Лог моста (bridge.log) пока не создан — запустите игру в режиме «LAN-мост»."
+                .to_string(),
+        );
+    }
+    let bytes = std::fs::read(&log_path)
+        .map_err(|e| format!("Не удалось прочитать {}: {e}", log_path.display()))?;
+    const MAX_TAIL: usize = 64 * 1024;
+    let slice = if bytes.len() > MAX_TAIL {
+        &bytes[bytes.len() - MAX_TAIL..]
+    } else {
+        &bytes
+    };
+    Ok(String::from_utf8_lossy(slice).into_owned())
+}
+
+#[tauri::command]
 fn launch_game(
     app: State<'_, AppState>,
     game_id: String,
     use_bridge: Option<bool>,
     launch_mode: Option<String>,
+    game_port: Option<u16>,
 ) -> Result<(), String> {
     let state = expect_state(app.daemon.send_command(IpcCommand::GetState)?)?;
     let game = state
@@ -557,11 +583,44 @@ fn launch_game(
             .ok_or_else(|| "Не найден localmulti_bridge.dll рядом с лаунчером".to_string())?;
 
         let bridges = compute_bridges_status();
-        if bridges.steam_bridge_present {
-            let steam_dll = PathBuf::from(&bridges.steam_bridge_dir).join("steam_api64.dll");
+        let porthole_status = app.porthole.status();
+        let peer_addrs: Vec<String> = state.session.peers.iter().map(|p| p.addr.clone()).collect();
+
+        let broadcast_ipv4s = if bridges.steam_bridge_present {
+            let params = steam_bridge::SteamBridgeLaunchParams {
+                game_id: game.id.clone(),
+                steam_app_id: game.inspection.steam_app_id.clone(),
+                player_name: state.player_name.clone(),
+                instance_id: app.instance_id,
+                session_role: state.session.status.clone(),
+                host_addr: state.session.host_addr.clone(),
+                peer_addrs,
+                porthole_game_endpoint: porthole_status.game_endpoint.clone(),
+                custom_game_port: game_port,
+            };
+            let prepared = steam_bridge::prepare_steam_bridge_runtime(
+                &local_data_root(),
+                Path::new(&bridges.steam_bridge_dir),
+                &params,
+            )?;
             extra_env.push((
                 "LOCALMULTI_STEAM_BRIDGE_DLL".to_string(),
-                steam_dll.to_string_lossy().to_string(),
+                prepared.steam_api64_path.to_string_lossy().to_string(),
+            ));
+            prepared.broadcast_ipv4s
+        } else {
+            steam_bridge::collect_broadcast_lists(
+                state.session.host_addr.as_deref(),
+                &peer_addrs,
+                porthole_status.game_endpoint.as_deref(),
+            )
+            .1
+        };
+
+        if !broadcast_ipv4s.is_empty() {
+            extra_env.push((
+                "LOCALMULTI_LAN_BROADCAST_TARGETS".to_string(),
+                broadcast_ipv4s.join(","),
             ));
         }
 
@@ -668,6 +727,7 @@ pub fn run() {
             porthole_connect,
             porthole_stop,
             open_porthole_gui,
+            read_bridge_log,
             launch_game,
             spawn_second_instance
         ])

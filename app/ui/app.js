@@ -71,6 +71,7 @@
     roomNameInput: document.getElementById("roomNameInput"),
     maxPlayersInput: document.getElementById("maxPlayersInput"),
     sessionPortInput: document.getElementById("sessionPortInput"),
+    gamePortInput: document.getElementById("gamePortInput"),
     hostRoomBtn: document.getElementById("hostRoomBtn"),
     refreshRoomsBtn: document.getElementById("refreshRoomsBtn"),
     roomsTableBody: document.getElementById("roomsTableBody"),
@@ -115,6 +116,7 @@
     openSteamBridgeBtn: document.getElementById("openSteamBridgeBtn"),
     openPortholeGuiBtn: document.getElementById("openPortholeGuiBtn"),
     pickPortholeBtn: document.getElementById("pickPortholeBtn"),
+    readBridgeLogBtn: document.getElementById("readBridgeLogBtn"),
     clearLogBtn: document.getElementById("clearLogBtn"),
     logOutput: document.getElementById("logOutput"),
   };
@@ -476,7 +478,9 @@
         : "Не найден";
       el.diagSteamBridgeDir.textContent =
         bridgesStatus.steamBridgeDir +
-        (bridgesStatus.steamBridgePresent ? " (steam_api64.dll готов)" : " (ожидает steam_api64.dll)");
+        (bridgesStatus.steamBridgePresent
+          ? " (готов к Zero-Overwrite запуску)"
+          : " (положите внешний steam_api64.dll)");
     }
     el.diagPortholePath.textContent =
       portholeStatus?.exePath || "Не найден (можно указать вручную)";
@@ -803,7 +807,10 @@
       showError("");
       try {
         const launchMode = el.launchModeSelect ? el.launchModeSelect.value : "direct";
-        await invoke("launch_game", { gameId: game.id, launchMode });
+        const gamePort = el.gamePortInput
+          ? Number.parseInt(el.gamePortInput.value, 10) || 47584
+          : 47584;
+        await invoke("launch_game", { gameId: game.id, launchMode, gamePort });
         const label =
           launchMode === "steam"
             ? "через Steam"
@@ -907,7 +914,11 @@
           sessionPort,
           gameId: game.id,
         });
-        appendLog(`Подключён туннель Porthole -> ${portholeStatus.localEndpoint}`);
+        appendLog(
+          portholeStatus.gameEndpoint
+            ? `Подключён туннель Porthole -> ${portholeStatus.localEndpoint} (игра: ${portholeStatus.gameEndpoint})`
+            : `Подключён туннель Porthole -> ${portholeStatus.localEndpoint}`
+        );
         renderAll();
       } catch (err) {
         showError(String(err));
@@ -919,8 +930,15 @@
       if (!port) return;
       showError("");
       try {
-        portholeStatus = await invoke("porthole_expose", { port });
-        appendLog(`Туннель Porthole открыт: код ${portholeStatus.shareCode}`);
+        const gamePort = el.gamePortInput
+          ? Number.parseInt(el.gamePortInput.value, 10) || 47584
+          : 47584;
+        portholeStatus = await invoke("porthole_expose", { port, gamePort });
+        appendLog(
+          portholeStatus.gameEndpoint
+            ? `Туннель Porthole открыт: код ${portholeStatus.shareCode} (порт игры ${portholeStatus.gameEndpoint})`
+            : `Туннель Porthole открыт: код ${portholeStatus.shareCode}`
+        );
         renderAll();
       } catch (err) {
         showError(String(err));
@@ -1041,6 +1059,19 @@
         showError(String(err));
       }
     });
+
+    if (el.readBridgeLogBtn) {
+      el.readBridgeLogBtn.addEventListener("click", async () => {
+        showError("");
+        try {
+          const text = await invoke("read_bridge_log");
+          el.logOutput.textContent = text;
+          el.logOutput.scrollTop = el.logOutput.scrollHeight;
+        } catch (err) {
+          showError(String(err));
+        }
+      });
+    }
 
     el.clearLogBtn.addEventListener("click", () => {
       el.logOutput.textContent = "";

@@ -2,43 +2,67 @@
 
 pub mod iat;
 
-use crate::iat::find_iat_slot_rva;
+use crate::iat::find_iat_slot_rva_matching;
+use std::collections::HashSet;
 use std::ffi::c_void;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::net::Ipv4Addr;
 use std::path::Path;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::OnceLock;
-use windows_sys::Win32::Foundation::{BOOL, FALSE, HANDLE, HINSTANCE, HMODULE, TRUE};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Mutex, OnceLock};
+use windows_sys::Win32::Foundation::{
+    CloseHandle, BOOL, HANDLE, HINSTANCE, HMODULE, INVALID_HANDLE_VALUE, TRUE,
+};
 use windows_sys::Win32::Networking::WinSock::{AF_INET, SOCKADDR, SOCKADDR_IN};
+use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+    CreateToolhelp32Snapshot, Module32FirstW, Module32NextW, MODULEENTRY32W, TH32CS_SNAPMODULE,
+};
 use windows_sys::Win32::System::LibraryLoader::{
-    GetModuleHandleW, LoadLibraryA, LoadLibraryExW, LoadLibraryW, LOAD_LIBRARY_FLAGS,
+    GetModuleFileNameW, GetModuleHandleW, GetProcAddress, LoadLibraryA, LoadLibraryExA,
+    LoadLibraryExW, LoadLibraryW, LOAD_LIBRARY_FLAGS, LOAD_WITH_ALTERED_SEARCH_PATH,
 };
 use windows_sys::Win32::System::Memory::{VirtualProtect, PAGE_PROTECTION_FLAGS, PAGE_READWRITE};
 use windows_sys::Win32::System::SystemServices::DLL_PROCESS_ATTACH;
-use windows_sys::Win32::System::Threading::CreateThread;
+use windows_sys::Win32::System::Threading::GetCurrentProcessId;
 
+static INIT_DONE: AtomicBool = AtomicBool::new(false);
 static ORIG_LOAD_LIBRARY_A: AtomicUsize = AtomicUsize::new(0);
 static ORIG_LOAD_LIBRARY_W: AtomicUsize = AtomicUsize::new(0);
+static ORIG_LOAD_LIBRARY_EX_A: AtomicUsize = AtomicUsize::new(0);
 static ORIG_LOAD_LIBRARY_EX_W: AtomicUsize = AtomicUsize::new(0);
 static ORIG_SENDTO: AtomicUsize = AtomicUsize::new(0);
+static ORIG_WSASENDTO: AtomicUsize = AtomicUsize::new(0);
 
-static STEAM_BRIDGE_PATH_ANSI: OnceLock<Vec<u8>> = OnceLock::new();
+static PATCHED_MODULES: OnceLock<Mutex<HashSet<usize>>> = OnceLock::new();
 static STEAM_BRIDGE_PATH_UTF16: OnceLock<Vec<u16>> = OnceLock::new();
-static LAN_HOST_IP_BE: OnceLock<u32> = OnceLock::new();
-static BRIDGE_LOG_PATH: OnceLock<String> = OnceLock::new();
+static LAN_BROADCAST_TARGETS: OnceLock<Vec<u32>> = OnceLock::new();
+static BRIDGE_LOG_PATH: OnceLock<Mutex<String>> = OnceLock::new();
 
 type FnLoadLibraryA = unsafe extern "system" fn(*const u8) -> HMODULE;
 type FnLoadLibraryW = unsafe extern "system" fn(*const u16) -> HMODULE;
+type FnLoadLibraryExA = unsafe extern "system" fn(*const u8, HANDLE, LOAD_LIBRARY_FLAGS) -> HMODULE;
 type FnLoadLibraryExW =
     unsafe extern "system" fn(*const u16, HANDLE, LOAD_LIBRARY_FLAGS) -> HMODULE;
 type FnSendTo = unsafe extern "system" fn(usize, *const u8, i32, i32, *const SOCKADDR, i32) -> i32;
+type FnWsaSendTo = unsafe extern "system" fn(
+    usize,
+    *const c_void,
+    u32,
+    *mut u32,
+    u32,
+    *const SOCKADDR,
+    i32,
+    *mut c_void,
+    *const c_void,
+) -> i32;
 
 fn log_bridge(msg: &str) {
-    if let Some(path) = BRIDGE_LOG_PATH.get() {
-        if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(path) {
-            let _ = writeln!(f, "[localmulti-bridge pid={}] {msg}", std::process::id());
+    if let Some(lock) = BRIDGE_LOG_PATH.get() {
+        if let Ok(path) = lock.lock() {
+            if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(&*path) {
+                let _ = writeln!(f, "[localmulti-bridge pid={}] {msg}", std::process::id());
+            }
         }
     }
 }
@@ -75,7 +99,7 @@ unsafe fn utf16_ptr_to_string(ptr: *const u16) -> Option<String> {
     String::from_utf16(slice).ok()
 }
 
-fn should_redirect_steam_dll(path_str: &str) -> bool {
+pub fn should_redirect_steam_dll(path_str: &str) -> bool {
     let file_name = Path::new(path_str)
         .file_name()
         .and_then(|s| s.to_str())
@@ -84,56 +108,135 @@ fn should_redirect_steam_dll(path_str: &str) -> bool {
         || file_name.eq_ignore_ascii_case("steam_api.dll")
 }
 
-unsafe extern "system" fn hooked_load_library_a(lp_lib_file_name: *const u8) -> HMODULE {
-    if let Some(path) = ansi_ptr_to_string(lp_lib_file_name) {
-        if should_redirect_steam_dll(&path) {
-            if let Some(redirect) = STEAM_BRIDGE_PATH_ANSI.get() {
-                log_bridge(&format!(
-                    "Redirecting LoadLibraryA({path}) to Steam LAN bridge"
-                ));
-                let orig = ORIG_LOAD_LIBRARY_A.load(Ordering::Acquire);
-                if orig != 0 {
-                    // SAFETY: `ORIG_LOAD_LIBRARY_A` was captured from the IAT slot for `LoadLibraryA`.
-                    let f: FnLoadLibraryA = std::mem::transmute(orig);
-                    return f(redirect.as_ptr());
-                }
-                return LoadLibraryA(redirect.as_ptr());
+pub fn is_system_module_path(path_lower: &str) -> bool {
+    path_lower.contains(r"\windows\system32\")
+        || path_lower.contains(r"\windows\syswow64\")
+        || path_lower.contains(r"\windows\winsxs\")
+        || path_lower.ends_with("localmulti_bridge.dll")
+}
+
+pub fn is_loader_dll(dll_name: &str) -> bool {
+    let lower = dll_name.to_ascii_lowercase();
+    lower == "kernel32.dll"
+        || lower == "kernelbase.dll"
+        || lower.starts_with("api-ms-win-core-libraryloader-")
+}
+
+pub fn parse_broadcast_targets(raw: &str) -> Vec<u32> {
+    let mut targets = Vec::new();
+    for part in raw.split(',') {
+        let trimmed = part.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Ok(ip) = trimmed.parse::<Ipv4Addr>() {
+            if ip.is_unspecified() || ip.is_broadcast() {
+                continue;
+            }
+            let ip_be = u32::from(ip).to_be();
+            if !targets.contains(&ip_be) {
+                targets.push(ip_be);
             }
         }
     }
+    targets
+}
+
+fn to_utf16_nul(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+unsafe fn load_steam_bridge_redirect(requested_path: &str, via: &str) -> Option<HMODULE> {
+    if !should_redirect_steam_dll(requested_path) {
+        return None;
+    }
+    let redirect = STEAM_BRIDGE_PATH_UTF16.get()?;
+    log_bridge(&format!(
+        "Redirecting {via}({requested_path}) -> Steam LAN bridge"
+    ));
+    let orig_ex_w = ORIG_LOAD_LIBRARY_EX_W.load(Ordering::Acquire);
+    let hmod = if orig_ex_w != 0 {
+        // SAFETY: `ORIG_LOAD_LIBRARY_EX_W` holds kernel32!LoadLibraryExW.
+        let f: FnLoadLibraryExW = std::mem::transmute(orig_ex_w);
+        f(redirect.as_ptr(), 0, LOAD_WITH_ALTERED_SEARCH_PATH)
+    } else {
+        LoadLibraryExW(redirect.as_ptr(), 0, LOAD_WITH_ALTERED_SEARCH_PATH)
+    };
+    Some(hmod)
+}
+
+unsafe fn patch_newly_loaded_module(hmod: HMODULE) {
+    if hmod == 0 {
+        return;
+    }
+    let mut buf = [0u16; 512];
+    let n = GetModuleFileNameW(hmod, buf.as_mut_ptr(), buf.len() as u32) as usize;
+    if n == 0 || n >= buf.len() {
+        return;
+    }
+    let mod_path = String::from_utf16_lossy(&buf[..n]);
+    if is_system_module_path(&mod_path.to_ascii_lowercase()) {
+        return;
+    }
+    patch_module_if_needed(hmod as usize, &mod_path);
+}
+
+unsafe extern "system" fn hooked_load_library_a(lp_lib_file_name: *const u8) -> HMODULE {
+    if let Some(path) = ansi_ptr_to_string(lp_lib_file_name) {
+        if let Some(hmod) = load_steam_bridge_redirect(&path, "LoadLibraryA") {
+            return hmod;
+        }
+    }
     let orig = ORIG_LOAD_LIBRARY_A.load(Ordering::Acquire);
-    if orig != 0 {
-        // SAFETY: `ORIG_LOAD_LIBRARY_A` holds the original `LoadLibraryA` entry point.
+    let hmod = if orig != 0 {
+        // SAFETY: `ORIG_LOAD_LIBRARY_A` holds kernel32!LoadLibraryA.
         let f: FnLoadLibraryA = std::mem::transmute(orig);
         f(lp_lib_file_name)
     } else {
         LoadLibraryA(lp_lib_file_name)
-    }
+    };
+    patch_newly_loaded_module(hmod);
+    hmod
 }
 
 unsafe extern "system" fn hooked_load_library_w(lp_lib_file_name: *const u16) -> HMODULE {
     if let Some(path) = utf16_ptr_to_string(lp_lib_file_name) {
-        if should_redirect_steam_dll(&path) {
-            if let Some(redirect) = STEAM_BRIDGE_PATH_UTF16.get() {
-                log_bridge(&format!(
-                    "Redirecting LoadLibraryW({path}) to Steam LAN bridge"
-                ));
-                let orig = ORIG_LOAD_LIBRARY_W.load(Ordering::Acquire);
-                if orig != 0 {
-                    let f: FnLoadLibraryW = std::mem::transmute(orig);
-                    return f(redirect.as_ptr());
-                }
-                return LoadLibraryW(redirect.as_ptr());
-            }
+        if let Some(hmod) = load_steam_bridge_redirect(&path, "LoadLibraryW") {
+            return hmod;
         }
     }
     let orig = ORIG_LOAD_LIBRARY_W.load(Ordering::Acquire);
-    if orig != 0 {
+    let hmod = if orig != 0 {
+        // SAFETY: `ORIG_LOAD_LIBRARY_W` holds kernel32!LoadLibraryW.
         let f: FnLoadLibraryW = std::mem::transmute(orig);
         f(lp_lib_file_name)
     } else {
         LoadLibraryW(lp_lib_file_name)
+    };
+    patch_newly_loaded_module(hmod);
+    hmod
+}
+
+unsafe extern "system" fn hooked_load_library_ex_a(
+    lp_lib_file_name: *const u8,
+    h_file: HANDLE,
+    dw_flags: LOAD_LIBRARY_FLAGS,
+) -> HMODULE {
+    if let Some(path) = ansi_ptr_to_string(lp_lib_file_name) {
+        if let Some(hmod) = load_steam_bridge_redirect(&path, "LoadLibraryExA") {
+            return hmod;
+        }
     }
+    let orig = ORIG_LOAD_LIBRARY_EX_A.load(Ordering::Acquire);
+    let hmod = if orig != 0 {
+        // SAFETY: `ORIG_LOAD_LIBRARY_EX_A` holds kernel32!LoadLibraryExA.
+        let f: FnLoadLibraryExA = std::mem::transmute(orig);
+        f(lp_lib_file_name, h_file, dw_flags)
+    } else {
+        LoadLibraryExA(lp_lib_file_name, h_file, dw_flags)
+    };
+    patch_newly_loaded_module(hmod);
+    hmod
 }
 
 unsafe extern "system" fn hooked_load_library_ex_w(
@@ -142,27 +245,20 @@ unsafe extern "system" fn hooked_load_library_ex_w(
     dw_flags: LOAD_LIBRARY_FLAGS,
 ) -> HMODULE {
     if let Some(path) = utf16_ptr_to_string(lp_lib_file_name) {
-        if should_redirect_steam_dll(&path) {
-            if let Some(redirect) = STEAM_BRIDGE_PATH_UTF16.get() {
-                log_bridge(&format!(
-                    "Redirecting LoadLibraryExW({path}) to Steam LAN bridge"
-                ));
-                let orig = ORIG_LOAD_LIBRARY_EX_W.load(Ordering::Acquire);
-                if orig != 0 {
-                    let f: FnLoadLibraryExW = std::mem::transmute(orig);
-                    return f(redirect.as_ptr(), h_file, dw_flags);
-                }
-                return LoadLibraryExW(redirect.as_ptr(), h_file, dw_flags);
-            }
+        if let Some(hmod) = load_steam_bridge_redirect(&path, "LoadLibraryExW") {
+            return hmod;
         }
     }
     let orig = ORIG_LOAD_LIBRARY_EX_W.load(Ordering::Acquire);
-    if orig != 0 {
+    let hmod = if orig != 0 {
+        // SAFETY: `ORIG_LOAD_LIBRARY_EX_W` holds kernel32!LoadLibraryExW.
         let f: FnLoadLibraryExW = std::mem::transmute(orig);
         f(lp_lib_file_name, h_file, dw_flags)
     } else {
         LoadLibraryExW(lp_lib_file_name, h_file, dw_flags)
-    }
+    };
+    patch_newly_loaded_module(hmod);
+    hmod
 }
 
 unsafe extern "system" fn hooked_sendto(
@@ -177,26 +273,89 @@ unsafe extern "system" fn hooked_sendto(
     if orig == 0 {
         return -1;
     }
+    // SAFETY: `ORIG_SENDTO` holds ws2_32!sendto.
     let orig_fn: FnSendTo = std::mem::transmute(orig);
     let res = orig_fn(s, buf, len, flags, to, tolen);
 
     if !to.is_null() && tolen >= std::mem::size_of::<SOCKADDR_IN>() as i32 {
-        // SAFETY: `tolen` verifies at least `size_of::<SOCKADDR_IN>()` readable bytes; `read_unaligned` avoids alignment UB.
+        // SAFETY: `tolen` guarantees readable `SOCKADDR_IN`.
         let sin = std::ptr::read_unaligned(to as *const SOCKADDR_IN);
         if sin.sin_family == AF_INET {
             let dest_ip = u32::from_be(sin.sin_addr.S_un.S_addr);
             if dest_ip == 0xFFFF_FFFF {
-                if let Some(&host_ip_be) = LAN_HOST_IP_BE.get() {
-                    let mut cloned = sin;
-                    cloned.sin_addr.S_un.S_addr = host_ip_be;
-                    let _ = orig_fn(
-                        s,
-                        buf,
-                        len,
-                        flags,
-                        (&cloned as *const SOCKADDR_IN) as *const SOCKADDR,
-                        tolen,
-                    );
+                if let Some(targets) = LAN_BROADCAST_TARGETS.get() {
+                    for &host_ip_be in targets {
+                        let mut cloned = sin;
+                        cloned.sin_addr.S_un.S_addr = host_ip_be;
+                        let _ = orig_fn(
+                            s,
+                            buf,
+                            len,
+                            flags,
+                            (&cloned as *const SOCKADDR_IN) as *const SOCKADDR,
+                            tolen,
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    res
+}
+
+unsafe extern "system" fn hooked_wsasendto(
+    s: usize,
+    lp_buffers: *const c_void,
+    dw_buffer_count: u32,
+    lp_number_of_bytes_sent: *mut u32,
+    dw_flags: u32,
+    lp_to: *const SOCKADDR,
+    i_tolen: i32,
+    lp_overlapped: *mut c_void,
+    lp_completion_routine: *const c_void,
+) -> i32 {
+    let orig = ORIG_WSASENDTO.load(Ordering::Acquire);
+    if orig == 0 {
+        return -1;
+    }
+    // SAFETY: `ORIG_WSASENDTO` holds ws2_32!WSASendTo.
+    let orig_fn: FnWsaSendTo = std::mem::transmute(orig);
+    let res = orig_fn(
+        s,
+        lp_buffers,
+        dw_buffer_count,
+        lp_number_of_bytes_sent,
+        dw_flags,
+        lp_to,
+        i_tolen,
+        lp_overlapped,
+        lp_completion_routine,
+    );
+
+    if !lp_to.is_null() && i_tolen >= std::mem::size_of::<SOCKADDR_IN>() as i32 {
+        // SAFETY: `i_tolen` guarantees readable `SOCKADDR_IN`.
+        let sin = std::ptr::read_unaligned(lp_to as *const SOCKADDR_IN);
+        if sin.sin_family == AF_INET {
+            let dest_ip = u32::from_be(sin.sin_addr.S_un.S_addr);
+            if dest_ip == 0xFFFF_FFFF {
+                if let Some(targets) = LAN_BROADCAST_TARGETS.get() {
+                    for &host_ip_be in targets {
+                        let mut cloned = sin;
+                        cloned.sin_addr.S_un.S_addr = host_ip_be;
+                        let mut sent = 0u32;
+                        let _ = orig_fn(
+                            s,
+                            lp_buffers,
+                            dw_buffer_count,
+                            &mut sent,
+                            dw_flags,
+                            (&cloned as *const SOCKADDR_IN) as *const SOCKADDR,
+                            i_tolen,
+                            std::ptr::null_mut(),
+                            std::ptr::null(),
+                        );
+                    }
                 }
             }
         }
@@ -211,28 +370,23 @@ unsafe fn mapped_pe64_image_len(module_base: usize) -> Option<usize> {
     if module_base == 0 {
         return None;
     }
-    // SAFETY: Caller passes a loaded module base whose first 4 KiB page holds DOS + NT headers.
     let dos_sig = std::ptr::read_unaligned(module_base as *const u16);
     if dos_sig != 0x5A4D {
         return None;
     }
-    // SAFETY: `e_lfanew` is at offset 0x3C inside the valid DOS header.
     let e_lfanew = std::ptr::read_unaligned((module_base + 0x3C) as *const u32) as usize;
     if !(0x40..=0x1000).contains(&e_lfanew) {
         return None;
     }
-    // SAFETY: Checked `e_lfanew` falls inside the PE header region.
     let nt_sig = std::ptr::read_unaligned((module_base + e_lfanew) as *const u32);
     if nt_sig != 0x0000_4550 {
         return None;
     }
     let opt = module_base + e_lfanew + 24;
-    // SAFETY: Optional header magic sits immediately after the 20-byte COFF file header.
     let opt_magic = std::ptr::read_unaligned(opt as *const u16);
     if opt_magic != 0x020B {
         return None;
     }
-    // SAFETY: In PE32+ optional header, `SizeOfImage` (u32) is at offset 56.
     let size_of_image = std::ptr::read_unaligned((opt + 56) as *const u32) as usize;
     if size_of_image < 0x1000 {
         return None;
@@ -240,25 +394,22 @@ unsafe fn mapped_pe64_image_len(module_base: usize) -> Option<usize> {
     Some(size_of_image.min(64 * 1024 * 1024))
 }
 
-unsafe fn patch_iat_in_module(
+unsafe fn patch_iat_slot<F: Fn(&str) -> bool>(
     module_base: usize,
-    target_dll: &str,
+    dll_matcher: F,
     target_func: &str,
     hook_fn: usize,
-    orig_slot: &AtomicUsize,
 ) -> bool {
     let Some(image_len) = mapped_pe64_image_len(module_base) else {
         return false;
     };
-    // SAFETY: `image_len` is validated from the module's PE32+ `SizeOfImage` and clamped to 64 MiB.
     let image = std::slice::from_raw_parts(module_base as *const u8, image_len);
-    let Some(hit) = find_iat_slot_rva(image, target_dll, target_func) else {
+    let Some(hit) = find_iat_slot_rva_matching(image, dll_matcher, target_func) else {
         return false;
     };
 
     let slot_ptr = (module_base + hit.iat_entry_rva) as *mut usize;
     let mut old_prot: PAGE_PROTECTION_FLAGS = 0;
-    // SAFETY: `hit.iat_entry_rva` is bounds-checked inside `image_len`; temporarily make slot writable.
     if VirtualProtect(
         slot_ptr as *const c_void,
         std::mem::size_of::<usize>(),
@@ -269,14 +420,11 @@ unsafe fn patch_iat_in_module(
         return false;
     }
 
-    // SAFETY: Slot protection is now PAGE_READWRITE; exchange pointer atomically under worker thread.
-    let current = *slot_ptr;
-    if current != hook_fn {
-        let _ = orig_slot.compare_exchange(0, current, Ordering::AcqRel, Ordering::Acquire);
+    if *slot_ptr != hook_fn {
         *slot_ptr = hook_fn;
     }
+
     let mut tmp_prot: PAGE_PROTECTION_FLAGS = 0;
-    // SAFETY: Restore previous page protection flags on the IAT slot.
     let _ = VirtualProtect(
         slot_ptr as *const c_void,
         std::mem::size_of::<usize>(),
@@ -286,49 +434,160 @@ unsafe fn patch_iat_in_module(
     true
 }
 
-fn to_utf16_nul(s: &str) -> Vec<u16> {
-    s.encode_utf16().chain(std::iter::once(0)).collect()
-}
-
-fn to_ansi_nul(s: &str) -> Vec<u8> {
-    s.as_bytes()
-        .iter()
-        .copied()
-        .chain(std::iter::once(0))
-        .collect()
-}
-
-fn collect_target_module_bases() -> Vec<usize> {
-    let mut bases = Vec::new();
-    // SAFETY: `GetModuleHandleW(null)` retrieves the main executable image base safely.
-    let exe_base = unsafe { GetModuleHandleW(std::ptr::null()) } as usize;
-    if exe_base != 0 {
-        bases.push(exe_base);
+unsafe fn patch_module_if_needed(module_base: usize, label: &str) {
+    let lock = PATCHED_MODULES.get_or_init(|| Mutex::new(HashSet::new()));
+    if let Ok(mut set) = lock.lock() {
+        if !set.insert(module_base) {
+            return;
+        }
+    } else {
+        return;
     }
 
-    for dll in [
-        "UnityPlayer.dll",
-        "GameAssembly.dll",
-        "mono-2.0-bdwgc.dll",
-        "coreclr.dll",
-    ] {
-        let dll_w = to_utf16_nul(dll);
-        // SAFETY: `dll_w` is NUL-terminated UTF-16; returns 0 if the module is not loaded.
-        let base = unsafe { GetModuleHandleW(dll_w.as_ptr()) } as usize;
-        if base != 0 && !bases.contains(&base) {
-            bases.push(base);
+    let mut loader_hits = 0usize;
+    if STEAM_BRIDGE_PATH_UTF16.get().is_some() {
+        if patch_iat_slot(
+            module_base,
+            is_loader_dll,
+            "LoadLibraryA",
+            hooked_load_library_a as *const () as usize,
+        ) {
+            loader_hits += 1;
+        }
+        if patch_iat_slot(
+            module_base,
+            is_loader_dll,
+            "LoadLibraryW",
+            hooked_load_library_w as *const () as usize,
+        ) {
+            loader_hits += 1;
+        }
+        if patch_iat_slot(
+            module_base,
+            is_loader_dll,
+            "LoadLibraryExA",
+            hooked_load_library_ex_a as *const () as usize,
+        ) {
+            loader_hits += 1;
+        }
+        if patch_iat_slot(
+            module_base,
+            is_loader_dll,
+            "LoadLibraryExW",
+            hooked_load_library_ex_w as *const () as usize,
+        ) {
+            loader_hits += 1;
         }
     }
-    bases
+
+    let mut sock_hits = 0usize;
+    if LAN_BROADCAST_TARGETS.get().is_some_and(|v| !v.is_empty()) {
+        let is_winsock = |d: &str| d.eq_ignore_ascii_case("ws2_32.dll");
+        if patch_iat_slot(
+            module_base,
+            is_winsock,
+            "sendto",
+            hooked_sendto as *const () as usize,
+        ) {
+            sock_hits += 1;
+        }
+        if patch_iat_slot(
+            module_base,
+            is_winsock,
+            "WSASendTo",
+            hooked_wsasendto as *const () as usize,
+        ) {
+            sock_hits += 1;
+        }
+    }
+
+    if loader_hits > 0 || sock_hits > 0 {
+        log_bridge(&format!(
+            "Patched module '{label}' (base=0x{module_base:x}): loader_hooks={loader_hits}, winsock_hooks={sock_hits}"
+        ));
+    }
 }
 
-unsafe extern "system" fn init_worker(_param: *mut c_void) -> u32 {
-    if let Ok(log_path) = std::env::var("LOCALMULTI_BRIDGE_LOG") {
-        let _ = BRIDGE_LOG_PATH.set(log_path);
+unsafe fn resolve_real_apis() {
+    let k32_w = to_utf16_nul("kernel32.dll");
+    let k32 = GetModuleHandleW(k32_w.as_ptr());
+    if k32 != 0 {
+        if let Some(f) = GetProcAddress(k32, c"LoadLibraryA".as_ptr() as *const u8) {
+            ORIG_LOAD_LIBRARY_A.store(f as usize, Ordering::Release);
+        }
+        if let Some(f) = GetProcAddress(k32, c"LoadLibraryW".as_ptr() as *const u8) {
+            ORIG_LOAD_LIBRARY_W.store(f as usize, Ordering::Release);
+        }
+        if let Some(f) = GetProcAddress(k32, c"LoadLibraryExA".as_ptr() as *const u8) {
+            ORIG_LOAD_LIBRARY_EX_A.store(f as usize, Ordering::Release);
+        }
+        if let Some(f) = GetProcAddress(k32, c"LoadLibraryExW".as_ptr() as *const u8) {
+            ORIG_LOAD_LIBRARY_EX_W.store(f as usize, Ordering::Release);
+        }
     }
-    log_bridge("Bridge thread started (Zero-Overwrite)");
 
-    let bases = collect_target_module_bases();
+    let ws2_w = to_utf16_nul("ws2_32.dll");
+    let mut ws2 = GetModuleHandleW(ws2_w.as_ptr());
+    if ws2 == 0 {
+        ws2 = LoadLibraryW(ws2_w.as_ptr());
+    }
+    if ws2 != 0 {
+        if let Some(f) = GetProcAddress(ws2, c"sendto".as_ptr() as *const u8) {
+            ORIG_SENDTO.store(f as usize, Ordering::Release);
+        }
+        if let Some(f) = GetProcAddress(ws2, c"WSASendTo".as_ptr() as *const u8) {
+            ORIG_WSASENDTO.store(f as usize, Ordering::Release);
+        }
+    }
+}
+
+unsafe fn patch_all_loaded_modules() {
+    let snap = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE, GetCurrentProcessId());
+    if snap == INVALID_HANDLE_VALUE || snap == 0 {
+        let exe_base = GetModuleHandleW(std::ptr::null()) as usize;
+        if exe_base != 0 {
+            patch_module_if_needed(exe_base, "main_exe");
+        }
+        return;
+    }
+
+    let mut entry: MODULEENTRY32W = std::mem::zeroed();
+    entry.dwSize = std::mem::size_of::<MODULEENTRY32W>() as u32;
+    let mut ok = Module32FirstW(snap, &mut entry);
+    while ok != 0 {
+        let end = entry
+            .szExePath
+            .iter()
+            .position(|&c| c == 0)
+            .unwrap_or(entry.szExePath.len());
+        let mod_path = String::from_utf16_lossy(&entry.szExePath[..end]);
+        let lower = mod_path.to_ascii_lowercase();
+        if !is_system_module_path(&lower) && !entry.modBaseAddr.is_null() {
+            patch_module_if_needed(entry.modBaseAddr as usize, &mod_path);
+        }
+        ok = Module32NextW(snap, &mut entry);
+    }
+    CloseHandle(snap);
+}
+
+/// Synchronously initializes IAT hooks across all non-system loaded modules.
+/// Called by the launcher injector before resuming the main thread so Unity/Unreal
+/// runtimes loaded later inherit Steamworks redirection and LAN broadcast fixes.
+///
+/// # Safety
+/// Must be invoked inside the target Windows process outside the OS loader lock.
+#[no_mangle]
+pub unsafe extern "system" fn localmulti_bridge_init(_param: *mut c_void) -> u32 {
+    if INIT_DONE.swap(true, Ordering::AcqRel) {
+        return 0;
+    }
+
+    if let Ok(log_path) = std::env::var("LOCALMULTI_BRIDGE_LOG") {
+        let _ = BRIDGE_LOG_PATH.set(Mutex::new(log_path));
+    }
+    log_bridge("Bridge synchronous init started (Zero-Overwrite)");
+
+    resolve_real_apis();
 
     if let Ok(steam_bridge) = std::env::var("LOCALMULTI_STEAM_BRIDGE_DLL") {
         let p = Path::new(&steam_bridge);
@@ -337,80 +596,75 @@ unsafe extern "system" fn init_worker(_param: *mut c_void) -> u32 {
                 .map(|m| !m.file_type().is_symlink())
                 .unwrap_or(false)
         {
-            let _ = STEAM_BRIDGE_PATH_ANSI.set(to_ansi_nul(&steam_bridge));
             let _ = STEAM_BRIDGE_PATH_UTF16.set(to_utf16_nul(&steam_bridge));
-            for &base in &bases {
-                let ha = patch_iat_in_module(
-                    base,
-                    "kernel32.dll",
-                    "LoadLibraryA",
-                    hooked_load_library_a as *const () as usize,
-                    &ORIG_LOAD_LIBRARY_A,
-                );
-                let h1 = patch_iat_in_module(
-                    base,
-                    "kernel32.dll",
-                    "LoadLibraryW",
-                    hooked_load_library_w as *const () as usize,
-                    &ORIG_LOAD_LIBRARY_W,
-                );
-                let h2 = patch_iat_in_module(
-                    base,
-                    "kernel32.dll",
-                    "LoadLibraryExW",
-                    hooked_load_library_ex_w as *const () as usize,
-                    &ORIG_LOAD_LIBRARY_EX_W,
-                );
-                log_bridge(&format!(
-                    "Steam IAT hooks on base=0x{base:x}: LoadLibraryA={ha}, LoadLibraryW={h1}, LoadLibraryExW={h2}"
-                ));
-            }
+            log_bridge(&format!("Steam bridge DLL configured: {steam_bridge}"));
+        } else {
+            log_bridge(&format!(
+                "Steam bridge DLL path invalid or missing: {steam_bridge}"
+            ));
         }
     }
 
-    if let Ok(host_ip_str) = std::env::var("LOCALMULTI_LAN_HOST_IP") {
-        if let Ok(ip) = host_ip_str.trim().parse::<Ipv4Addr>() {
-            let ip_be = u32::from(ip).to_be();
-            let _ = LAN_HOST_IP_BE.set(ip_be);
-            for &base in &bases {
-                let hs = patch_iat_in_module(
-                    base,
-                    "ws2_32.dll",
-                    "sendto",
-                    hooked_sendto as *const () as usize,
-                    &ORIG_SENDTO,
-                );
-                log_bridge(&format!("WinSock sendto hook on base=0x{base:x}: {hs}"));
-            }
-        }
+    let targets = std::env::var("LOCALMULTI_LAN_BROADCAST_TARGETS")
+        .ok()
+        .map(|raw| parse_broadcast_targets(&raw))
+        .filter(|v| !v.is_empty())
+        .or_else(|| {
+            std::env::var("LOCALMULTI_LAN_HOST_IP")
+                .ok()
+                .map(|raw| parse_broadcast_targets(&raw))
+                .filter(|v| !v.is_empty())
+        })
+        .unwrap_or_default();
+
+    if !targets.is_empty() {
+        log_bridge(&format!(
+            "Configured {} LAN broadcast redirect target(s)",
+            targets.len()
+        ));
+        let _ = LAN_BROADCAST_TARGETS.set(targets);
     }
 
+    patch_all_loaded_modules();
     0
 }
 
 /// # Safety
-/// Standard Windows DLL entry point invoked by the OS loader; spawns a worker thread
-/// on `DLL_PROCESS_ATTACH` to avoid performing IAT patching under the loader lock.
+/// Standard Windows DLL entry point invoked by the OS loader; initialization runs
+/// synchronously via `localmulti_bridge_init` outside the loader lock.
 #[no_mangle]
 pub unsafe extern "system" fn DllMain(
     _hinst_dll: HINSTANCE,
     fdw_reason: u32,
     _lpv_reserved: *mut c_void,
 ) -> BOOL {
-    if fdw_reason == DLL_PROCESS_ATTACH {
-        let handle = CreateThread(
-            std::ptr::null(),
-            0,
-            Some(init_worker),
-            std::ptr::null_mut(),
-            0,
-            std::ptr::null_mut(),
-        );
-        if handle != 0 {
-            windows_sys::Win32::Foundation::CloseHandle(handle);
-        } else {
-            return FALSE;
-        }
-    }
+    let _ = fdw_reason == DLL_PROCESS_ATTACH;
     TRUE
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validates_steam_redirect_and_system_paths() {
+        assert!(should_redirect_steam_dll(
+            r"Love Locks_Data\Plugins\x86_64\steam_api64.dll"
+        ));
+        assert!(should_redirect_steam_dll("STEAM_API.DLL"));
+        assert!(!should_redirect_steam_dll("UnityPlayer.dll"));
+
+        assert!(is_system_module_path(r"c:\windows\system32\kernel32.dll"));
+        assert!(is_system_module_path(r"c:\tools\localmulti_bridge.dll"));
+        assert!(!is_system_module_path(r"c:\games\game\unityplayer.dll"));
+    }
+
+    #[test]
+    fn parses_broadcast_targets_with_dedup_and_filtering() {
+        let targets =
+            parse_broadcast_targets("127.0.0.1, 0.0.0.0, 255.255.255.255, 10.10.0.2, 127.0.0.1");
+        assert_eq!(targets.len(), 2);
+        assert_eq!(targets[0], u32::from(Ipv4Addr::new(127, 0, 0, 1)).to_be());
+        assert_eq!(targets[1], u32::from(Ipv4Addr::new(10, 10, 0, 2)).to_be());
+    }
 }

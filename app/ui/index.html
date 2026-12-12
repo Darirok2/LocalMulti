@@ -185,6 +185,10 @@
                   <input id="sessionPortInput" type="number" min="1024" max="65535" value="47821" />
                 </label>
               </div>
+              <label class="field-stack">
+                <span class="field-label">Игровой порт (Steam / LAN)</span>
+                <input id="gamePortInput" type="number" min="1024" max="65535" value="47584" />
+              </label>
               <button id="hostRoomBtn" class="btn btn-primary" type="button">Создать комнату</button>
             </div>
           </div>
@@ -341,7 +345,7 @@
               </div>
             </div>
             <div class="btn-row" style="margin-top: 10px;">
-              <button id="openSteamBridgeBtn" class="btn btn-secondary btn-sm" type="button">Открыть папку Steam-моста</button>
+              <button id="openSteamBridgeBtn" class="btn btn-secondary btn-sm" type="button">Папка Steam-моста</button>
               <button id="openPortholeGuiBtn" class="btn btn-secondary btn-sm" type="button">Открыть Porthole</button>
               <button id="pickPortholeBtn" class="btn btn-secondary btn-sm" type="button">Указать porthole.exe</button>
             </div>
@@ -351,7 +355,10 @@
         <div class="card">
           <div class="card-header-row">
             <h3>Журнал событий</h3>
-            <button id="clearLogBtn" class="btn btn-secondary btn-sm" type="button">Очистить</button>
+            <div class="btn-row">
+              <button id="readBridgeLogBtn" class="btn btn-secondary btn-sm" type="button">Лог моста</button>
+              <button id="clearLogBtn" class="btn btn-secondary btn-sm" type="button">Очистить</button>
+            </div>
           </div>
           <pre id="logOutput" class="log-output mono"></pre>
         </div>

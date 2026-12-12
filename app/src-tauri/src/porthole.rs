@@ -23,6 +23,8 @@ pub struct PortholeStatus {
     pub active_mode: Option<String>,
     pub share_code: Option<String>,
     pub local_endpoint: Option<String>,
+    pub game_port: Option<u16>,
+    pub game_endpoint: Option<String>,
 }
 
 pub struct PortholeManager {
@@ -31,6 +33,8 @@ pub struct PortholeManager {
     active_mode: Mutex<Option<String>>,
     share_code: Mutex<Option<String>>,
     local_endpoint: Mutex<Option<String>>,
+    game_port: Mutex<Option<u16>>,
+    game_endpoint: Mutex<Option<String>>,
 }
 
 impl Default for PortholeManager {
@@ -47,6 +51,8 @@ impl PortholeManager {
             active_mode: Mutex::new(None),
             share_code: Mutex::new(None),
             local_endpoint: Mutex::new(None),
+            game_port: Mutex::new(None),
+            game_endpoint: Mutex::new(None),
         }
     }
 
@@ -66,6 +72,8 @@ impl PortholeManager {
             active_mode: self.active_mode.lock().unwrap().clone(),
             share_code: self.share_code.lock().unwrap().clone(),
             local_endpoint: self.local_endpoint.lock().unwrap().clone(),
+            game_port: *self.game_port.lock().unwrap(),
+            game_endpoint: self.game_endpoint.lock().unwrap().clone(),
         }
     }
 
@@ -96,7 +104,7 @@ impl PortholeManager {
         Ok(())
     }
 
-    pub fn expose_udp(&self, port: u16) -> Result<PortholeStatus, String> {
+    pub fn expose_udp(&self, port: u16, game_port: Option<u16>) -> Result<PortholeStatus, String> {
         if port < 1024 {
             return Err("Некорректный порт для Porthole".to_string());
         }
@@ -107,7 +115,8 @@ impl PortholeManager {
         self.stop();
 
         let cfg_path = ensure_isolated_config_file()?;
-        let target = format!("udp/127.0.0.1:{port}");
+        let effective_game_port = game_port.filter(|&gp| gp >= 1024 && gp != port);
+        let target = build_expose_backends(port, effective_game_port);
         let mut cmd = Command::new(&exe);
         cmd.args([
             "--json",
@@ -143,6 +152,9 @@ impl PortholeManager {
         *self.active_mode.lock().unwrap() = Some("expose".to_string());
         *self.share_code.lock().unwrap() = Some(code);
         *self.local_endpoint.lock().unwrap() = Some(format!("127.0.0.1:{port}"));
+        *self.game_port.lock().unwrap() = effective_game_port;
+        *self.game_endpoint.lock().unwrap() =
+            effective_game_port.map(|gp| format!("127.0.0.1:{gp}"));
 
         Ok(self.status())
     }
@@ -177,8 +189,8 @@ impl PortholeManager {
 
         let stdout = child.stdout.take();
         let stderr = child.stderr.take();
-        let endpoint = match wait_for_local_endpoint(stdout, stderr) {
-            Ok(ep) => ep,
+        let endpoints = match wait_for_local_endpoints(stdout, stderr) {
+            Ok(eps) => eps,
             Err(err) => {
                 let _ = child.kill();
                 let _ = child.wait();
@@ -186,10 +198,21 @@ impl PortholeManager {
             }
         };
 
+        let primary_ep = endpoints.first().cloned();
+        let primary_port = primary_ep.as_deref().and_then(extract_endpoint_port);
+        let secondary_ep = endpoints
+            .iter()
+            .skip(1)
+            .find(|ep| extract_endpoint_port(ep) != primary_port)
+            .cloned();
+        let secondary_port = secondary_ep.as_deref().and_then(extract_endpoint_port);
+
         *self.active_child.lock().unwrap() = Some(child);
         *self.active_mode.lock().unwrap() = Some("connect".to_string());
         *self.share_code.lock().unwrap() = Some(valid_code);
-        *self.local_endpoint.lock().unwrap() = Some(endpoint);
+        *self.local_endpoint.lock().unwrap() = primary_ep;
+        *self.game_port.lock().unwrap() = secondary_port;
+        *self.game_endpoint.lock().unwrap() = secondary_ep;
 
         Ok(self.status())
     }
@@ -202,6 +225,8 @@ impl PortholeManager {
         *self.active_mode.lock().unwrap() = None;
         *self.share_code.lock().unwrap() = None;
         *self.local_endpoint.lock().unwrap() = None;
+        *self.game_port.lock().unwrap() = None;
+        *self.game_endpoint.lock().unwrap() = None;
     }
 
     fn find_porthole_exe(&self) -> Option<PathBuf> {
@@ -496,36 +521,82 @@ fn wait_for_share_code(
     ))
 }
 
-fn wait_for_local_endpoint(
+pub fn build_expose_backends(session_port: u16, game_port: Option<u16>) -> String {
+    match game_port {
+        Some(gp) if gp >= 1024 && gp != session_port => {
+            format!("udp/127.0.0.1:{session_port},udp/127.0.0.1:{gp},tcp/127.0.0.1:{gp}")
+        }
+        _ => format!("udp/127.0.0.1:{session_port}"),
+    }
+}
+
+fn extract_endpoint_port(ep: &str) -> Option<u16> {
+    ep.rsplit_once(':').and_then(|(_, p)| p.parse::<u16>().ok())
+}
+
+fn wait_for_local_endpoints(
     stdout: Option<std::process::ChildStdout>,
     stderr: Option<std::process::ChildStderr>,
-) -> Result<String, String> {
+) -> Result<Vec<String>, String> {
     let (tx, rx) = mpsc::channel();
     spawn_pipe_collector(stdout, tx.clone());
     spawn_pipe_collector(stderr, tx);
 
-    let deadline = std::time::Instant::now() + Duration::from_secs(12);
+    let mut endpoints = Vec::new();
+    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+    let mut drain_deadline: Option<std::time::Instant> = None;
     let mut last_lines = Vec::new();
-    while std::time::Instant::now() < deadline {
-        if let Ok(line) = rx.recv_timeout(Duration::from_millis(200)) {
+
+    loop {
+        let now = std::time::Instant::now();
+        let active_deadline = drain_deadline.unwrap_or(deadline);
+        if now >= active_deadline {
+            break;
+        }
+        let wait_ms = (active_deadline - now).min(Duration::from_millis(200));
+        if let Ok(line) = rx.recv_timeout(wait_ms) {
             if let Some(ep) = parse_local_endpoint_from_line(&line) {
-                return Ok(ep);
-            }
-            if !line.is_empty() && !line.starts_with("{\"event\":\"tick\"") && last_lines.len() < 5
+                if !endpoints.contains(&ep) {
+                    endpoints.push(ep);
+                }
+                if drain_deadline.is_none() {
+                    drain_deadline = Some(std::time::Instant::now() + Duration::from_millis(450));
+                }
+            } else if !line.is_empty()
+                && !line.starts_with("{\"event\":\"tick\"")
+                && last_lines.len() < 5
             {
                 last_lines.push(line);
             }
         }
     }
-    Err(format!(
-        "Не удалось получить локальный адрес туннеля Porthole ({})",
-        last_lines.join(" | ")
-    ))
+
+    if endpoints.is_empty() {
+        Err(format!(
+            "Не удалось получить локальный адрес туннеля Porthole ({})",
+            last_lines.join(" | ")
+        ))
+    } else {
+        Ok(endpoints)
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn builds_single_and_multi_port_backends() {
+        assert_eq!(build_expose_backends(47821, None), "udp/127.0.0.1:47821");
+        assert_eq!(
+            build_expose_backends(47821, Some(47821)),
+            "udp/127.0.0.1:47821"
+        );
+        assert_eq!(
+            build_expose_backends(47821, Some(47584)),
+            "udp/127.0.0.1:47821,udp/127.0.0.1:47584,tcp/127.0.0.1:47584"
+        );
+    }
 
     #[test]
     fn validates_share_codes_strictly() {

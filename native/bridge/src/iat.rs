@@ -39,10 +39,24 @@ fn read_cstr(buf: &[u8], offset: usize, max_len: usize) -> Option<String> {
 }
 
 /// Safely parses a mapped PE32+ image in memory and finds the RVA of the IAT slot
-/// matching `target_dll` and `target_func` (case-insensitive DLL name, exact func name).
+/// matching `target_dll` (case-insensitive DLL name) and exact `target_func`.
 pub fn find_iat_slot_rva(
     image: &[u8],
     target_dll: &str,
+    target_func: &str,
+) -> Option<ImportSlotMatch> {
+    find_iat_slot_rva_matching(
+        image,
+        |dll_name| dll_name.eq_ignore_ascii_case(target_dll),
+        target_func,
+    )
+}
+
+/// Safely parses a mapped PE32+ image in memory and finds the RVA of the IAT slot
+/// matching `dll_matcher` and exact `target_func`.
+pub fn find_iat_slot_rva_matching<F: Fn(&str) -> bool>(
+    image: &[u8],
+    dll_matcher: F,
     target_func: &str,
 ) -> Option<ImportSlotMatch> {
     if read_u16_le(image, 0)? != IMAGE_DOS_SIGNATURE {
@@ -80,7 +94,7 @@ pub fn find_iat_slot_rva(
         }
 
         if let Some(dll_name) = read_cstr(image, name_rva, 256) {
-            if dll_name.eq_ignore_ascii_case(target_dll) {
+            if dll_matcher(&dll_name) {
                 let lookup_rva = if orig_first_thunk != 0 {
                     orig_first_thunk
                 } else {
@@ -165,5 +179,38 @@ mod tests {
         let hit = find_iat_slot_rva(&img, "kernel32.dll", "LoadLibraryW").unwrap();
         assert_eq!(hit.iat_entry_rva, 0x420);
         assert_eq!(hit.func_name, "LoadLibraryW");
+    }
+
+    #[test]
+    fn matches_api_set_and_kernelbase_dlls() {
+        let mut img = vec![0u8; 0x600];
+        img[0..2].copy_from_slice(&IMAGE_DOS_SIGNATURE.to_le_bytes());
+        img[0x3C..0x40].copy_from_slice(&0x80u32.to_le_bytes());
+        img[0x80..0x84].copy_from_slice(&IMAGE_NT_SIGNATURE.to_le_bytes());
+        let opt = 0x98;
+        img[opt..opt + 2].copy_from_slice(&IMAGE_NT_OPTIONAL_HDR64_MAGIC.to_le_bytes());
+        img[opt + 108..opt + 112].copy_from_slice(&16u32.to_le_bytes());
+        img[opt + 120..opt + 124].copy_from_slice(&0x300u32.to_le_bytes());
+        img[opt + 124..opt + 128].copy_from_slice(&40u32.to_le_bytes());
+
+        img[0x300..0x304].copy_from_slice(&0x380u32.to_le_bytes());
+        img[0x30C..0x310].copy_from_slice(&0x400u32.to_le_bytes());
+        img[0x310..0x314].copy_from_slice(&0x420u32.to_le_bytes());
+
+        let api_set = b"api-ms-win-core-libraryloader-l1-2-0.dll\0";
+        img[0x400..0x400 + api_set.len()].copy_from_slice(api_set);
+        img[0x380..0x388].copy_from_slice(&0x460u64.to_le_bytes());
+        img[0x462..0x471].copy_from_slice(b"LoadLibraryExW\0");
+
+        let is_loader = |dll: &str| {
+            let lower = dll.to_ascii_lowercase();
+            lower == "kernel32.dll"
+                || lower == "kernelbase.dll"
+                || lower.starts_with("api-ms-win-core-libraryloader-")
+        };
+
+        let hit = find_iat_slot_rva_matching(&img, is_loader, "LoadLibraryExW").unwrap();
+        assert_eq!(hit.iat_entry_rva, 0x420);
+        assert_eq!(hit.dll_name, "api-ms-win-core-libraryloader-l1-2-0.dll");
     }
 }
