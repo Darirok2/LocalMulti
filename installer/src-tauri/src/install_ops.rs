@@ -53,6 +53,35 @@ pub fn default_install_dir() -> PathBuf {
     PathBuf::from(r"C:\LocalMulti")
 }
 
+pub fn normalize_picked_install_dir(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+
+    let mut cleaned = trimmed.to_string();
+    while cleaned.len() > 3 && (cleaned.ends_with('\\') || cleaned.ends_with('/')) {
+        cleaned.pop();
+    }
+    // Preserve `X:\` drive root format when user picks a root like `D:` or `D:\`.
+    if cleaned.len() == 2 && cleaned.as_bytes()[1] == b':' {
+        cleaned.push('\\');
+    }
+
+    let already_named = Path::new(&cleaned)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .is_some_and(|name| name.eq_ignore_ascii_case("LocalMulti"));
+    if already_named {
+        cleaned
+    } else {
+        PathBuf::from(&cleaned)
+            .join("LocalMulti")
+            .to_string_lossy()
+            .to_string()
+    }
+}
+
 pub fn validate_install_dir(dir: &Path) -> Result<PathBuf, String> {
     let raw = dir.to_string_lossy().trim().to_string();
     if raw.is_empty() || raw.chars().any(char::is_control) {
@@ -584,6 +613,27 @@ mod tests {
         assert!(
             !tmp.exists(),
             "expected explicit install directory to be removed"
+        );
+    }
+
+    #[test]
+    fn normalizes_picked_install_dir_with_localmulti_suffix() {
+        assert_eq!(normalize_picked_install_dir(r"D:\"), r"D:\LocalMulti");
+        assert_eq!(
+            normalize_picked_install_dir(r"D:\Games"),
+            r"D:\Games\LocalMulti"
+        );
+        assert_eq!(
+            normalize_picked_install_dir(r"D:\Games\"),
+            r"D:\Games\LocalMulti"
+        );
+        assert_eq!(
+            normalize_picked_install_dir(r"D:\Games\LocalMulti"),
+            r"D:\Games\LocalMulti"
+        );
+        assert_eq!(
+            normalize_picked_install_dir(r"D:\Games\localmulti\"),
+            r"D:\Games\localmulti"
         );
     }
 }

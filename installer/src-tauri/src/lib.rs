@@ -2,7 +2,8 @@ pub mod install_ops;
 pub mod payload;
 
 use install_ops::{
-    default_install_dir, perform_install, powershell_path, InstallOptions, InstallResult,
+    default_install_dir, normalize_picked_install_dir, perform_install, powershell_path,
+    InstallOptions, InstallResult,
 };
 use serde::Serialize;
 use std::path::PathBuf;
@@ -38,7 +39,7 @@ async fn pick_install_dir(current_dir: String) -> Option<String> {
             use std::os::windows::process::CommandExt;
             const CREATE_NO_WINDOW: u32 = 0x0800_0000;
             let ps = powershell_path();
-            let script = "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; Add-Type -AssemblyName System.Windows.Forms; $d = New-Object System.Windows.Forms.FolderBrowserDialog; $d.Description = 'Выберите папку установки LocalMulti'; $d.UseDescriptionForTitle = $true; if ($env:LM_DIR -and (Test-Path -LiteralPath $env:LM_DIR)) { $d.SelectedPath = $env:LM_DIR }; if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { Write-Output $d.SelectedPath }";
+            let script = "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; Add-Type -AssemblyName System.Windows.Forms; $d = New-Object System.Windows.Forms.FolderBrowserDialog; $d.Description = 'Выберите папку установки LocalMulti'; $d.UseDescriptionForTitle = $true; if ($env:LM_DIR) { if (Test-Path -LiteralPath $env:LM_DIR) { $d.SelectedPath = $env:LM_DIR } else { $p = Split-Path -Path $env:LM_DIR -Parent; if ($p -and (Test-Path -LiteralPath $p)) { $d.SelectedPath = $p } } }; if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { Write-Output $d.SelectedPath }";
             let out = Command::new(ps)
                 .env("LM_DIR", current_dir)
                 .args(["-NoProfile", "-STA", "-Command", script])
@@ -52,7 +53,7 @@ async fn pick_install_dir(current_dir: String) -> Option<String> {
             if path.is_empty() {
                 None
             } else {
-                Some(path)
+                Some(normalize_picked_install_dir(&path))
             }
         })
         .await

@@ -14,7 +14,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 const MAX_IPC_LINE_BYTES: usize = 128 * 1024;
-const CLIENT_OUT_QUEUE_CAP: usize = 64;
+const CLIENT_OUT_QUEUE_CAP: usize = 512;
 const NO_CLIENT_GRACE: Duration = Duration::from_secs(1);
 
 struct ConnectedClient {
@@ -469,10 +469,7 @@ fn send_to_client(
         return;
     };
     let should_remove = if let Some(client) = clients.get(&client_id) {
-        match client.tx.try_send(line) {
-            Ok(()) => false,
-            Err(TrySendError::Full(_)) | Err(TrySendError::Disconnected(_)) => true,
-        }
+        client.tx.send(line).is_err()
     } else {
         false
     };
@@ -490,7 +487,10 @@ fn broadcast_event(clients: &mut HashMap<u64, ConnectedClient>, event: &IpcEvent
         if !c.authenticated {
             return true;
         }
-        matches!(c.tx.try_send(line.clone()), Ok(()))
+        match c.tx.try_send(line.clone()) {
+            Ok(()) | Err(TrySendError::Full(_)) => true,
+            Err(TrySendError::Disconnected(_)) => false,
+        }
     });
 }
 

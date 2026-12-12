@@ -168,6 +168,7 @@ impl DaemonClient {
     }
 
     pub fn send_command(&self, command: IpcCommand) -> Result<Option<IpcPayload>, String> {
+        let timeout = command_timeout(&command);
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = mpsc::channel();
         {
@@ -194,7 +195,7 @@ impl DaemonClient {
             }
         }
 
-        let resp = rx.recv_timeout(Duration::from_secs(8)).map_err(|_| {
+        let resp = rx.recv_timeout(timeout).map_err(|_| {
             self.pending
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -235,6 +236,17 @@ impl DaemonClient {
 fn terminate_child(child: &mut Child) {
     let _ = child.kill();
     let _ = child.wait();
+}
+
+fn command_timeout(command: &IpcCommand) -> Duration {
+    match command {
+        IpcCommand::AutoDiscoverStoreGames
+        | IpcCommand::ScanDirectory { .. }
+        | IpcCommand::SyncModsFromHost
+        | IpcCommand::DownloadSharedSave
+        | IpcCommand::DownloadSharedBridge { .. } => Duration::from_secs(120),
+        _ => Duration::from_secs(15),
+    }
 }
 
 impl Drop for DaemonClient {

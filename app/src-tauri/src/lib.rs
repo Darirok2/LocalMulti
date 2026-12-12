@@ -20,6 +20,7 @@ use localmulti_protocol::{DaemonStateSnapshot, GameInspection, GameProfile};
 use network::{list_network_adapters, NetAdapterOption};
 use porthole::{PortholeManager, PortholeStatus};
 use serde::Serialize;
+use std::collections::HashSet;
 use std::io::{BufRead, BufReader, Write as IoWrite};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
@@ -43,6 +44,8 @@ struct AppState {
     minimize_to_tray: Arc<AtomicBool>,
     cloud_save_server: Arc<Mutex<Option<cloud_save_server::LocalCloudSaveServer>>>,
     photon_server: Arc<Mutex<Option<localmulti_photon::LocalPhotonServer>>>,
+    allowed_artwork: Arc<Mutex<HashSet<PathBuf>>>,
+    known_game_dirs: Arc<Mutex<HashSet<PathBuf>>>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -204,6 +207,12 @@ fn get_bootstrap_info(app: State<'_, AppState>) -> Result<BootstrapInfo, String>
     let adapters = list_network_adapters();
     let payload = app.daemon.send_command(IpcCommand::GetState)?;
     let state = expect_state(payload)?;
+    update_artwork_allowlist_from_games(
+        &app.allowed_artwork,
+        &app.known_game_dirs,
+        &state.games,
+        true,
+    );
     Ok(BootstrapInfo {
         instance_id: app.instance_id,
         adapters,
@@ -216,7 +225,14 @@ fn get_bootstrap_info(app: State<'_, AppState>) -> Result<BootstrapInfo, String>
 #[tauri::command]
 fn get_state(app: State<'_, AppState>) -> Result<DaemonStateSnapshot, String> {
     let payload = app.daemon.send_command(IpcCommand::GetState)?;
-    expect_state(payload)
+    let state = expect_state(payload)?;
+    update_artwork_allowlist_from_games(
+        &app.allowed_artwork,
+        &app.known_game_dirs,
+        &state.games,
+        true,
+    );
+    Ok(state)
 }
 
 #[tauri::command]
@@ -406,50 +422,151 @@ fn open_folder_in_explorer(path: String) -> Result<(), String> {
     Ok(())
 }
 
+fn collect_inspection_artwork_paths(
+    insp: &GameInspection,
+    out_art: &mut HashSet<PathBuf>,
+    out_dirs: &mut HashSet<PathBuf>,
+) {
+    if let Ok(canon_dir) = std::fs::canonicalize(&insp.game_dir) {
+        out_dirs.insert(canon_dir);
+    }
+    for candidate in [
+        insp.artwork.capsule_path.as_deref(),
+        insp.artwork.header_path.as_deref(),
+        insp.artwork.hero_path.as_deref(),
+        insp.artwork.logo_path.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if let Ok(canon_art) = std::fs::canonicalize(candidate) {
+            out_art.insert(canon_art);
+        }
+    }
+}
+
+fn collect_game_artwork_paths(
+    game: &GameProfile,
+    out_art: &mut HashSet<PathBuf>,
+    out_dirs: &mut HashSet<PathBuf>,
+) {
+    collect_inspection_artwork_paths(&game.inspection, out_art, out_dirs);
+}
+
+fn update_artwork_allowlist_from_games(
+    artwork_cache: &Arc<Mutex<HashSet<PathBuf>>>,
+    game_dirs_cache: &Arc<Mutex<HashSet<PathBuf>>>,
+    games: &[GameProfile],
+    replace: bool,
+) {
+    let mut new_art = HashSet::new();
+    let mut new_dirs = HashSet::new();
+    for g in games {
+        collect_game_artwork_paths(g, &mut new_art, &mut new_dirs);
+    }
+    let mut art_guard = artwork_cache.lock().unwrap_or_else(|e| e.into_inner());
+    let mut dir_guard = game_dirs_cache.lock().unwrap_or_else(|e| e.into_inner());
+    if replace {
+        *art_guard = new_art;
+        *dir_guard = new_dirs;
+    } else {
+        art_guard.extend(new_art);
+        dir_guard.extend(new_dirs);
+    }
+}
+
+fn update_artwork_allowlist_from_inspection(
+    artwork_cache: &Arc<Mutex<HashSet<PathBuf>>>,
+    game_dirs_cache: &Arc<Mutex<HashSet<PathBuf>>>,
+    insp: &GameInspection,
+) {
+    let mut new_art = HashSet::new();
+    let mut new_dirs = HashSet::new();
+    collect_inspection_artwork_paths(insp, &mut new_art, &mut new_dirs);
+    artwork_cache
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .extend(new_art);
+    game_dirs_cache
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .extend(new_dirs);
+}
+
+fn is_artwork_path_allowed(
+    canon_art: &Path,
+    data_root_canon: &Path,
+    allowed_art: &HashSet<PathBuf>,
+    known_dirs: &HashSet<PathBuf>,
+) -> bool {
+    canon_art.starts_with(data_root_canon)
+        || allowed_art.contains(canon_art)
+        || known_dirs.iter().any(|gd| canon_art.starts_with(gd))
+}
+
 #[tauri::command]
-fn read_artwork_data_url(app: State<'_, AppState>, path: String) -> Result<String, String> {
-    let p = Path::new(&path);
-    let meta = std::fs::symlink_metadata(p).map_err(|e| format!("Обложка недоступна: {e}"))?;
-    if meta.file_type().is_symlink() || !meta.is_file() {
-        return Err("Недопустимый файл обложки".to_string());
-    }
-    if meta.len() > MAX_ARTWORK_BYTES {
-        return Err("Файл обложки превышает 5 MiB".to_string());
-    }
+async fn read_artwork_data_url(app: State<'_, AppState>, path: String) -> Result<String, String> {
+    let daemon = Arc::clone(&app.daemon);
+    let artwork_cache = Arc::clone(&app.allowed_artwork);
+    let game_dirs_cache = Arc::clone(&app.known_game_dirs);
 
-    let canon_art =
-        std::fs::canonicalize(p).map_err(|e| format!("Не удалось разрешить путь обложки: {e}"))?;
-    let data_root_canon =
-        std::fs::canonicalize(local_data_root()).unwrap_or_else(|_| local_data_root());
-    let mut allowed = canon_art.starts_with(&data_root_canon);
-    if !allowed {
-        let state = expect_state(app.daemon.send_command(IpcCommand::GetState)?)?;
-        allowed = state.games.iter().any(|g| {
-            std::fs::canonicalize(&g.inspection.game_dir)
-                .map(|gd| canon_art.starts_with(&gd))
-                .unwrap_or(false)
-        });
-    }
-    if !allowed {
-        return Err(
-            "Чтение изображений вне каталогов игр и данных LocalMulti запрещено".to_string(),
-        );
-    }
+    tauri::async_runtime::spawn_blocking(move || {
+        let p = Path::new(&path);
+        let meta = std::fs::symlink_metadata(p).map_err(|e| format!("Обложка недоступна: {e}"))?;
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return Err("Недопустимый файл обложки".to_string());
+        }
+        if meta.len() > MAX_ARTWORK_BYTES {
+            return Err("Файл обложки превышает 5 MiB".to_string());
+        }
 
-    let ext = canon_art
-        .extension()
-        .and_then(|s| s.to_str())
-        .map(|s| s.to_ascii_lowercase())
-        .unwrap_or_default();
-    let mime = match ext.as_str() {
-        "jpg" | "jpeg" => "image/jpeg",
-        "png" => "image/png",
-        "webp" => "image/webp",
-        _ => return Err("Неподдерживаемый формат обложки".to_string()),
-    };
-    let bytes = std::fs::read(&canon_art).map_err(|e| format!("Ошибка чтения обложки: {e}"))?;
-    let encoded = base64::engine::general_purpose::STANDARD.encode(bytes);
-    Ok(format!("data:{mime};base64,{encoded}"))
+        let canon_art = std::fs::canonicalize(p)
+            .map_err(|e| format!("Не удалось разрешить путь обложки: {e}"))?;
+        let data_root_canon =
+            std::fs::canonicalize(local_data_root()).unwrap_or_else(|_| local_data_root());
+
+        let mut allowed = {
+            let art_guard = artwork_cache.lock().unwrap_or_else(|e| e.into_inner());
+            let dir_guard = game_dirs_cache.lock().unwrap_or_else(|e| e.into_inner());
+            is_artwork_path_allowed(&canon_art, &data_root_canon, &art_guard, &dir_guard)
+        };
+
+        if !allowed {
+            let state = expect_state(daemon.send_command(IpcCommand::GetState)?)?;
+            update_artwork_allowlist_from_games(
+                &artwork_cache,
+                &game_dirs_cache,
+                &state.games,
+                true,
+            );
+            let art_guard = artwork_cache.lock().unwrap_or_else(|e| e.into_inner());
+            let dir_guard = game_dirs_cache.lock().unwrap_or_else(|e| e.into_inner());
+            allowed = is_artwork_path_allowed(&canon_art, &data_root_canon, &art_guard, &dir_guard);
+        }
+
+        if !allowed {
+            return Err(
+                "Чтение изображений вне каталогов игр и данных LocalMulti запрещено".to_string(),
+            );
+        }
+
+        let ext = canon_art
+            .extension()
+            .and_then(|s| s.to_str())
+            .map(|s| s.to_ascii_lowercase())
+            .unwrap_or_default();
+        let mime = match ext.as_str() {
+            "jpg" | "jpeg" => "image/jpeg",
+            "png" => "image/png",
+            "webp" => "image/webp",
+            _ => return Err("Неподдерживаемый формат обложки".to_string()),
+        };
+        let bytes = std::fs::read(&canon_art).map_err(|e| format!("Ошибка чтения обложки: {e}"))?;
+        let encoded = base64::engine::general_purpose::STANDARD.encode(bytes);
+        Ok(format!("data:{mime};base64,{encoded}"))
+    })
+    .await
+    .map_err(|e| format!("Ошибка фонового чтения обложки: {e}"))?
 }
 
 #[tauri::command]
@@ -458,7 +575,14 @@ fn inspect_game(app: State<'_, AppState>, game_dir: String) -> Result<GameInspec
         .daemon
         .send_command(IpcCommand::InspectGame { game_dir })?;
     match payload {
-        Some(IpcPayload::Inspection { inspection }) => Ok(inspection),
+        Some(IpcPayload::Inspection { inspection }) => {
+            update_artwork_allowlist_from_inspection(
+                &app.allowed_artwork,
+                &app.known_game_dirs,
+                &inspection,
+            );
+            Ok(inspection)
+        }
         _ => Err("Неожиданный ответ инспектора игры".to_string()),
     }
 }
@@ -467,7 +591,15 @@ fn inspect_game(app: State<'_, AppState>, game_dir: String) -> Result<GameInspec
 fn add_game(app: State<'_, AppState>, game_dir: String) -> Result<GameProfile, String> {
     let payload = app.daemon.send_command(IpcCommand::AddGame { game_dir })?;
     match payload {
-        Some(IpcPayload::GameAdded { game }) => Ok(game),
+        Some(IpcPayload::GameAdded { game }) => {
+            update_artwork_allowlist_from_games(
+                &app.allowed_artwork,
+                &app.known_game_dirs,
+                std::slice::from_ref(&game),
+                false,
+            );
+            Ok(game)
+        }
         _ => Err("Неожиданный ответ при добавлении игры".to_string()),
     }
 }
@@ -479,16 +611,26 @@ async fn scan_directory(
     max_depth: Option<u8>,
 ) -> Result<ScanResponse, String> {
     let daemon = Arc::clone(&app.daemon);
+    let artwork_cache = Arc::clone(&app.allowed_artwork);
+    let game_dirs_cache = Arc::clone(&app.known_game_dirs);
     tauri::async_runtime::spawn_blocking(move || {
         let payload = daemon.send_command(IpcCommand::ScanDirectory {
             root_dir,
             max_depth: max_depth.unwrap_or(3),
         })?;
         match payload {
-            Some(IpcPayload::ScanResult { added_count, state }) => Ok(ScanResponse {
-                added_count,
-                state: *state,
-            }),
+            Some(IpcPayload::ScanResult { added_count, state }) => {
+                update_artwork_allowlist_from_games(
+                    &artwork_cache,
+                    &game_dirs_cache,
+                    &state.games,
+                    true,
+                );
+                Ok(ScanResponse {
+                    added_count,
+                    state: *state,
+                })
+            }
             _ => Err("Неожиданный ответ сканера директорий".to_string()),
         }
     })
@@ -499,13 +641,23 @@ async fn scan_directory(
 #[tauri::command]
 async fn auto_discover_store_games(app: State<'_, AppState>) -> Result<ScanResponse, String> {
     let daemon = Arc::clone(&app.daemon);
+    let artwork_cache = Arc::clone(&app.allowed_artwork);
+    let game_dirs_cache = Arc::clone(&app.known_game_dirs);
     tauri::async_runtime::spawn_blocking(move || {
         let payload = daemon.send_command(IpcCommand::AutoDiscoverStoreGames)?;
         match payload {
-            Some(IpcPayload::ScanResult { added_count, state }) => Ok(ScanResponse {
-                added_count,
-                state: *state,
-            }),
+            Some(IpcPayload::ScanResult { added_count, state }) => {
+                update_artwork_allowlist_from_games(
+                    &artwork_cache,
+                    &game_dirs_cache,
+                    &state.games,
+                    true,
+                );
+                Ok(ScanResponse {
+                    added_count,
+                    state: *state,
+                })
+            }
             _ => Err("Неожиданный ответ автопоиска игр из магазинов".to_string()),
         }
     })
@@ -564,7 +716,14 @@ fn remove_game(app: State<'_, AppState>, game_id: String) -> Result<DaemonStateS
     let payload = app
         .daemon
         .send_command(IpcCommand::RemoveGame { game_id })?;
-    expect_state(payload)
+    let state = expect_state(payload)?;
+    update_artwork_allowlist_from_games(
+        &app.allowed_artwork,
+        &app.known_game_dirs,
+        &state.games,
+        true,
+    );
+    Ok(state)
 }
 
 #[tauri::command]
@@ -2421,6 +2580,8 @@ pub fn run() {
                 minimize_to_tray: tray_flag,
                 cloud_save_server: Arc::new(Mutex::new(None)),
                 photon_server: Arc::new(Mutex::new(None)),
+                allowed_artwork: Arc::new(Mutex::new(HashSet::new())),
+                known_game_dirs: Arc::new(Mutex::new(HashSet::new())),
             });
 
             if let Some((listener, expected_token)) = wake_setup_pair {
@@ -2590,5 +2751,78 @@ mod tests {
         let snip = sanitize_log_snippet(&format!("line1\n{long_cyrillic}\nline3"), 10);
         assert!(std::str::from_utf8(snip.as_bytes()).is_ok());
         assert!(snip.chars().count() <= 1405);
+    }
+
+    #[test]
+    fn allows_registered_steam_artwork_and_rejects_unrelated_paths() {
+        let root =
+            std::env::temp_dir().join(format!("localmulti_art_allow_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let game_dir = root.join("GameDir");
+        let steam_cache = root
+            .join("Steam")
+            .join("appcache")
+            .join("librarycache")
+            .join("4963520");
+        let other_dir = root.join("Other");
+        let data_root = root.join("Data");
+        std::fs::create_dir_all(&game_dir).unwrap();
+        std::fs::create_dir_all(&steam_cache).unwrap();
+        std::fs::create_dir_all(&other_dir).unwrap();
+        std::fs::create_dir_all(&data_root).unwrap();
+
+        let cover_in_cache = steam_cache.join("library_capsule.jpg");
+        let cover_in_game = game_dir.join("header.jpg");
+        let secret_other = other_dir.join("secret.png");
+        std::fs::write(&cover_in_cache, b"jpg1").unwrap();
+        std::fs::write(&cover_in_game, b"jpg2").unwrap();
+        std::fs::write(&secret_other, b"png3").unwrap();
+
+        let game = GameProfile {
+            id: "g1".to_string(),
+            inspection: GameInspection {
+                game_dir: game_dir.to_string_lossy().to_string(),
+                game_name: "Test".to_string(),
+                executable_path: game_dir.join("Game.exe").to_string_lossy().to_string(),
+                engine: "Unity".to_string(),
+                steam_app_id: Some("4963520".to_string()),
+                networking_stack: vec![],
+                has_anti_cheat: false,
+                recommended_mode: "bridge".to_string(),
+                artwork: localmulti_protocol::GameArtwork {
+                    capsule_path: Some(cover_in_cache.to_string_lossy().to_string()),
+                    header_path: None,
+                    hero_path: None,
+                    logo_path: None,
+                },
+                mod_manifest: localmulti_protocol::ModManifest::default(),
+            },
+        };
+
+        let mut allowed_art = HashSet::new();
+        let mut known_dirs = HashSet::new();
+        collect_game_artwork_paths(&game, &mut allowed_art, &mut known_dirs);
+        let canon_data = std::fs::canonicalize(&data_root).unwrap();
+
+        assert!(is_artwork_path_allowed(
+            &std::fs::canonicalize(&cover_in_cache).unwrap(),
+            &canon_data,
+            &allowed_art,
+            &known_dirs
+        ));
+        assert!(is_artwork_path_allowed(
+            &std::fs::canonicalize(&cover_in_game).unwrap(),
+            &canon_data,
+            &allowed_art,
+            &known_dirs
+        ));
+        assert!(!is_artwork_path_allowed(
+            &std::fs::canonicalize(&secret_other).unwrap(),
+            &canon_data,
+            &allowed_art,
+            &known_dirs
+        ));
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
