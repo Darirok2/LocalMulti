@@ -1,4 +1,7 @@
-use crate::steam_bridge::{ensure_regular_file, extract_archive_to_dir};
+use crate::steam_bridge::{
+    download_release_archive_with_mirrors, ensure_regular_file, extract_archive_to_dir,
+    fetch_github_release_via_web, validate_github_release_url, GitHubWebRelease,
+};
 use serde::Serialize;
 use std::collections::HashSet;
 use std::fs;
@@ -148,6 +151,99 @@ pub fn is_bepinex_loader_present(data_root: &Path) -> bool {
     find_doorstop_and_core(&loader_dir, 0).is_some()
 }
 
+fn install_bepinex_from_extracted(
+    data_root: &Path,
+    extract_dir: &Path,
+) -> Result<BepInExInstallResult, String> {
+    let (winhttp, core_dir, preloader_name) =
+        find_doorstop_and_core(extract_dir, 2).ok_or_else(|| {
+            "В архиве не найдены winhttp.dll и BepInEx/core/*.Preloader.dll".to_string()
+        })?;
+
+    let loader_dir = data_root.join("loaders").join("bepinex");
+    let _ = fs::remove_dir_all(&loader_dir);
+    fs::create_dir_all(loader_dir.join("BepInEx"))
+        .map_err(|e| format!("Не удалось создать папку лоадера: {e}"))?;
+
+    fs::copy(&winhttp, loader_dir.join("winhttp.dll"))
+        .map_err(|e| format!("Не удалось скопировать winhttp.dll: {e}"))?;
+    copy_dir_tree_safe(&core_dir, &loader_dir.join("BepInEx").join("core"))?;
+
+    let variant = if preloader_name.contains("IL2CPP") {
+        "Unity IL2CPP".to_string()
+    } else if preloader_name.contains("Mono") {
+        "BepInEx 6 Mono".to_string()
+    } else {
+        "BepInEx 5 Mono".to_string()
+    };
+
+    Ok(BepInExInstallResult {
+        loader_dir: loader_dir.to_string_lossy().to_string(),
+        preloader_dll: preloader_name,
+        variant,
+    })
+}
+
+pub(crate) fn select_bepinex_web_asset(
+    release: &GitHubWebRelease,
+) -> Option<(String, String, String)> {
+    let mut best: Option<(i32, String, String)> = None;
+    for asset in &release.assets {
+        let lower = asset.name.to_ascii_lowercase();
+        if (!lower.ends_with(".zip") && !lower.ends_with(".7z")) || !lower.contains("bepinex") {
+            continue;
+        }
+        if lower.contains("linux") || lower.contains("macos") || lower.contains("unix") {
+            continue;
+        }
+        if validate_github_release_url(&asset.download_url).is_err() {
+            continue;
+        }
+        let mut score = 1;
+        if lower.contains("win_x64") {
+            score += 20;
+        } else if lower.contains("x64") {
+            score += 10;
+        }
+        if lower.ends_with(".zip") {
+            score += 5;
+        }
+        if best.as_ref().is_none_or(|(b, _, _)| score > *b) {
+            best = Some((score, asset.name.clone(), asset.download_url.clone()));
+        }
+    }
+    best.map(|(_, name, url)| (release.tag_name.clone(), name, url))
+}
+
+/// Downloads the latest official `BepInEx/BepInEx` x64 Windows release via GitHub web releases
+/// (with `gh-proxy.com` fallback), extracts in pure Rust, and installs into `<data_root>/loaders/bepinex/`.
+pub fn install_latest_bepinex_loader(data_root: &Path) -> Result<BepInExInstallResult, String> {
+    let release = fetch_github_release_via_web("BepInEx/BepInEx")?;
+    let (tag_name, asset_name, download_url) = select_bepinex_web_asset(&release)
+        .ok_or_else(|| "В релизе BepInEx не найден Windows x64 архив".to_string())?;
+
+    let tmp_root = data_root
+        .join("tmp")
+        .join(format!("bepinex_dl_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp_root);
+    fs::create_dir_all(&tmp_root)
+        .map_err(|e| format!("Не удалось создать временную папку BepInEx: {e}"))?;
+
+    let archive_path = tmp_root.join(&asset_name);
+    let extract_dir = tmp_root.join("extracted");
+
+    let res = (|| {
+        download_release_archive_with_mirrors(&download_url, &archive_path)?;
+        extract_archive_to_dir(&archive_path, &asset_name, &extract_dir)?;
+        let mut installed = install_bepinex_from_extracted(data_root, &extract_dir)?;
+        installed.variant = format!("{} ({})", installed.variant, tag_name);
+        Ok(installed)
+    })();
+
+    let _ = fs::remove_dir_all(&tmp_root);
+    res
+}
+
 /// Imports a `BepInEx` ZIP/7z archive into `%LOCALAPPDATA%\LocalMulti\loaders\bepinex\`.
 pub fn import_bepinex_loader_from_path(
     data_root: &Path,
@@ -172,35 +268,9 @@ pub fn import_bepinex_loader_from_path(
     let extract_dir = tmp_root.join("extracted");
     extract_archive_to_dir(source_path, file_name, &extract_dir)?;
 
-    let (winhttp, core_dir, preloader_name) =
-        find_doorstop_and_core(&extract_dir, 2).ok_or_else(|| {
-            let _ = fs::remove_dir_all(&tmp_root);
-            "В архиве не найдены winhttp.dll и BepInEx/core/*.Preloader.dll".to_string()
-        })?;
-
-    let loader_dir = data_root.join("loaders").join("bepinex");
-    let _ = fs::remove_dir_all(&loader_dir);
-    fs::create_dir_all(loader_dir.join("BepInEx"))
-        .map_err(|e| format!("Не удалось создать папку лоадера: {e}"))?;
-
-    fs::copy(&winhttp, loader_dir.join("winhttp.dll"))
-        .map_err(|e| format!("Не удалось скопировать winhttp.dll: {e}"))?;
-    copy_dir_tree_safe(&core_dir, &loader_dir.join("BepInEx").join("core"))?;
-
+    let res = install_bepinex_from_extracted(data_root, &extract_dir);
     let _ = fs::remove_dir_all(&tmp_root);
-    let variant = if preloader_name.contains("IL2CPP") {
-        "Unity IL2CPP".to_string()
-    } else if preloader_name.contains("Mono") {
-        "BepInEx 6 Mono".to_string()
-    } else {
-        "BepInEx 5 Mono".to_string()
-    };
-
-    Ok(BepInExInstallResult {
-        loader_dir: loader_dir.to_string_lossy().to_string(),
-        preloader_dll: preloader_name,
-        variant,
-    })
+    res
 }
 
 fn collect_game_filenames_read_only(dir: &Path, depth: usize, out: &mut HashSet<String>) {
@@ -429,5 +499,30 @@ mod tests {
             b"orig"
         );
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn selects_bepinex_win_x64_release_asset() {
+        let rel = GitHubWebRelease {
+            tag_name: "v5.4.23.2".to_string(),
+            html_url: "https://github.com/BepInEx/BepInEx/releases/tag/v5.4.23.2".to_string(),
+            assets: vec![
+                crate::steam_bridge::GitHubWebAsset {
+                    name: "BepInEx_linux_x64_5.4.23.2.zip".to_string(),
+                    download_url: "https://github.com/BepInEx/BepInEx/releases/download/v5.4.23.2/BepInEx_linux_x64_5.4.23.2.zip".to_string(),
+                },
+                crate::steam_bridge::GitHubWebAsset {
+                    name: "BepInEx_win_x86_5.4.23.2.zip".to_string(),
+                    download_url: "https://github.com/BepInEx/BepInEx/releases/download/v5.4.23.2/BepInEx_win_x86_5.4.23.2.zip".to_string(),
+                },
+                crate::steam_bridge::GitHubWebAsset {
+                    name: "BepInEx_win_x64_5.4.23.2.zip".to_string(),
+                    download_url: "https://github.com/BepInEx/BepInEx/releases/download/v5.4.23.2/BepInEx_win_x64_5.4.23.2.zip".to_string(),
+                },
+            ],
+        };
+        let picked = select_bepinex_web_asset(&rel).unwrap();
+        assert_eq!(picked.0, "v5.4.23.2");
+        assert_eq!(picked.1, "BepInEx_win_x64_5.4.23.2.zip");
     }
 }

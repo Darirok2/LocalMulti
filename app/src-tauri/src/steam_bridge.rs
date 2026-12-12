@@ -14,11 +14,9 @@ use std::os::windows::process::CommandExt;
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const GBE_LATEST_RELEASE_API: &str =
     "https://api.github.com/repos/Detanup01/gbe_fork/releases/latest";
-const GBE_MIRROR_RELEASE_APIS: &[&str] = &[
-    "https://ghfast.top/https://api.github.com/repos/Detanup01/gbe_fork/releases/latest",
-    "https://gh-proxy.com/https://api.github.com/repos/Detanup01/gbe_fork/releases/latest",
-];
-const GBE_MIRROR_PREFIXES: &[&str] = &["https://ghfast.top/", "https://gh-proxy.com/"];
+const GBE_MIRROR_RELEASE_APIS: &[&str] =
+    &["https://gh-proxy.com/https://api.github.com/repos/Detanup01/gbe_fork/releases/latest"];
+pub(crate) const GITHUB_MIRROR_PREFIXES: &[&str] = &["https://gh-proxy.com/"];
 const MIN_VALID_DLL_BYTES: u64 = 32 * 1024;
 const MAX_VALID_DLL_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_ZIP_ENTRIES: usize = 4096;
@@ -898,9 +896,161 @@ fn extract_and_install_archive(
     })
 }
 
-/// Fetches the latest gbe_fork release metadata from GitHub API with fallback mirrors.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct GitHubWebAsset {
+    pub name: String,
+    pub download_url: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct GitHubWebRelease {
+    pub tag_name: String,
+    pub html_url: String,
+    pub assets: Vec<GitHubWebAsset>,
+}
+
+pub(crate) fn parse_github_release_tag(html: &str, owner_repo: &str) -> Option<String> {
+    let needle = format!("/{owner_repo}/releases/tag/");
+    for (idx, _) in html.match_indices(&needle) {
+        let rest = &html[idx + needle.len()..];
+        let tag: String = rest
+            .chars()
+            .take_while(|c| {
+                !matches!(
+                    c,
+                    '"' | '\'' | '<' | '>' | '?' | '#' | '&' | '/' | ' ' | '\r' | '\n' | '\t'
+                )
+            })
+            .collect();
+        if !tag.is_empty() && !tag.eq_ignore_ascii_case("latest") {
+            return Some(tag);
+        }
+    }
+    None
+}
+
+pub(crate) fn parse_github_expanded_assets(html: &str, owner_repo: &str) -> Vec<GitHubWebAsset> {
+    let prefix = format!("/{owner_repo}/releases/download/");
+    let mut assets = Vec::new();
+    let mut seen_urls = std::collections::HashSet::new();
+    for (idx, _) in html.match_indices(&prefix) {
+        let path_part: String = html[idx..]
+            .chars()
+            .take_while(|c| !matches!(c, '"' | '\'' | '<' | '>' | ' ' | '\r' | '\n' | '\t' | '#'))
+            .collect();
+        if path_part.contains("..") {
+            continue;
+        }
+        let Some(name_raw) = path_part.rsplit('/').next() else {
+            continue;
+        };
+        if name_raw.is_empty() {
+            continue;
+        }
+        let full_url = format!("https://github.com{path_part}");
+        if validate_github_release_url(&full_url).is_err() || !seen_urls.insert(full_url.clone()) {
+            continue;
+        }
+        assets.push(GitHubWebAsset {
+            name: name_raw.replace("%2B", "+"),
+            download_url: full_url,
+        });
+    }
+    assets
+}
+
+fn fetch_web_page_with_mirrors(url: &str, max_bytes: usize) -> Result<String, String> {
+    let mut last_err = match crate::http_client::https_get_bytes(url, max_bytes, Some("text/html"))
+    {
+        Ok(bytes) => return Ok(String::from_utf8_lossy(&bytes).into_owned()),
+        Err(e) => e,
+    };
+    for prefix in GITHUB_MIRROR_PREFIXES {
+        let mirrored = format!("{prefix}{url}");
+        match crate::http_client::https_get_bytes(&mirrored, max_bytes, Some("text/html")) {
+            Ok(bytes) => return Ok(String::from_utf8_lossy(&bytes).into_owned()),
+            Err(e) => last_err = e,
+        }
+    }
+    Err(last_err)
+}
+
+/// Resolves the latest release tag and downloadable asset URLs directly via `github.com` HTML
+/// (`releases/latest` -> `releases/expanded_assets/<tag>`), falling back to working mirrors.
+/// Avoids relying on `api.github.com` when the API host is blocked or throttled.
+pub(crate) fn fetch_github_release_via_web(owner_repo: &str) -> Result<GitHubWebRelease, String> {
+    let clean = owner_repo.trim().trim_matches('/');
+    let valid_repo = clean.split('/').count() == 2
+        && clean
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '-' | '_' | '.'));
+    if !valid_repo {
+        return Err("Некорректный идентификатор репозитория GitHub".to_string());
+    }
+
+    let latest_url = format!("https://github.com/{clean}/releases/latest");
+    let latest_html = fetch_web_page_with_mirrors(&latest_url, 2 * 1024 * 1024)?;
+    let tag_name = parse_github_release_tag(&latest_html, clean)
+        .ok_or_else(|| format!("Не удалось извлечь тег последнего релиза для {clean}"))?;
+
+    let expanded_url = format!("https://github.com/{clean}/releases/expanded_assets/{tag_name}");
+    let mut assets = match fetch_web_page_with_mirrors(&expanded_url, 2 * 1024 * 1024) {
+        Ok(expanded_html) => parse_github_expanded_assets(&expanded_html, clean),
+        Err(_) => Vec::new(),
+    };
+    if assets.is_empty() {
+        assets = parse_github_expanded_assets(&latest_html, clean);
+    }
+
+    Ok(GitHubWebRelease {
+        html_url: format!("https://github.com/{clean}/releases/tag/{tag_name}"),
+        tag_name,
+        assets,
+    })
+}
+
+pub(crate) fn select_best_gbe_web_asset(
+    release: &GitHubWebRelease,
+) -> Option<(String, String, String)> {
+    let mut best: Option<(i32, String, String)> = None;
+    for asset in &release.assets {
+        let lower = asset.name.to_ascii_lowercase();
+        let is_archive = lower.ends_with(".7z") || lower.ends_with(".zip");
+        let is_win_release = lower.contains("emu-win-release")
+            || (lower.contains("win") && lower.contains("release"));
+        if !is_archive || !is_win_release {
+            continue;
+        }
+        if validate_github_release_url(&asset.download_url).is_err() {
+            continue;
+        }
+        let mut score = 1;
+        if lower.contains("emu-win-release") {
+            score += 10;
+        }
+        if lower.ends_with(".zip") {
+            score += 2;
+        }
+        if best.as_ref().is_none_or(|(b_score, _, _)| score > *b_score) {
+            best = Some((score, asset.name.clone(), asset.download_url.clone()));
+        }
+    }
+    best.map(|(_, name, url)| (release.tag_name.clone(), name, url))
+}
+
+/// Fetches the latest gbe_fork release metadata directly via GitHub web releases first,
+/// falling back to GitHub Releases API + mirrors.
 fn fetch_latest_gbe_release_metadata() -> Result<(String, String, String), String> {
-    let mut last_err = String::new();
+    let mut last_err = match fetch_github_release_via_web("Detanup01/gbe_fork") {
+        Ok(web_rel) => {
+            if let Some(hit) = select_best_gbe_web_asset(&web_rel) {
+                return Ok(hit);
+            }
+            "В HTML-странице релиза gbe_fork не найден архив Windows".to_string()
+        }
+        Err(e) => e,
+    };
+
     for api_url in
         std::iter::once(GBE_LATEST_RELEASE_API).chain(GBE_MIRROR_RELEASE_APIS.iter().copied())
     {
@@ -923,7 +1073,7 @@ fn fetch_latest_gbe_release_metadata() -> Result<(String, String, String), Strin
     ))
 }
 
-fn download_release_archive_with_mirrors(
+pub(crate) fn download_release_archive_with_mirrors(
     download_url: &str,
     archive_path: &Path,
 ) -> Result<(), String> {
@@ -937,7 +1087,7 @@ fn download_release_archive_with_mirrors(
         Err(e) => e,
     };
 
-    for prefix in GBE_MIRROR_PREFIXES {
+    for prefix in GITHUB_MIRROR_PREFIXES {
         let mirrored = format!("{prefix}{download_url}");
         let _ = fs::remove_file(archive_path);
         match crate::http_client::https_download_to_file(&mirrored, archive_path, 128 * 1024 * 1024)
@@ -948,7 +1098,7 @@ fn download_release_archive_with_mirrors(
     }
 
     Err(format!(
-        "Не удалось скачать архив gbe_fork ни напрямую, ни через зеркала ({last_err}). Если вы подключаетесь к хосту, попросите его нажать «Передать» или примите мост в окне комнаты."
+        "Не удалось скачать архив с GitHub ни напрямую, ни через зеркало ({last_err}). Если вы подключаетесь к хосту, примите файлы от хоста в окне комнаты или укажите архив вручную."
     ))
 }
 
@@ -1296,5 +1446,34 @@ mod tests {
         assert!(extract_zip_pure_rust(&bad_zip, &out_dir).is_err());
 
         let _ = fs::remove_dir_all(&temp_root);
+    }
+
+    #[test]
+    fn parses_github_web_release_tag_and_expanded_assets() {
+        let html = r#"
+            <link rel="canonical" href="https://github.com/Detanup01/gbe_fork/releases/tag/release-2026_09_27" />
+            <a href="/Detanup01/gbe_fork/releases/expanded_assets/release-2026_09_27">Assets</a>
+        "#;
+        let tag = parse_github_release_tag(html, "Detanup01/gbe_fork").unwrap();
+        assert_eq!(tag, "release-2026_09_27");
+
+        let expanded = r#"
+            <a href="/Detanup01/gbe_fork/releases/download/release-2026_09_27/emu-win-release-vs22.7z">win</a>
+            <a href="/Detanup01/gbe_fork/releases/download/release-2026_09_27/emu-linux-release.tar.bz2">linux</a>
+        "#;
+        let assets = parse_github_expanded_assets(expanded, "Detanup01/gbe_fork");
+        assert_eq!(assets.len(), 2);
+        let rel = GitHubWebRelease {
+            tag_name: tag,
+            html_url: "https://github.com/Detanup01/gbe_fork/releases/tag/release-2026_09_27"
+                .to_string(),
+            assets,
+        };
+        let picked = select_best_gbe_web_asset(&rel).unwrap();
+        assert_eq!(picked.1, "emu-win-release-vs22.7z");
+        assert_eq!(
+            picked.2,
+            "https://github.com/Detanup01/gbe_fork/releases/download/release-2026_09_27/emu-win-release-vs22.7z"
+        );
     }
 }

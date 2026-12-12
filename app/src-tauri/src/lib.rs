@@ -1104,27 +1104,44 @@ async fn import_bepinex_loader(
 }
 
 #[tauri::command]
+async fn install_bepinex_loader() -> Result<mod_loader::BepInExInstallResult, String> {
+    tauri::async_runtime::spawn_blocking(|| {
+        mod_loader::install_latest_bepinex_loader(&local_data_root())
+    })
+    .await
+    .map_err(|e| format!("Ошибка фоновой установки BepInEx: {e}"))?
+}
+
+#[tauri::command]
 async fn check_github_update() -> UpdateCheckResult {
     let current_version = env!("CARGO_PKG_VERSION").to_string();
     let current_clone = current_version.clone();
     let res = tauri::async_runtime::spawn_blocking(move || {
-        let bytes = http_client::https_get_bytes(
-            GITHUB_RELEASES_API,
-            256 * 1024,
-            Some("application/vnd.github+json"),
-        )?;
-        let json: serde_json::Value =
-            serde_json::from_slice(&bytes).map_err(|e| format!("Некорректный JSON ответа: {e}"))?;
-        let tag = json
-            .get("tag_name")
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| "В ответе GitHub отсутствует tag_name".to_string())?;
-        let html_url = json
-            .get("html_url")
-            .and_then(|v| v.as_str())
-            .filter(|u| u.starts_with(GITHUB_REPO_PREFIX))
-            .map(|s| s.to_string());
-        let latest_num = parse_semver_triplet(tag);
+        let (tag, html_url) =
+            match steam_bridge::fetch_github_release_via_web("Darirok2/LocalMulti") {
+                Ok(web_rel) => (web_rel.tag_name, Some(web_rel.html_url)),
+                Err(_) => {
+                    let bytes = http_client::https_get_bytes(
+                        GITHUB_RELEASES_API,
+                        256 * 1024,
+                        Some("application/vnd.github+json"),
+                    )?;
+                    let json: serde_json::Value = serde_json::from_slice(&bytes)
+                        .map_err(|e| format!("Некорректный JSON ответа: {e}"))?;
+                    let api_tag = json
+                        .get("tag_name")
+                        .and_then(|v| v.as_str())
+                        .ok_or_else(|| "В ответе GitHub отсутствует tag_name".to_string())?
+                        .to_string();
+                    let api_url = json
+                        .get("html_url")
+                        .and_then(|v| v.as_str())
+                        .filter(|u| u.starts_with(GITHUB_REPO_PREFIX))
+                        .map(|s| s.to_string());
+                    (api_tag, api_url)
+                }
+            };
+        let latest_num = parse_semver_triplet(&tag);
         let cur_num = parse_semver_triplet(&current_clone);
         let update_available = match (latest_num, cur_num) {
             (Some(l), Some(c)) => l > c,
@@ -1679,6 +1696,7 @@ pub fn run() {
             share_world_save,
             accept_shared_save,
             import_bepinex_loader,
+            install_bepinex_loader,
             check_github_update,
             open_release_url,
             pick_game_folder,

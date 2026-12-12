@@ -261,6 +261,7 @@
     steamOverlayCheck: document.getElementById("steamOverlayCheck"),
     offlineCloudPatchCheck: document.getElementById("offlineCloudPatchCheck"),
     installSteamBridgeBtn: document.getElementById("installSteamBridgeBtn"),
+    installBepInExBtn: document.getElementById("installBepInExBtn"),
     importSteamBridgeBtn: document.getElementById("importSteamBridgeBtn"),
     importEosBridgeBtn: document.getElementById("importEosBridgeBtn"),
     importBepInExBtn: document.getElementById("importBepInExBtn"),
@@ -2603,6 +2604,28 @@
       });
     }
 
+    if (el.installBepInExBtn) {
+      el.installBepInExBtn.addEventListener("click", async () => {
+        showError("");
+        el.installBepInExBtn.disabled = true;
+        el.installBepInExBtn.textContent = "Скачивание…";
+        showInfo("Загрузка BepInEx с GitHub…");
+        try {
+          const res = await invoke("install_bepinex_loader");
+          bridgesStatus = await invoke("get_bridges_status");
+          const msg = `BepInEx установлен (${res.variant}): ${res.preloaderDll}`;
+          showInfo(msg);
+          appendLog(msg);
+          renderAll();
+        } catch (err) {
+          showError(String(err));
+        } finally {
+          el.installBepInExBtn.disabled = false;
+          el.installBepInExBtn.textContent = "Авто BepInEx";
+        }
+      });
+    }
+
     if (el.importBepInExBtn) {
       el.importBepInExBtn.addEventListener("click", async () => {
         showError("");
@@ -2621,7 +2644,7 @@
           showError(String(err));
         } finally {
           el.importBepInExBtn.disabled = false;
-          el.importBepInExBtn.textContent = "BepInEx";
+          el.importBepInExBtn.textContent = "BepInEx (.zip)";
         }
       });
     }
