@@ -1,0 +1,8 @@
+[package]
+name = "localmulti-photon"
+version.workspace = true
+edition.workspace = true
+license = "MIT"
+description = "Clean-room local Photon ENet/LoadBalancing/PUN2/Voice server for Zero-Overwrite co-op"
+
+[dependencies]

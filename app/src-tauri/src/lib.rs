@@ -39,6 +39,18 @@ struct AppState {
     settings_lock: Mutex<settings::UiSettings>,
     minimize_to_tray: Arc<AtomicBool>,
     cloud_save_server: Mutex<Option<cloud_save_server::LocalCloudSaveServer>>,
+    photon_server: Mutex<Option<localmulti_photon::LocalPhotonServer>>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PhotonStatusInfo {
+    running: bool,
+    nameserver_port: u16,
+    master_port: u16,
+    game_port: u16,
+    active_peers: usize,
+    active_rooms: usize,
 }
 
 #[derive(Debug, Serialize)]
@@ -483,6 +495,77 @@ fn publish_host_steam_bridge_if_ready(app: &AppState) -> Option<DaemonStateSnaps
     expect_state(payload).ok()
 }
 
+fn game_uses_photon(snapshot: &DaemonStateSnapshot, game_id: &str) -> bool {
+    snapshot.games.iter().any(|g| {
+        g.id == game_id
+            && (g
+                .inspection
+                .networking_stack
+                .iter()
+                .any(|s| s.to_ascii_lowercase().contains("photon"))
+                || g.inspection
+                    .recommended_mode
+                    .to_ascii_lowercase()
+                    .contains("photon"))
+    })
+}
+
+fn ensure_photon_server_for_game(app: &AppState, snapshot: &DaemonStateSnapshot, game_id: &str) {
+    let Ok(mut guard) = app.photon_server.lock() else {
+        return;
+    };
+    if !game_uses_photon(snapshot, game_id) {
+        if let Some(mut srv) = guard.take() {
+            srv.stop();
+        }
+        return;
+    }
+    if guard.is_some() {
+        return;
+    }
+    let cfg = localmulti_photon::PhotonServerConfig {
+        lan_advertise_ip: Some(snapshot.bind_ip.clone())
+            .filter(|ip| ip != "0.0.0.0" && !ip.is_empty()),
+        ..localmulti_photon::PhotonServerConfig::default()
+    };
+    if let Ok(srv) = localmulti_photon::LocalPhotonServer::start(cfg) {
+        *guard = Some(srv);
+    }
+}
+
+fn stop_photon_server(app: &AppState) {
+    if let Ok(mut guard) = app.photon_server.lock() {
+        if let Some(mut srv) = guard.take() {
+            srv.stop();
+        }
+    }
+}
+
+#[tauri::command]
+fn get_photon_status(app: State<'_, AppState>) -> PhotonStatusInfo {
+    if let Ok(guard) = app.photon_server.lock() {
+        if let Some(srv) = guard.as_ref() {
+            let st = srv.stats();
+            return PhotonStatusInfo {
+                running: st.running,
+                nameserver_port: st.ports.nameserver_port,
+                master_port: st.ports.master_port,
+                game_port: st.ports.game_port,
+                active_peers: st.active_peers,
+                active_rooms: st.active_rooms,
+            };
+        }
+    }
+    PhotonStatusInfo {
+        running: false,
+        nameserver_port: localmulti_photon::DEFAULT_NAMESERVER_PORT,
+        master_port: localmulti_photon::DEFAULT_MASTER_PORT,
+        game_port: localmulti_photon::DEFAULT_GAME_PORT,
+        active_peers: 0,
+        active_rooms: 0,
+    }
+}
+
 #[tauri::command]
 fn host_room(
     app: State<'_, AppState>,
@@ -492,17 +575,19 @@ fn host_room(
     session_port: u16,
 ) -> Result<DaemonStateSnapshot, String> {
     let payload = app.daemon.send_command(IpcCommand::HostRoom {
-        game_id,
+        game_id: game_id.clone(),
         room_name,
         max_players,
         session_port,
     })?;
     let initial = expect_state(payload)?;
+    ensure_photon_server_for_game(&app, &initial, &game_id);
     Ok(publish_host_steam_bridge_if_ready(&app).unwrap_or(initial))
 }
 
 #[tauri::command]
 fn close_room(app: State<'_, AppState>) -> Result<DaemonStateSnapshot, String> {
+    stop_photon_server(&app);
     app.porthole.stop();
     let payload = app.daemon.send_command(IpcCommand::CloseRoom)?;
     expect_state(payload)
@@ -525,6 +610,7 @@ fn join_room(
 
 #[tauri::command]
 fn leave_room(app: State<'_, AppState>) -> Result<DaemonStateSnapshot, String> {
+    stop_photon_server(&app);
     app.porthole.stop();
     let payload = app.daemon.send_command(IpcCommand::LeaveRoom)?;
     expect_state(payload)
@@ -547,7 +633,12 @@ fn porthole_expose(
     port: u16,
     game_port: Option<u16>,
 ) -> Result<PortholeStatus, String> {
-    app.porthole.expose_udp(port, game_port)
+    let photon_active = app
+        .photon_server
+        .lock()
+        .map(|g| g.is_some())
+        .unwrap_or(false);
+    app.porthole.expose_udp(port, game_port, photon_active)
 }
 
 #[tauri::command]
@@ -1487,6 +1578,7 @@ pub fn run() {
                 settings_lock: Mutex::new(initial_settings),
                 minimize_to_tray: tray_flag,
                 cloud_save_server: Mutex::new(None),
+                photon_server: Mutex::new(None),
             });
 
             if instance_id == 1 {
@@ -1537,6 +1629,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             get_bootstrap_info,
             get_state,
+            get_photon_status,
             get_bridges_status,
             get_ui_settings,
             save_ui_settings,
@@ -1598,6 +1691,7 @@ pub fn run() {
                         srv.stop();
                     }
                 }
+                stop_photon_server(&state);
                 state.porthole.stop();
                 state.daemon.shutdown();
             }

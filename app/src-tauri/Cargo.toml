@@ -14,6 +14,7 @@ tauri-build = { version = "2", features = [] }
 base64 = "0.23"
 flate2 = "1.1"
 localmulti-protocol = { path = "../../core/protocol" }
+localmulti-photon = { path = "../../core/photon" }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 tauri = { version = "2", features = ["tray-icon"] }

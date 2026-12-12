@@ -104,7 +104,12 @@ impl PortholeManager {
         Ok(())
     }
 
-    pub fn expose_udp(&self, port: u16, game_port: Option<u16>) -> Result<PortholeStatus, String> {
+    pub fn expose_udp(
+        &self,
+        port: u16,
+        game_port: Option<u16>,
+        include_photon_ports: bool,
+    ) -> Result<PortholeStatus, String> {
         if port < 1024 {
             return Err("Некорректный порт для Porthole".to_string());
         }
@@ -116,7 +121,7 @@ impl PortholeManager {
 
         let cfg_path = ensure_isolated_config_file()?;
         let effective_game_port = game_port.filter(|&gp| gp >= 1024 && gp != port);
-        let target = build_expose_backends(port, effective_game_port);
+        let target = build_expose_backends(port, effective_game_port, include_photon_ports);
         let mut cmd = Command::new(&exe);
         if let Some(dir) = exe.parent() {
             cmd.current_dir(dir);
@@ -597,13 +602,31 @@ fn wait_for_share_code(
     ))
 }
 
-pub fn build_expose_backends(session_port: u16, game_port: Option<u16>) -> String {
-    match game_port {
-        Some(gp) if gp >= 1024 && gp != session_port => {
-            format!("udp/127.0.0.1:{session_port},udp/127.0.0.1:{gp},tcp/127.0.0.1:{gp}")
+pub fn build_expose_backends(
+    session_port: u16,
+    game_port: Option<u16>,
+    include_photon_ports: bool,
+) -> String {
+    let mut entries = vec![format!("udp/127.0.0.1:{session_port}")];
+    if include_photon_ports {
+        for p in [5058u16, 5055u16, 5056u16] {
+            if p != session_port {
+                entries.push(format!("udp/127.0.0.1:{p}"));
+            }
         }
-        _ => format!("udp/127.0.0.1:{session_port}"),
     }
+    if let Some(gp) = game_port {
+        if gp >= 1024
+            && gp != session_port
+            && (!include_photon_ports || ![5058, 5055, 5056].contains(&gp))
+        {
+            entries.push(format!("udp/127.0.0.1:{gp}"));
+            entries.push(format!("tcp/127.0.0.1:{gp}"));
+        } else if gp >= 1024 && gp != session_port && include_photon_ports {
+            entries.push(format!("tcp/127.0.0.1:{gp}"));
+        }
+    }
+    entries.join(",")
 }
 
 fn extract_endpoint_port(ep: &str) -> Option<u16> {
@@ -673,13 +696,16 @@ mod tests {
 
     #[test]
     fn builds_single_and_multi_port_backends() {
-        assert_eq!(build_expose_backends(47821, None), "udp/127.0.0.1:47821");
         assert_eq!(
-            build_expose_backends(47821, Some(47821)),
+            build_expose_backends(47821, None, false),
             "udp/127.0.0.1:47821"
         );
         assert_eq!(
-            build_expose_backends(47821, Some(47584)),
+            build_expose_backends(47821, Some(47821), false),
+            "udp/127.0.0.1:47821"
+        );
+        assert_eq!(
+            build_expose_backends(47821, Some(47584), false),
             "udp/127.0.0.1:47821,udp/127.0.0.1:47584,tcp/127.0.0.1:47584"
         );
     }
@@ -743,5 +769,13 @@ mod tests {
             &["(5005) Cert failure: We're not logged into Steam".to_string()]
         )
         .contains("Steam не в сети"));
+        assert_eq!(
+            build_expose_backends(27150, None, false),
+            "udp/127.0.0.1:27150"
+        );
+        assert_eq!(
+            build_expose_backends(27150, None, true),
+            "udp/127.0.0.1:27150,udp/127.0.0.1:5058,udp/127.0.0.1:5055,udp/127.0.0.1:5056"
+        );
     }
 }

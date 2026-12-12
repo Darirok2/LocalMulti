@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "core/protocol",
     "core/transport",
+    "core/photon",
     "core/daemon",
     "native/bridge",
     "app/src-tauri",

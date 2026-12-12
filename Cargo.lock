@@ -1727,6 +1727,7 @@ version = "0.4.2"
 dependencies = [
  "base64 0.23.1",
  "flate2",
+ "localmulti-photon",
  "localmulti-protocol",
  "serde",
  "serde_json",
@@ -1753,6 +1754,10 @@ dependencies = [
  "serde_json",
  "sha2",
 ]
+
+[[package]]
+name = "localmulti-photon"
+version = "0.4.2"
 
 [[package]]
 name = "localmulti-protocol"
