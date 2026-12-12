@@ -725,7 +725,10 @@
     const session = state?.session;
     if (!game || !session || (session.status !== "hosting" && session.status !== "joined")) {
       currentInviteCode = "";
-      if (el.sgInviteCodeText) el.sgInviteCodeText.textContent = "—";
+      if (el.sgInviteCodeText) {
+        el.sgInviteCodeText.textContent = "—";
+        el.sgInviteCodeText.title = "";
+      }
       return;
     }
     const insp = game.inspection;
@@ -752,12 +755,14 @@
       currentInviteCode = code;
       if (el.sgInviteCodeText) {
         el.sgInviteCodeText.textContent = code;
+        el.sgInviteCodeText.title = code;
       }
       await persistLastSession(game, session, code, pCode, directAddr);
     } catch {
       currentInviteCode = pCode || directAddr || "";
       if (el.sgInviteCodeText) {
         el.sgInviteCodeText.textContent = currentInviteCode || "—";
+        el.sgInviteCodeText.title = currentInviteCode || "";
       }
     }
   }

@@ -467,7 +467,9 @@ select:focus {
   z-index: 2;
   background: transparent;
   flex: 1;
+  min-width: 0;
   overflow-y: auto;
+  overflow-x: hidden;
   padding: 20px 24px;
   display: flex;
   flex-direction: column;
@@ -637,7 +639,9 @@ select:focus {
   z-index: 2;
   background: transparent;
   flex: 1;
+  min-width: 0;
   overflow-y: auto;
+  overflow-x: hidden;
   display: flex;
   flex-direction: column;
 }
@@ -794,6 +798,8 @@ select:focus {
   display: flex;
   flex-direction: column;
   gap: 12px;
+  min-width: 0;
+  max-width: 100%;
 }
 
 .card h3 {
@@ -811,7 +817,7 @@ select:focus {
 
 .session-split {
   display: grid;
-  grid-template-columns: 330px 1fr;
+  grid-template-columns: 330px minmax(0, 1fr);
   gap: 16px;
 }
 
@@ -1034,15 +1040,26 @@ select:focus {
   display: flex;
   align-items: center;
   justify-content: space-between;
+  gap: 14px;
   font-size: 11.5px;
   color: var(--muted);
   flex-shrink: 0;
+  overflow: hidden;
 }
 
 .sb-group {
   display: flex;
   align-items: center;
   gap: 16px;
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+}
+
+.sb-group span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .sb-ok {
@@ -1203,14 +1220,18 @@ select:focus {
   display: flex;
   flex-direction: column;
   min-height: 0;
+  min-width: 0;
+  width: 100%;
+  overflow-x: hidden;
 }
 
 .split-b {
   display: grid;
-  grid-template-columns: 308px 1fr;
+  grid-template-columns: 308px minmax(0, 1fr);
   gap: 16px;
   flex: 1;
   min-height: 0;
+  min-width: 0;
 }
 
 .sidebar-card {
@@ -1396,6 +1417,7 @@ select:focus {
   flex-direction: column;
   gap: 12px;
   min-height: 0;
+  min-width: 0;
 }
 
 .stepper-strip {
@@ -1454,15 +1476,17 @@ select:focus {
 
 .sg-idle-split {
   display: grid;
-  grid-template-columns: 1fr 1.15fr;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1.15fr);
   gap: 18px;
   height: 100%;
+  min-width: 0;
 }
 
 .sg-idle-col {
   display: flex;
   flex-direction: column;
   gap: 10px;
+  min-width: 0;
 }
 
 .sg-idle-divider {
@@ -1510,11 +1534,15 @@ select:focus {
   border: 1px solid var(--border-strong);
   border-radius: 6px;
   padding: 12px 14px;
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
 }
 
 .invite-code-wrap {
   min-width: 0;
   flex: 1;
+  overflow: hidden;
 }
 
 .invite-label {
@@ -1524,7 +1552,9 @@ select:focus {
 }
 
 .invite-code-big {
-  font-size: 19px;
+  display: block;
+  max-width: 100%;
+  font-size: 15.5px;
   font-weight: 700;
   color: var(--accent-ink);
   white-space: nowrap;
@@ -1547,7 +1577,7 @@ select:focus {
 
 .peer-card-list {
   display: grid;
-  grid-template-columns: 1fr 1fr;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
   gap: 10px;
 }
 
@@ -1559,6 +1589,7 @@ select:focus {
   display: flex;
   flex-direction: column;
   gap: 6px;
+  min-width: 0;
 }
 
 .peer-tile-top {
@@ -1585,6 +1616,9 @@ select:focus {
   justify-content: space-between;
   gap: 10px;
   margin-top: auto;
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
 }
 
 .reconnect-left {
@@ -1593,6 +1627,19 @@ select:focus {
   gap: 8px;
   font-size: 12px;
   min-width: 0;
+  overflow: hidden;
+}
+
+.reconnect-left > .muted {
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+#sgLastSessionText {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 210px;
 }
 
 .reconnect-right {
