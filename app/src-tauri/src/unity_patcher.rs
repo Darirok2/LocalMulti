@@ -590,15 +590,11 @@ fn decode_compressed_uint(buf: &[u8], pos: usize) -> Option<(usize, usize)> {
     }
 }
 
-/// Universally rewrites `Unity.Services.CloudSave.dll` `#US` endpoint URLs in memory
-/// to point at LocalMulti's loopback `LocalCloudSaveServer`, preserving exact PE layout.
-pub fn patch_unity_cloud_save_in_memory(
+fn patch_us_ascii_strings_in_memory(
     pe_bytes: &mut [u8],
-    local_base_url: &str,
+    targets: &[&str],
+    replacement: &str,
 ) -> Result<usize, String> {
-    if local_base_url.is_empty() || !local_base_url.is_ascii() {
-        return Err("Локальный URL CloudSave должен быть непустым ASCII".to_string());
-    }
     let Some(meta) = parse_cli_meta(pe_bytes) else {
         return Ok(0);
     };
@@ -609,11 +605,6 @@ pub fn patch_unity_cloud_save_in_memory(
     if us_end <= us_off + 1 {
         return Ok(0);
     }
-
-    let targets = [
-        "https://cloud-save.services.api.unity.com",
-        "https://cloud-save-stg.services.api.unity.com",
-    ];
 
     let mut pos = us_off + 1;
     let mut patched = 0usize;
@@ -648,16 +639,16 @@ pub fn patch_unity_cloud_save_in_memory(
             }
 
             if valid_ascii && targets.contains(&decoded.as_str()) {
-                let needed_blob = local_base_url.len() * 2 + 1;
+                let needed_blob = replacement.len() * 2 + 1;
                 if needed_blob <= blob_len && needed_blob <= 127 {
                     pe_bytes[pos] = needed_blob as u8;
                     let mut w = payload_start;
-                    for b in local_base_url.as_bytes() {
+                    for b in replacement.as_bytes() {
                         pe_bytes[w] = *b;
                         pe_bytes[w + 1] = 0;
                         w += 2;
                     }
-                    pe_bytes[w] = 0; // final #US UTF-16 marker byte
+                    pe_bytes[w] = 0;
                     for z in &mut pe_bytes[w + 1..payload_end] {
                         *z = 0;
                     }
@@ -672,14 +663,92 @@ pub fn patch_unity_cloud_save_in_memory(
     Ok(patched)
 }
 
+/// Universally rewrites `Unity.Services.CloudSave.dll` `#US` endpoint URLs in memory
+/// to point at LocalMulti's loopback `LocalCloudSaveServer`, preserving exact PE layout.
+pub fn patch_unity_cloud_save_in_memory(
+    pe_bytes: &mut [u8],
+    local_base_url: &str,
+) -> Result<usize, String> {
+    if local_base_url.is_empty() || !local_base_url.is_ascii() {
+        return Err("Локальный URL CloudSave должен быть непустым ASCII".to_string());
+    }
+    patch_us_ascii_strings_in_memory(
+        pe_bytes,
+        &[
+            "https://cloud-save.services.api.unity.com",
+            "https://cloud-save-stg.services.api.unity.com",
+        ],
+        local_base_url,
+    )
+}
+
+/// Zero-Overwrite rewrites Photon NameServer host strings inside `PhotonRealtime.dll` `#US` stream
+/// to redirect PUN2 / PhotonVoice clients cleanly to the local Photon server or Porthole host.
+pub fn patch_photon_realtime_in_memory(
+    pe_bytes: &mut [u8],
+    local_host: &str,
+) -> Result<usize, String> {
+    let host = local_host.trim();
+    if host.is_empty() || !host.is_ascii() || host.len() > 16 {
+        return Err(
+            "Адрес локального Photon-сервера должен быть ASCII длиной до 16 символов".to_string(),
+        );
+    }
+    patch_us_ascii_strings_in_memory(
+        pe_bytes,
+        &[
+            "ns.photonengine.io",
+            "ns.exitgames.com",
+            "ns.photonengine.cn",
+        ],
+        host,
+    )
+}
+
+fn prepare_us_patched_dll<F>(
+    managed_dir: &Path,
+    runtime_dir: &Path,
+    file_name: &str,
+    patch_fn: F,
+) -> Result<Option<(String, PathBuf, usize)>, String>
+where
+    F: FnOnce(&mut [u8]) -> Result<usize, String>,
+{
+    let src = managed_dir.join(file_name);
+    if !src.is_file() {
+        return Ok(None);
+    }
+    let meta = fs::symlink_metadata(&src)
+        .map_err(|e| format!("Ошибка чтения метаданных {}: {e}", src.display()))?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Ok(None);
+    }
+
+    let mut bytes =
+        fs::read(&src).map_err(|e| format!("Не удалось прочитать {}: {e}", src.display()))?;
+    let count = patch_fn(&mut bytes)?;
+    if count == 0 {
+        return Ok(None);
+    }
+
+    fs::create_dir_all(runtime_dir)
+        .map_err(|e| format!("Не удалось создать runtime-папку для {file_name}: {e}"))?;
+    let dst = runtime_dir.join(file_name);
+    fs::write(&dst, &bytes)
+        .map_err(|e| format!("Не удалось сохранить изолированный патч {file_name}: {e}"))?;
+    Ok(Some((file_name.to_string(), dst, count)))
+}
+
 /// Reads managed assemblies in `game_dir` read-only and generates universal Zero-Overwrite
-/// offline cloud patches (`Unity.Services.Authentication.dll`, `Unity.Services.CloudSave.dll`,
-/// and `Assembly-CSharp.dll`) strictly under `<data_root>/runtime/<game_id>/`.
+/// offline cloud and Photon patches (`Unity.Services.Authentication.dll`,
+/// `Unity.Services.CloudSave.dll`, `PhotonRealtime.dll`, `Assembly-CSharp.dll`) strictly
+/// under `<data_root>/runtime/<game_id>/`.
 pub fn prepare_offline_cloud_patches(
     data_root: &Path,
     game_id: &str,
     game_dir: &Path,
     cloud_save_base_url: Option<&str>,
+    photon_server_host: Option<&str>,
 ) -> Result<Vec<(String, PathBuf, usize)>, String> {
     let Some(managed_dir) = locate_managed_dir_read_only(game_dir) else {
         return Ok(Vec::new());
@@ -697,24 +766,23 @@ pub fn prepare_offline_cloud_patches(
     }
 
     if let Some(base_url) = cloud_save_base_url {
-        let src_cs = managed_dir.join("Unity.Services.CloudSave.dll");
-        if src_cs.is_file()
-            && fs::symlink_metadata(&src_cs)
-                .map(|m| !m.file_type().is_symlink() && m.is_file())
-                .unwrap_or(false)
+        if let Some(hit) = prepare_us_patched_dll(
+            &managed_dir,
+            &runtime_dir,
+            "Unity.Services.CloudSave.dll",
+            |bytes| patch_unity_cloud_save_in_memory(bytes, base_url),
+        )? {
+            results.push(hit);
+        }
+    }
+
+    if let Some(photon_host) = photon_server_host {
+        if let Some(hit) =
+            prepare_us_patched_dll(&managed_dir, &runtime_dir, "PhotonRealtime.dll", |bytes| {
+                patch_photon_realtime_in_memory(bytes, photon_host)
+            })?
         {
-            let mut bytes = fs::read(&src_cs)
-                .map_err(|e| format!("Не удалось прочитать {}: {e}", src_cs.display()))?;
-            let count = patch_unity_cloud_save_in_memory(&mut bytes, base_url)?;
-            if count > 0 {
-                fs::create_dir_all(&runtime_dir)
-                    .map_err(|e| format!("Не удалось создать runtime-папку для CloudSave: {e}"))?;
-                let dst = runtime_dir.join("Unity.Services.CloudSave.dll");
-                fs::write(&dst, &bytes).map_err(|e| {
-                    format!("Не удалось сохранить изолированный патч CloudSave: {e}")
-                })?;
-                results.push(("Unity.Services.CloudSave.dll".to_string(), dst, count));
-            }
+            results.push(hit);
         }
     }
 
@@ -740,6 +808,11 @@ mod tests {
         let mut junk = b"MZ_NOT_A_CLI_BINARY".to_vec();
         assert_eq!(patch_unity_is_local_save_in_memory(&mut junk).unwrap(), 0);
         assert_eq!(patch_unity_services_auth_in_memory(&mut junk).unwrap(), 0);
+        assert_eq!(
+            patch_photon_realtime_in_memory(&mut junk, "127.0.0.1").unwrap(),
+            0
+        );
+        assert!(patch_photon_realtime_in_memory(&mut junk, "too-long-hostname-over-16").is_err());
     }
 
     #[test]
@@ -807,5 +880,34 @@ mod tests {
             .filter(|w| *w == utf16_needle.as_slice())
             .count();
         assert_eq!(hits, 2);
+    }
+
+    #[test]
+    fn patches_photon_realtime_nameserver_in_memory_read_only_if_present() {
+        let photon_path = Path::new(
+            r"C:\Program Files (x86)\Steam\steamapps\common\REPO\REPO_Data\Managed\PhotonRealtime.dll",
+        );
+        if !photon_path.is_file() {
+            return;
+        }
+        let orig = fs::read(photon_path).unwrap();
+        let mut patched = orig.clone();
+        let count = patch_photon_realtime_in_memory(&mut patched, "127.0.0.1").unwrap();
+        assert!(
+            count >= 1,
+            "expected Photon NameServer string to be patched"
+        );
+        assert_eq!(patched.len(), orig.len());
+
+        let needle: Vec<u8> = "127.0.0.1"
+            .as_bytes()
+            .iter()
+            .flat_map(|&b| [b, 0])
+            .collect();
+        let hits = patched
+            .windows(needle.len())
+            .filter(|w| *w == needle.as_slice())
+            .count();
+        assert!(hits >= 1);
     }
 }

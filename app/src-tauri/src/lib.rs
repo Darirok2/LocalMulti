@@ -1322,12 +1322,46 @@ fn launch_game(
             None
         };
 
+        let photon_server_host: Option<String> = if game_uses_photon(&state, &game.id) {
+            if state.session.status == "joined" {
+                if porthole_status.active_mode.as_deref() == Some("connect") {
+                    Some("127.0.0.1".to_string())
+                } else {
+                    let parsed = state
+                        .session
+                        .host_addr
+                        .as_deref()
+                        .and_then(|addr| {
+                            let host = addr.split(':').next().unwrap_or("").trim();
+                            (!host.is_empty() && host.is_ascii() && host.len() <= 16)
+                                .then(|| host.to_string())
+                        })
+                        .unwrap_or_else(|| "127.0.0.1".to_string());
+                    Some(parsed)
+                }
+            } else {
+                ensure_photon_server_for_game(&app, &state, &game.id);
+                Some("127.0.0.1".to_string())
+            }
+        } else {
+            None
+        };
+
         let offline_patches = if enable_offline_cloud_patch.unwrap_or(true) {
             unity_patcher::prepare_offline_cloud_patches(
                 &local_data_root(),
                 &game.id,
                 Path::new(&game.inspection.game_dir),
                 cloud_save_url.as_deref(),
+                photon_server_host.as_deref(),
+            )?
+        } else if let Some(host) = photon_server_host.as_deref() {
+            unity_patcher::prepare_offline_cloud_patches(
+                &local_data_root(),
+                &game.id,
+                Path::new(&game.inspection.game_dir),
+                None,
+                Some(host),
             )?
         } else {
             Vec::new()
