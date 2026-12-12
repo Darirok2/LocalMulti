@@ -744,7 +744,7 @@ fn set_profile(
 }
 
 fn publish_one_bridge(
-    app: &AppState,
+    daemon: &DaemonClient,
     kind: &str,
     src_dir: &Path,
     marker_file: &str,
@@ -758,8 +758,7 @@ fn publish_one_bridge(
     let _ = std::fs::create_dir_all(&tmp_dir);
     let bundle_path = tmp_dir.join(bundle_name);
     save_manager::pack_snapshot_to_bundle(src_dir, &bundle_path).ok()?;
-    let payload = app
-        .daemon
+    let payload = daemon
         .send_command(IpcCommand::PublishSharedBridge {
             kind: kind.to_string(),
             bundle_path: bundle_path.to_string_lossy().to_string(),
@@ -769,11 +768,11 @@ fn publish_one_bridge(
     expect_state(payload).ok()
 }
 
-fn publish_host_bridges_if_ready(app: &AppState) -> Option<DaemonStateSnapshot> {
+fn publish_host_bridges_if_ready_with_daemon(daemon: &DaemonClient) -> Option<DaemonStateSnapshot> {
     let root = local_data_root();
     let mut latest = None;
     if let Some(snap) = publish_one_bridge(
-        app,
+        daemon,
         "steam",
         &root.join("bridges").join("steamworks"),
         "steam_api64.dll",
@@ -783,7 +782,7 @@ fn publish_host_bridges_if_ready(app: &AppState) -> Option<DaemonStateSnapshot> 
         latest = Some(snap);
     }
     if let Some(snap) = publish_one_bridge(
-        app,
+        daemon,
         "eos",
         &root.join("bridges").join("eos"),
         "EOSSDK-Win64-Shipping.dll",
@@ -793,7 +792,7 @@ fn publish_host_bridges_if_ready(app: &AppState) -> Option<DaemonStateSnapshot> 
         latest = Some(snap);
     }
     if let Some(snap) = publish_one_bridge(
-        app,
+        daemon,
         "bepinex",
         &root.join("loaders").join("bepinex"),
         "winhttp.dll",
@@ -803,6 +802,16 @@ fn publish_host_bridges_if_ready(app: &AppState) -> Option<DaemonStateSnapshot> 
         latest = Some(snap);
     }
     latest
+}
+
+fn publish_host_bridges_if_ready(app: &AppState) -> Option<DaemonStateSnapshot> {
+    publish_host_bridges_if_ready_with_daemon(&app.daemon)
+}
+
+fn publish_host_bridges_async(daemon: Arc<DaemonClient>) {
+    tauri::async_runtime::spawn_blocking(move || {
+        let _ = publish_host_bridges_if_ready_with_daemon(&daemon);
+    });
 }
 
 fn game_uses_photon(snapshot: &DaemonStateSnapshot, game_id: &str) -> bool {
@@ -1005,16 +1014,20 @@ fn read_bridge_log() -> Result<String, String> {
 
 #[tauri::command]
 async fn install_steam_bridge(
+    app_handle: tauri::AppHandle,
     app: State<'_, AppState>,
 ) -> Result<steam_bridge::SteamBridgeInstallResult, String> {
-    let res = tauri::async_runtime::spawn_blocking(|| {
+    let emitter = app_handle.clone();
+    let res = tauri::async_runtime::spawn_blocking(move || {
         let data_root = local_data_root();
         let steam_dir = data_root.join("bridges").join("steamworks");
-        steam_bridge::install_gbe_fork_steam_bridge(&data_root, &steam_dir)
+        steam_bridge::install_gbe_fork_steam_bridge_with_progress(&data_root, &steam_dir, |msg| {
+            let _ = emitter.emit("bridge-download-progress", msg);
+        })
     })
     .await
     .map_err(|e| format!("Ошибка фоновой задачи установки Steam-моста: {e}"))??;
-    let _ = publish_host_bridges_if_ready(&app);
+    publish_host_bridges_async(Arc::clone(&app.daemon));
     Ok(res)
 }
 
@@ -1030,7 +1043,7 @@ async fn import_steam_bridge(
     })
     .await
     .map_err(|e| format!("Ошибка фоновой задачи импорта Steam-моста: {e}"))??;
-    let _ = publish_host_bridges_if_ready(&app);
+    publish_host_bridges_async(Arc::clone(&app.daemon));
     Ok(res)
 }
 
@@ -1140,7 +1153,7 @@ async fn import_eos_bridge(
     })
     .await
     .map_err(|e| format!("Ошибка фоновой задачи импорта EOS-моста: {e}"))??;
-    let _ = publish_host_bridges_if_ready(&app);
+    publish_host_bridges_async(Arc::clone(&app.daemon));
     Ok(res)
 }
 
@@ -1537,20 +1550,24 @@ async fn import_bepinex_loader(
     })
     .await
     .map_err(|e| format!("Ошибка фонового импорта BepInEx: {e}"))??;
-    let _ = publish_host_bridges_if_ready(&app);
+    publish_host_bridges_async(Arc::clone(&app.daemon));
     Ok(res)
 }
 
 #[tauri::command]
 async fn install_bepinex_loader(
+    app_handle: tauri::AppHandle,
     app: State<'_, AppState>,
 ) -> Result<mod_loader::BepInExInstallResult, String> {
-    let res = tauri::async_runtime::spawn_blocking(|| {
-        mod_loader::install_latest_bepinex_loader(&local_data_root())
+    let emitter = app_handle.clone();
+    let res = tauri::async_runtime::spawn_blocking(move || {
+        mod_loader::install_latest_bepinex_loader_with_progress(&local_data_root(), |msg| {
+            let _ = emitter.emit("bridge-download-progress", msg);
+        })
     })
     .await
     .map_err(|e| format!("Ошибка фоновой установки BepInEx: {e}"))??;
-    let _ = publish_host_bridges_if_ready(&app);
+    publish_host_bridges_async(Arc::clone(&app.daemon));
     Ok(res)
 }
 

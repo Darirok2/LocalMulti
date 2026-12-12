@@ -73,6 +73,7 @@
   let lastLaunchModeGameId = null;
   let lastShownSessionError = "";
   let prevSessionStatus = null;
+  let isDownloadingBridge = false;
 
   function clampInt(raw, min, max, fallback) {
     const n = Number.parseInt(String(raw ?? ""), 10);
@@ -2847,6 +2848,8 @@
 
     if (el.installSteamBridgeBtn) {
       el.installSteamBridgeBtn.addEventListener("click", async () => {
+        if (isDownloadingBridge) return;
+        isDownloadingBridge = true;
         showError("");
         el.installSteamBridgeBtn.disabled = true;
         el.installSteamBridgeBtn.textContent = "Скачивание…";
@@ -2860,8 +2863,10 @@
           appendLog(msg);
           renderAll();
         } catch (err) {
+          showInfo("");
           showError(String(err));
         } finally {
+          isDownloadingBridge = false;
           el.installSteamBridgeBtn.disabled = false;
           el.installSteamBridgeBtn.textContent = bridgesStatus?.steamBridgePresent
             ? "Обновить Steam"
@@ -2920,6 +2925,8 @@
 
     if (el.installBepInExBtn) {
       el.installBepInExBtn.addEventListener("click", async () => {
+        if (isDownloadingBridge) return;
+        isDownloadingBridge = true;
         showError("");
         el.installBepInExBtn.disabled = true;
         el.installBepInExBtn.textContent = "Скачивание…";
@@ -2932,8 +2939,10 @@
           appendLog(msg);
           renderAll();
         } catch (err) {
+          showInfo("");
           showError(String(err));
         } finally {
+          isDownloadingBridge = false;
           el.installBepInExBtn.disabled = false;
           el.installBepInExBtn.textContent = "Авто BepInEx";
         }
@@ -3241,6 +3250,12 @@
     await listen("daemon-log", (event) => {
       if (event.payload && event.payload.message) {
         appendLog(event.payload.message);
+      }
+    });
+
+    await listen("bridge-download-progress", (event) => {
+      if (isDownloadingBridge && event.payload) {
+        showInfo(String(event.payload));
       }
     });
 

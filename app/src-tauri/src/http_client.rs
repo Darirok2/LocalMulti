@@ -2,6 +2,29 @@ use std::ffi::c_void;
 use std::fs::File;
 use std::io::{Seek, SeekFrom, Write};
 use std::path::Path;
+use std::time::{Duration, Instant};
+
+#[derive(Debug, Clone, Copy)]
+struct HttpTimeouts {
+    resolve_ms: i32,
+    connect_ms: i32,
+    send_ms: i32,
+    receive_ms: i32,
+}
+
+const TIMEOUTS_METADATA: HttpTimeouts = HttpTimeouts {
+    resolve_ms: 5_000,
+    connect_ms: 7_000,
+    send_ms: 10_000,
+    receive_ms: 12_000,
+};
+
+const TIMEOUTS_DOWNLOAD: HttpTimeouts = HttpTimeouts {
+    resolve_ms: 5_000,
+    connect_ms: 8_000,
+    send_ms: 15_000,
+    receive_ms: 20_000,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParsedHttpsUrl {
@@ -59,8 +82,8 @@ mod win {
         WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_ACCESS_TYPE_NAMED_PROXY,
         WINHTTP_ACCESS_TYPE_NO_PROXY, WINHTTP_ADDREQ_FLAG_ADD, WINHTTP_ADDREQ_FLAG_REPLACE,
         WINHTTP_FLAG_SECURE, WINHTTP_OPTION_REDIRECT_POLICY,
-        WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP, WINHTTP_QUERY_FLAG_NUMBER,
-        WINHTTP_QUERY_STATUS_CODE,
+        WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP, WINHTTP_QUERY_CONTENT_LENGTH,
+        WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_STATUS_CODE,
     };
 
     struct WinHttpGuard(*mut c_void);
@@ -96,25 +119,36 @@ mod win {
         None
     }
 
+    enum ProxyMode<'a> {
+        Direct,
+        Auto,
+        Named(&'a str),
+    }
+
     fn stream_https_get_once(
         parsed: &ParsedHttpsUrl,
         accept: Option<&str>,
         max_bytes: usize,
-        proxy_cfg: Option<&str>,
-        force_no_proxy: bool,
+        timeouts: HttpTimeouts,
+        proxy_mode: ProxyMode<'_>,
         sink: &mut impl Write,
+        mut on_progress: impl FnMut(u64, Option<u64>),
     ) -> Result<u64, String> {
         let ua_w = to_utf16_nul("LocalMulti/0.4");
-        let proxy_w = proxy_cfg.map(to_utf16_nul);
+        let proxy_w = match proxy_mode {
+            ProxyMode::Named(cfg) => Some(to_utf16_nul(cfg)),
+            ProxyMode::Direct | ProxyMode::Auto => None,
+        };
 
         // SAFETY: WinHTTP synchronous session -> connect -> request -> read stream with RAII handle cleanup.
         unsafe {
-            let (access_type, proxy_ptr) = if let Some(ref pw) = proxy_w {
-                (WINHTTP_ACCESS_TYPE_NAMED_PROXY, pw.as_ptr())
-            } else if force_no_proxy {
-                (WINHTTP_ACCESS_TYPE_NO_PROXY, std::ptr::null())
-            } else {
-                (WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, std::ptr::null())
+            let (access_type, proxy_ptr) = match proxy_mode {
+                ProxyMode::Named(_) => (
+                    WINHTTP_ACCESS_TYPE_NAMED_PROXY,
+                    proxy_w.as_ref().map_or(std::ptr::null(), |p| p.as_ptr()),
+                ),
+                ProxyMode::Direct => (WINHTTP_ACCESS_TYPE_NO_PROXY, std::ptr::null()),
+                ProxyMode::Auto => (WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, std::ptr::null()),
             };
 
             let h_session = WinHttpOpen(ua_w.as_ptr(), access_type, proxy_ptr, std::ptr::null(), 0);
@@ -123,7 +157,13 @@ mod win {
             }
             let _g_session = WinHttpGuard(h_session);
 
-            let _ = WinHttpSetTimeouts(h_session, 15_000, 20_000, 25_000, 90_000);
+            let _ = WinHttpSetTimeouts(
+                h_session,
+                timeouts.resolve_ms,
+                timeouts.connect_ms,
+                timeouts.send_ms,
+                timeouts.receive_ms,
+            );
             let mut redir_policy = WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP;
             let _ = WinHttpSetOption(
                 h_session,
@@ -205,8 +245,26 @@ mod win {
                 ));
             }
 
+            let mut content_len_raw: u32 = 0;
+            let mut content_len_sz: u32 = std::mem::size_of::<u32>() as u32;
+            let total_expected = if WinHttpQueryHeaders(
+                h_req,
+                WINHTTP_QUERY_CONTENT_LENGTH | WINHTTP_QUERY_FLAG_NUMBER,
+                std::ptr::null(),
+                (&mut content_len_raw as *mut u32) as *mut c_void,
+                &mut content_len_sz,
+                std::ptr::null_mut(),
+            ) != 0
+                && content_len_raw > 0
+            {
+                Some(u64::from(content_len_raw))
+            } else {
+                None
+            };
+
             let mut total: usize = 0;
             let mut buf = vec![0u8; 64 * 1024];
+            let mut last_report = Instant::now() - Duration::from_secs(1);
             loop {
                 let mut avail: u32 = 0;
                 if WinHttpQueryDataAvailable(h_req, &mut avail) == 0 {
@@ -245,36 +303,70 @@ mod win {
                 }
                 sink.write_all(&buf[..read as usize])
                     .map_err(|e| format!("Ошибка записи скачанных данных: {e}"))?;
+                if last_report.elapsed() >= Duration::from_millis(200) {
+                    on_progress(total as u64, total_expected);
+                    last_report = Instant::now();
+                }
+            }
+            if total > 0 {
+                on_progress(total as u64, total_expected);
             }
 
             Ok(total as u64)
         }
     }
 
-    pub fn stream_https_get<S: Write, R: FnMut(&mut S) -> Result<(), String>>(
+    pub fn stream_https_get<
+        S: Write,
+        R: FnMut(&mut S) -> Result<(), String>,
+        P: FnMut(u64, Option<u64>),
+    >(
         url: &str,
         accept: Option<&str>,
         max_bytes: usize,
+        timeouts: HttpTimeouts,
         sink: &mut S,
         mut reset_sink: R,
+        mut on_progress: P,
     ) -> Result<u64, String> {
         let parsed = parse_https_url(url)?;
         let proxy_cfg = detect_env_proxy();
+        if let Some(ref cfg) = proxy_cfg {
+            return stream_https_get_once(
+                &parsed,
+                accept,
+                max_bytes,
+                timeouts,
+                ProxyMode::Named(cfg.as_str()),
+                sink,
+                &mut on_progress,
+            );
+        }
+        // Try direct NO_PROXY first to avoid Windows WPAD auto-proxy discovery hangs on LANs;
+        // only fall back to AUTOMATIC_PROXY if direct connection fails.
         match stream_https_get_once(
             &parsed,
             accept,
             max_bytes,
-            proxy_cfg.as_deref(),
-            false,
+            timeouts,
+            ProxyMode::Direct,
             sink,
+            &mut on_progress,
         ) {
             Ok(n) => Ok(n),
-            Err(first_err) if proxy_cfg.is_none() => {
+            Err(first_err) => {
                 reset_sink(sink)?;
-                stream_https_get_once(&parsed, accept, max_bytes, None, true, sink)
-                    .map_err(|_| first_err)
+                stream_https_get_once(
+                    &parsed,
+                    accept,
+                    max_bytes,
+                    timeouts,
+                    ProxyMode::Auto,
+                    sink,
+                    &mut on_progress,
+                )
+                .map_err(|_| first_err)
             }
-            Err(err) => Err(err),
         }
     }
 }
@@ -288,10 +380,18 @@ pub fn https_get_bytes(
     #[cfg(windows)]
     {
         let mut out = Vec::new();
-        win::stream_https_get(url, accept, max_bytes, &mut out, |buf| {
-            buf.clear();
-            Ok(())
-        })?;
+        win::stream_https_get(
+            url,
+            accept,
+            max_bytes,
+            TIMEOUTS_METADATA,
+            &mut out,
+            |buf| {
+                buf.clear();
+                Ok(())
+            },
+            |_, _| {},
+        )?;
         Ok(out)
     }
     #[cfg(not(windows))]
@@ -301,18 +401,31 @@ pub fn https_get_bytes(
     }
 }
 
-/// Streams an HTTPS download directly to `dst` on disk using native Windows WinHTTP.
-pub fn https_download_to_file(url: &str, dst: &Path, max_bytes: usize) -> Result<u64, String> {
+/// Streams an HTTPS download directly to `dst` on disk and reports progress (`bytes_read`, `total_bytes`).
+pub fn https_download_to_file_with_progress<F: FnMut(u64, Option<u64>)>(
+    url: &str,
+    dst: &Path,
+    max_bytes: usize,
+    on_progress: F,
+) -> Result<u64, String> {
     #[cfg(windows)]
     {
         let mut file = File::create(dst)
             .map_err(|e| format!("Не удалось создать файл {}: {e}", dst.display()))?;
-        let res = win::stream_https_get(url, None, max_bytes, &mut file, |f| {
-            f.set_len(0)
-                .and_then(|_| f.seek(SeekFrom::Start(0)))
-                .map_err(|e| format!("Ошибка сброса файла загрузки: {e}"))?;
-            Ok(())
-        });
+        let res = win::stream_https_get(
+            url,
+            None,
+            max_bytes,
+            TIMEOUTS_DOWNLOAD,
+            &mut file,
+            |f| {
+                f.set_len(0)
+                    .and_then(|_| f.seek(SeekFrom::Start(0)))
+                    .map_err(|e| format!("Ошибка сброса файла загрузки: {e}"))?;
+                Ok(())
+            },
+            on_progress,
+        );
         if res.is_err() {
             drop(file);
             let _ = std::fs::remove_file(dst);
@@ -321,7 +434,7 @@ pub fn https_download_to_file(url: &str, dst: &Path, max_bytes: usize) -> Result
     }
     #[cfg(not(windows))]
     {
-        let _ = (url, dst, max_bytes);
+        let _ = (url, dst, max_bytes, on_progress);
         Err("Встроенный WinHTTP-клиент поддерживается только на Windows".to_string())
     }
 }

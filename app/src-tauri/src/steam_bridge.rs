@@ -1124,25 +1124,62 @@ fn fetch_latest_gbe_release_metadata() -> Result<(String, String, String), Strin
     ))
 }
 
-pub(crate) fn download_release_archive_with_mirrors(
+fn format_download_status(
+    asset_name: &str,
+    downloaded: u64,
+    total: Option<u64>,
+    mirror: bool,
+) -> String {
+    let mb = downloaded as f64 / (1024.0 * 1024.0);
+    let prefix = if mirror {
+        "Зеркало"
+    } else {
+        "Скачивание"
+    };
+    match total {
+        Some(tot) if tot > 0 => {
+            let tot_mb = tot as f64 / (1024.0 * 1024.0);
+            let pct = ((downloaded.saturating_mul(100)) / tot).min(100);
+            format!("{prefix} {asset_name}: {mb:.1} / {tot_mb:.1} МБ ({pct}%)…")
+        }
+        _ => format!("{prefix} {asset_name}: {mb:.1} МБ…"),
+    }
+}
+
+pub(crate) fn download_release_archive_with_mirrors_progress<F: FnMut(&str)>(
     download_url: &str,
+    asset_name: &str,
     archive_path: &Path,
+    mut on_status: F,
 ) -> Result<(), String> {
     validate_github_release_url(download_url)?;
-    let mut last_err = match crate::http_client::https_download_to_file(
+    on_status(&format!("Подключение к GitHub для {asset_name}…"));
+    let mut last_err = match crate::http_client::https_download_to_file_with_progress(
         download_url,
         archive_path,
         128 * 1024 * 1024,
+        |dl, tot| {
+            on_status(&format_download_status(asset_name, dl, tot, false));
+        },
     ) {
         Ok(_) => return Ok(()),
         Err(e) => e,
     };
 
+    on_status(&format!(
+        "Прямое скачивание {asset_name} не удалось — пробую зеркало…"
+    ));
     for prefix in GITHUB_MIRROR_PREFIXES {
         let mirrored = format!("{prefix}{download_url}");
         let _ = fs::remove_file(archive_path);
-        match crate::http_client::https_download_to_file(&mirrored, archive_path, 128 * 1024 * 1024)
-        {
+        match crate::http_client::https_download_to_file_with_progress(
+            &mirrored,
+            archive_path,
+            128 * 1024 * 1024,
+            |dl, tot| {
+                on_status(&format_download_status(asset_name, dl, tot, true));
+            },
+        ) {
             Ok(_) => return Ok(()),
             Err(e) => last_err = e,
         }
@@ -1154,10 +1191,11 @@ pub(crate) fn download_release_archive_with_mirrors(
 }
 
 /// Downloads the latest official `Detanup01/gbe_fork` Windows release from GitHub (or mirror fallback)
-/// via native Rust WinHTTP, extracts `steam_api64.dll` / `steam_api.dll`, and cleans temp files.
-pub fn install_gbe_fork_steam_bridge(
+/// via native Rust WinHTTP, extracts `steam_api64.dll` / `steam_api.dll`, and reports progress.
+pub fn install_gbe_fork_steam_bridge_with_progress<F: FnMut(&str)>(
     data_root: &Path,
     steam_bridge_dir: &Path,
+    mut on_status: F,
 ) -> Result<SteamBridgeInstallResult, String> {
     let tmp_root = data_root
         .join("tmp")
@@ -1169,10 +1207,17 @@ pub fn install_gbe_fork_steam_bridge(
         path: tmp_root.clone(),
     };
 
+    on_status("Поиск последнего релиза gbe_fork на GitHub…");
     let (tag_name, asset_name, download_url) = fetch_latest_gbe_release_metadata()?;
     let archive_path = tmp_root.join(sanitize_archive_name(&asset_name));
-    download_release_archive_with_mirrors(&download_url, &archive_path)?;
+    download_release_archive_with_mirrors_progress(
+        &download_url,
+        &asset_name,
+        &archive_path,
+        &mut on_status,
+    )?;
 
+    on_status(&format!("Распаковка {asset_name} (gbe_fork)…"));
     extract_and_install_archive(
         &tmp_root,
         &archive_path,

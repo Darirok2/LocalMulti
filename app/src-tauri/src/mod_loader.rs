@@ -1,5 +1,5 @@
 use crate::steam_bridge::{
-    download_release_archive_with_mirrors, ensure_regular_file, extract_archive_to_dir,
+    download_release_archive_with_mirrors_progress, ensure_regular_file, extract_archive_to_dir,
     fetch_github_release_via_web, validate_github_release_url, GitHubWebRelease,
 };
 use serde::Serialize;
@@ -216,8 +216,13 @@ pub(crate) fn select_bepinex_web_asset(
 }
 
 /// Downloads the latest official `BepInEx/BepInEx` x64 Windows release via GitHub web releases
-/// (with `gh-proxy.com` fallback), extracts in pure Rust, and installs into `<data_root>/loaders/bepinex/`.
-pub fn install_latest_bepinex_loader(data_root: &Path) -> Result<BepInExInstallResult, String> {
+/// (with `gh-proxy.com` fallback), extracts in pure Rust, installs into `<data_root>/loaders/bepinex/`,
+/// and reports human-readable progress messages.
+pub fn install_latest_bepinex_loader_with_progress<F: FnMut(&str)>(
+    data_root: &Path,
+    mut on_status: F,
+) -> Result<BepInExInstallResult, String> {
+    on_status("Поиск последнего релиза BepInEx на GitHub…");
     let release = fetch_github_release_via_web("BepInEx/BepInEx")?;
     let (tag_name, asset_name, download_url) = select_bepinex_web_asset(&release)
         .ok_or_else(|| "В релизе BepInEx не найден Windows x64 архив".to_string())?;
@@ -234,7 +239,13 @@ pub fn install_latest_bepinex_loader(data_root: &Path) -> Result<BepInExInstallR
     let extract_dir = tmp_root.join("extracted");
 
     let res = (|| {
-        download_release_archive_with_mirrors(&download_url, &archive_path)?;
+        download_release_archive_with_mirrors_progress(
+            &download_url,
+            &safe_asset_name,
+            &archive_path,
+            &mut on_status,
+        )?;
+        on_status(&format!("Распаковка {safe_asset_name} (BepInEx)…"));
         extract_archive_to_dir(&archive_path, &safe_asset_name, &extract_dir)?;
         let mut installed = install_bepinex_from_extracted(data_root, &extract_dir)?;
         installed.variant = format!("{} ({})", installed.variant, tag_name);
