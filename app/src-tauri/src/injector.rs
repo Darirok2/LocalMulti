@@ -15,9 +15,41 @@ use windows_sys::Win32::System::Memory::{
     VirtualAllocEx, VirtualFreeEx, MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE,
 };
 use windows_sys::Win32::System::Threading::{
-    CreateProcessW, CreateRemoteThread, ResumeThread, TerminateProcess, WaitForSingleObject,
-    CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, PROCESS_INFORMATION, STARTUPINFOW,
+    CreateProcessW, CreateRemoteThread, GetExitCodeProcess, OpenProcess, ResumeThread,
+    TerminateProcess, WaitForSingleObject, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT,
+    PROCESS_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, STARTUPINFOW,
 };
+
+/// Waits up to `max_wait_ms` for process `pid` to exit and returns its exit code if it exited in time.
+pub fn wait_for_pid_exit(pid: u32, max_wait_ms: u32) -> Option<u32> {
+    if pid == 0 {
+        return None;
+    }
+    // SAFETY: Standard Win32 process synchronization by PID; handle is always closed before return.
+    unsafe {
+        let handle = OpenProcess(
+            PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION,
+            FALSE,
+            pid,
+        );
+        if handle == 0 || handle == INVALID_HANDLE_VALUE {
+            return None;
+        }
+        let wait_res = WaitForSingleObject(handle, max_wait_ms);
+        let code = if wait_res == WAIT_OBJECT_0 {
+            let mut exit_code: u32 = 0;
+            if GetExitCodeProcess(handle, &mut exit_code) != 0 {
+                Some(exit_code)
+            } else {
+                Some(1)
+            }
+        } else {
+            None
+        };
+        let _ = CloseHandle(handle);
+        code
+    }
+}
 
 fn to_utf16_nul(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()

@@ -25,7 +25,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use tauri::{Manager, RunEvent, State, WindowEvent};
+use tauri::{Emitter, Manager, RunEvent, State, WindowEvent};
 
 const MAX_ARTWORK_BYTES: u64 = 5 * 1024 * 1024;
 const GITHUB_RELEASES_API: &str =
@@ -40,6 +40,33 @@ struct AppState {
     minimize_to_tray: Arc<AtomicBool>,
     cloud_save_server: Mutex<Option<cloud_save_server::LocalCloudSaveServer>>,
     photon_server: Mutex<Option<localmulti_photon::LocalPhotonServer>>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct GameCrashReport {
+    game_id: String,
+    game_name: String,
+    exit_code: u32,
+    elapsed_secs: u64,
+    summary: String,
+    log_tail: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct DiagnosticCheck {
+    id: String,
+    title: String,
+    status: String,
+    detail: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct NetworkDiagnosticsReport {
+    checks: Vec<DiagnosticCheck>,
+    summary: String,
 }
 
 #[derive(Debug, Serialize)]
@@ -1196,9 +1223,373 @@ fn open_release_url(url: String) -> Result<(), String> {
     Ok(())
 }
 
+fn sanitize_log_snippet(raw: &str, max_lines: usize) -> String {
+    let lines: Vec<String> = raw
+        .lines()
+        .map(|l| l.chars().filter(|c| !c.is_control()).collect::<String>())
+        .filter(|l| !l.trim().is_empty())
+        .collect();
+    let start = lines.len().saturating_sub(max_lines);
+    let mut joined = lines[start..].join("\n");
+    if joined.len() > 2000 {
+        joined.truncate(2000);
+    }
+    joined
+}
+
+fn find_unity_player_log(game_dir: &Path) -> Option<PathBuf> {
+    let entries = std::fs::read_dir(game_dir).ok()?;
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if !p.is_dir() {
+            continue;
+        }
+        let is_data = p
+            .file_name()
+            .and_then(|s| s.to_str())
+            .is_some_and(|n| n.ends_with("_Data"));
+        if !is_data {
+            continue;
+        }
+        let app_info = p.join("app.info");
+        if let Ok(content) = std::fs::read_to_string(&app_info) {
+            let mut lines = content.lines().map(str::trim).filter(|s| !s.is_empty());
+            if let (Some(company), Some(product)) = (lines.next(), lines.next()) {
+                if let Ok(profile) = std::env::var("USERPROFILE") {
+                    let candidate = Path::new(&profile)
+                        .join("AppData")
+                        .join("LocalLow")
+                        .join(company)
+                        .join(product)
+                        .join("Player.log");
+                    if candidate.is_file() {
+                        return Some(candidate);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn collect_crash_log_tail(game_dir: &Path, bridge_log: Option<&Path>) -> String {
+    let mut sections = Vec::new();
+    if let Some(blog) = bridge_log {
+        if let Ok(raw) = std::fs::read_to_string(blog) {
+            let snip = sanitize_log_snippet(&raw, 10);
+            if !snip.is_empty() {
+                sections.push(format!("[bridge.log]\n{snip}"));
+            }
+        }
+    }
+    if let Some(plog) = find_unity_player_log(game_dir) {
+        if let Ok(raw) = std::fs::read_to_string(&plog) {
+            let snip = sanitize_log_snippet(&raw, 12);
+            if !snip.is_empty() {
+                sections.push(format!("[Player.log]\n{snip}"));
+            }
+        }
+    }
+    sections.join("\n\n")
+}
+
+fn emit_crash_if_early_exit(
+    app_handle: &tauri::AppHandle,
+    game_id: &str,
+    game_name: &str,
+    game_dir: &Path,
+    bridge_log: Option<&Path>,
+    exit_code: u32,
+    elapsed_secs: u64,
+) {
+    if exit_code == 0 {
+        return;
+    }
+    let summary = format!(
+        "Игра завершилась через {elapsed_secs} с (код 0x{exit_code:X}). Можно сразу запустить Ваниллу без модов или откатить сохранение."
+    );
+    let log_tail = collect_crash_log_tail(game_dir, bridge_log);
+    let _ = app_handle.emit(
+        "game-crash-detected",
+        GameCrashReport {
+            game_id: game_id.to_string(),
+            game_name: game_name.to_string(),
+            exit_code,
+            elapsed_secs,
+            summary,
+            log_tail,
+        },
+    );
+}
+
+fn spawn_crash_guard_for_pid(
+    app_handle: tauri::AppHandle,
+    pid: u32,
+    game_id: String,
+    game_name: String,
+    game_dir: PathBuf,
+    bridge_log: Option<PathBuf>,
+) {
+    std::thread::spawn(move || {
+        let started = std::time::Instant::now();
+        if let Some(code) = injector::wait_for_pid_exit(pid, 15_000) {
+            let elapsed = started.elapsed().as_secs();
+            emit_crash_if_early_exit(
+                &app_handle,
+                &game_id,
+                &game_name,
+                &game_dir,
+                bridge_log.as_deref(),
+                code,
+                elapsed,
+            );
+        }
+    });
+}
+
+fn spawn_crash_guard_for_child(
+    app_handle: tauri::AppHandle,
+    mut child: std::process::Child,
+    game_id: String,
+    game_name: String,
+    game_dir: PathBuf,
+) {
+    std::thread::spawn(move || {
+        let started = std::time::Instant::now();
+        let deadline = started + std::time::Duration::from_secs(15);
+        while std::time::Instant::now() < deadline {
+            match child.try_wait() {
+                Ok(Some(status)) => {
+                    let code = status.code().unwrap_or(1) as u32;
+                    let elapsed = started.elapsed().as_secs();
+                    emit_crash_if_early_exit(
+                        &app_handle,
+                        &game_id,
+                        &game_name,
+                        &game_dir,
+                        None,
+                        code,
+                        elapsed,
+                    );
+                    return;
+                }
+                Ok(None) => std::thread::sleep(std::time::Duration::from_millis(250)),
+                Err(_) => return,
+            }
+        }
+    });
+}
+
+#[tauri::command]
+async fn run_network_diagnostics(
+    app: State<'_, AppState>,
+) -> Result<NetworkDiagnosticsReport, String> {
+    let mut checks = Vec::new();
+
+    // 1. Daemon IPC
+    let snapshot_res = app
+        .daemon
+        .send_command(IpcCommand::GetState)
+        .and_then(expect_state);
+    let bind_ip_copy = match &snapshot_res {
+        Ok(snap) => {
+            checks.push(DiagnosticCheck {
+                id: "daemon".to_string(),
+                title: "Локальный демон (IPC)".to_string(),
+                status: "ok".to_string(),
+                detail: format!("Активен · игр: {}", snap.games.len()),
+            });
+            snap.bind_ip.clone()
+        }
+        Err(err) => {
+            checks.push(DiagnosticCheck {
+                id: "daemon".to_string(),
+                title: "Локальный демон (IPC)".to_string(),
+                status: "err".to_string(),
+                detail: err.clone(),
+            });
+            "0.0.0.0".to_string()
+        }
+    };
+
+    // 2. Adapters
+    let adapters = list_network_adapters();
+    checks.push(DiagnosticCheck {
+        id: "adapter".to_string(),
+        title: "Сетевой интерфейс".to_string(),
+        status: if adapters.is_empty() { "warn" } else { "ok" }.to_string(),
+        detail: format!("bind_ip={} · адаптеров: {}", bind_ip_copy, adapters.len()),
+    });
+
+    // 3. Bridges
+    let bridges = compute_bridges_status();
+    let bridges_ready = bridges.bridge_dll_ready
+        && (bridges.steam_bridge_present || bridges.bepinex_loader_present);
+    checks.push(DiagnosticCheck {
+        id: "bridges".to_string(),
+        title: "Мосты (Zero-Overwrite)".to_string(),
+        status: if bridges_ready { "ok" } else { "warn" }.to_string(),
+        detail: format!(
+            "DLL={} · Steam={} · EOS={} · BepInEx={}",
+            if bridges.bridge_dll_ready {
+                "OK"
+            } else {
+                "нет"
+            },
+            if bridges.steam_bridge_present {
+                "OK"
+            } else {
+                "нет"
+            },
+            if bridges.eos_bridge_present {
+                "OK"
+            } else {
+                "нет"
+            },
+            if bridges.bepinex_loader_present {
+                "OK"
+            } else {
+                "нет"
+            }
+        ),
+    });
+
+    // 4. Photon ports
+    let photon_running = app
+        .photon_server
+        .lock()
+        .map(|g| g.is_some())
+        .unwrap_or(false);
+    let photon_check = tauri::async_runtime::spawn_blocking(move || {
+        if photon_running {
+            return DiagnosticCheck {
+                id: "photon".to_string(),
+                title: "Локальный Photon UDP (5058/5055/5056)".to_string(),
+                status: "ok".to_string(),
+                detail: "Сервер уже запущен для текущей сессии".to_string(),
+            };
+        }
+        let mut busy = Vec::new();
+        for port in [
+            localmulti_photon::DEFAULT_NAMESERVER_PORT,
+            localmulti_photon::DEFAULT_MASTER_PORT,
+            localmulti_photon::DEFAULT_GAME_PORT,
+        ] {
+            if std::net::UdpSocket::bind(("127.0.0.1", port)).is_err() {
+                busy.push(port.to_string());
+            }
+        }
+        if busy.is_empty() {
+            DiagnosticCheck {
+                id: "photon".to_string(),
+                title: "Локальный Photon UDP (5058/5055/5056)".to_string(),
+                status: "ok".to_string(),
+                detail: "Все 3 UDP-порта свободны".to_string(),
+            }
+        } else {
+            DiagnosticCheck {
+                id: "photon".to_string(),
+                title: "Локальный Photon UDP (5058/5055/5056)".to_string(),
+                status: "warn".to_string(),
+                detail: format!("Заняты порты: {}", busy.join(", ")),
+            }
+        }
+    })
+    .await
+    .map_err(|e| format!("Ошибка проверки портов Photon: {e}"))?;
+    checks.push(photon_check);
+
+    // 5. Porthole CLI selftest
+    let porthole_status = app.porthole.status();
+    let porthole_check = if !porthole_status.available {
+        DiagnosticCheck {
+            id: "porthole".to_string(),
+            title: "Туннель Porthole".to_string(),
+            status: "warn".to_string(),
+            detail: "porthole.exe не найден (LAN работает без него)".to_string(),
+        }
+    } else {
+        let res = app.porthole.run_selftest();
+        match res {
+            Ok(msg) => DiagnosticCheck {
+                id: "porthole".to_string(),
+                title: "Туннель Porthole (selftest)".to_string(),
+                status: "ok".to_string(),
+                detail: msg
+                    .lines()
+                    .next()
+                    .unwrap_or("Готов")
+                    .chars()
+                    .take(120)
+                    .collect(),
+            },
+            Err(err) => DiagnosticCheck {
+                id: "porthole".to_string(),
+                title: "Туннель Porthole (selftest)".to_string(),
+                status: "warn".to_string(),
+                detail: err.chars().take(140).collect(),
+            },
+        }
+    };
+    checks.push(porthole_check);
+
+    // 6. GitHub download path check
+    let gh_check = tauri::async_runtime::spawn_blocking(|| {
+        match http_client::https_get_bytes(
+            "https://github.com/Darirok2/LocalMulti/releases/latest",
+            64 * 1024,
+            Some("text/html"),
+        ) {
+            Ok(_) => DiagnosticCheck {
+                id: "github".to_string(),
+                title: "Доступ к релизам GitHub".to_string(),
+                status: "ok".to_string(),
+                detail: "Прямое соединение с github.com работает".to_string(),
+            },
+            Err(_) => match http_client::https_get_bytes(
+                "https://gh-proxy.com/https://github.com/Darirok2/LocalMulti/releases/latest",
+                64 * 1024,
+                Some("text/html"),
+            ) {
+                Ok(_) => DiagnosticCheck {
+                    id: "github".to_string(),
+                    title: "Доступ к релизам GitHub".to_string(),
+                    status: "ok".to_string(),
+                    detail: "Работает через зеркало gh-proxy.com".to_string(),
+                },
+                Err(err) => DiagnosticCheck {
+                    id: "github".to_string(),
+                    title: "Доступ к релизам GitHub".to_string(),
+                    status: "warn".to_string(),
+                    detail: format!(
+                        "Офлайн или блокировка ({})",
+                        err.chars().take(90).collect::<String>()
+                    ),
+                },
+            },
+        }
+    })
+    .await
+    .map_err(|e| format!("Ошибка проверки GitHub: {e}"))?;
+    checks.push(gh_check);
+
+    let err_count = checks.iter().filter(|c| c.status == "err").count();
+    let warn_count = checks.iter().filter(|c| c.status == "warn").count();
+    let summary = if err_count > 0 {
+        format!("Ошибок: {err_count}, предупреждений: {warn_count}")
+    } else if warn_count > 0 {
+        format!("Готово с замечаниями: {warn_count}")
+    } else {
+        "Все проверки пройдены — можно играть!".to_string()
+    };
+
+    Ok(NetworkDiagnosticsReport { checks, summary })
+}
+
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
 fn launch_game(
+    app_handle: tauri::AppHandle,
     app: State<'_, AppState>,
     game_id: String,
     use_bridge: Option<bool>,
@@ -1557,12 +1948,20 @@ fn launch_game(
             exe_path.to_path_buf()
         };
 
-        injector::launch_game_with_bridge(
+        let pid = injector::launch_game_with_bridge(
             &launch_exe,
             Path::new(&game.inspection.game_dir),
             &bridge_dll,
             &extra_env,
         )?;
+        spawn_crash_guard_for_pid(
+            app_handle,
+            pid,
+            game.id.clone(),
+            game.inspection.game_name.clone(),
+            PathBuf::from(&game.inspection.game_dir),
+            Some(log_path),
+        );
         return Ok(());
     }
 
@@ -1571,8 +1970,16 @@ fn launch_game(
     for (k, v) in extra_env {
         cmd.env(k, v);
     }
-    cmd.spawn()
+    let child = cmd
+        .spawn()
         .map_err(|e| format!("Не удалось запустить игру: {e}"))?;
+    spawn_crash_guard_for_child(
+        app_handle,
+        child,
+        game.id.clone(),
+        game.inspection.game_name.clone(),
+        PathBuf::from(&game.inspection.game_dir),
+    );
     Ok(())
 }
 
@@ -1720,6 +2127,7 @@ pub fn run() {
             leave_room,
             refresh_discovery,
             get_porthole_status,
+            run_network_diagnostics,
             porthole_expose,
             porthole_connect,
             porthole_stop,

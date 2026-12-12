@@ -95,6 +95,14 @@
 
     errorBanner: document.getElementById("errorBanner"),
     infoBanner: document.getElementById("infoBanner"),
+    crashGuardBanner: document.getElementById("crashGuardBanner"),
+    crashGuardTitle: document.getElementById("crashGuardTitle"),
+    crashGuardSummary: document.getElementById("crashGuardSummary"),
+    crashGuardDetails: document.getElementById("crashGuardDetails"),
+    crashGuardLogPre: document.getElementById("crashGuardLogPre"),
+    crashLaunchVanillaBtn: document.getElementById("crashLaunchVanillaBtn"),
+    crashRestoreSaveBtn: document.getElementById("crashRestoreSaveBtn"),
+    crashDismissBtn: document.getElementById("crashDismissBtn"),
 
     libraryView: document.getElementById("libraryView"),
     libraryStats: document.getElementById("libraryStats"),
@@ -262,6 +270,10 @@
     offlineCloudPatchCheck: document.getElementById("offlineCloudPatchCheck"),
     installSteamBridgeBtn: document.getElementById("installSteamBridgeBtn"),
     installBepInExBtn: document.getElementById("installBepInExBtn"),
+    runNetDiagBtn: document.getElementById("runNetDiagBtn"),
+    diagNetWrap: document.getElementById("diagNetWrap"),
+    diagNetSummary: document.getElementById("diagNetSummary"),
+    diagNetList: document.getElementById("diagNetList"),
     importSteamBridgeBtn: document.getElementById("importSteamBridgeBtn"),
     importEosBridgeBtn: document.getElementById("importEosBridgeBtn"),
     importBepInExBtn: document.getElementById("importBepInExBtn"),
@@ -332,6 +344,10 @@
     setNetPorthole: document.getElementById("setNetPorthole"),
     setOpenBridgesFolderBtn: document.getElementById("setOpenBridgesFolderBtn"),
     setOpenProModeBtn: document.getElementById("setOpenProModeBtn"),
+    setRunNetDiagBtn: document.getElementById("setRunNetDiagBtn"),
+    setNetDiagWrap: document.getElementById("setNetDiagWrap"),
+    setNetDiagSummary: document.getElementById("setNetDiagSummary"),
+    setNetDiagList: document.getElementById("setNetDiagList"),
 
     paletteFooterActions: document.getElementById("paletteFooterActions"),
     resetPaletteBtn: document.getElementById("resetPaletteBtn"),
@@ -484,6 +500,96 @@
     }
     el.infoBanner.textContent = msg;
     el.infoBanner.classList.remove("hidden");
+  }
+
+  function makePingPill(pingMs) {
+    const pill = document.createElement("span");
+    if (typeof pingMs !== "number" || !Number.isFinite(pingMs)) {
+      pill.className = "ping-pill";
+      pill.textContent = "— мс";
+      return pill;
+    }
+    const tier = pingMs < 60 ? "ping-ok" : pingMs < 140 ? "ping-warn" : "ping-err";
+    pill.className = `ping-pill ${tier}`;
+    pill.textContent = `${Math.max(0, Math.round(pingMs))} мс`;
+    return pill;
+  }
+
+  let lastCrashReport = null;
+
+  function showCrashGuard(report) {
+    if (!report || !el.crashGuardBanner) return;
+    lastCrashReport = report;
+    el.crashGuardTitle.textContent = `Crash Guard: «${report.gameName || "Игра"}» завершилась через ${report.elapsedSecs ?? 0} с`;
+    el.crashGuardSummary.textContent = report.summary || "";
+    const logText = (report.logTail || "").trim();
+    if (el.crashGuardDetails && el.crashGuardLogPre) {
+      el.crashGuardLogPre.textContent = logText;
+      el.crashGuardDetails.classList.toggle("hidden", !logText);
+    }
+    if (el.crashRestoreSaveBtn) {
+      const hasSnap = Boolean(currentSaveStatus && (currentSaveStatus.snapshots || []).length > 0);
+      el.crashRestoreSaveBtn.classList.toggle("hidden", !hasSnap);
+    }
+    el.crashGuardBanner.classList.remove("hidden");
+  }
+
+  function hideCrashGuard() {
+    lastCrashReport = null;
+    if (el.crashGuardBanner) {
+      el.crashGuardBanner.classList.add("hidden");
+    }
+  }
+
+  function renderNetDiagReport(report, wrapEl, summaryEl, listEl) {
+    if (!report || !wrapEl || !summaryEl || !listEl) return;
+    summaryEl.textContent = report.summary || "";
+    while (listEl.firstChild) {
+      listEl.removeChild(listEl.firstChild);
+    }
+    for (const chk of report.checks || []) {
+      const row = document.createElement("div");
+      row.className = "diag-check-row";
+      const dot = document.createElement("span");
+      const statusCls = chk.status === "ok" ? "diag-dot-ok" : chk.status === "err" ? "diag-dot-err" : "diag-dot-warn";
+      dot.className = `diag-dot ${statusCls}`;
+      const body = document.createElement("div");
+      const title = document.createElement("div");
+      title.className = "diag-check-title";
+      title.textContent = chk.title || chk.id;
+      const detail = document.createElement("div");
+      detail.className = "diag-check-detail";
+      detail.textContent = chk.detail || "";
+      body.appendChild(title);
+      body.appendChild(detail);
+      row.appendChild(dot);
+      row.appendChild(body);
+      listEl.appendChild(row);
+    }
+    wrapEl.classList.remove("hidden");
+  }
+
+  async function runNetworkSelfTest(triggerBtn) {
+    const origText = triggerBtn ? triggerBtn.textContent : "";
+    if (triggerBtn) {
+      triggerBtn.disabled = true;
+      triggerBtn.textContent = "Проверка…";
+    }
+    showError("");
+    try {
+      const report = await invoke("run_network_diagnostics");
+      renderNetDiagReport(report, el.diagNetWrap, el.diagNetSummary, el.diagNetList);
+      renderNetDiagReport(report, el.setNetDiagWrap, el.setNetDiagSummary, el.setNetDiagList);
+      showInfo(`Диагностика сети: ${report.summary}`);
+      appendLog(`Диагностика сети: ${report.summary}`);
+    } catch (err) {
+      showError(String(err));
+    } finally {
+      if (triggerBtn) {
+        triggerBtn.disabled = false;
+        triggerBtn.textContent = origText;
+      }
+    }
   }
 
   function setDaemonStatus(ok, text) {
@@ -1281,11 +1387,15 @@
       nameWrap.appendChild(dot);
       nameWrap.appendChild(nameTxt);
 
+      const rightWrap = document.createElement("div");
+      rightWrap.className = "peer-badges-right";
+      rightWrap.appendChild(makePingPill(p.pingMs));
       const roleBadge = document.createElement("span");
       roleBadge.className = "badge " + (p.isHost ? "badge-accent" : "badge-muted");
       roleBadge.textContent = p.isHost ? "Хост" : "Друг";
+      rightWrap.appendChild(roleBadge);
       top.appendChild(nameWrap);
-      top.appendChild(roleBadge);
+      top.appendChild(rightWrap);
 
       const addrSub = document.createElement("div");
       addrSub.className = "muted";
@@ -1600,6 +1710,8 @@
       const tdAddr = document.createElement("td");
       tdAddr.className = "mono";
       tdAddr.textContent = p.addr;
+      const tdPing = document.createElement("td");
+      tdPing.appendChild(makePingPill(p.pingMs));
       const tdRole = document.createElement("td");
       tdRole.textContent = p.isHost ? "Хост" : "Игрок";
       const tdMods = document.createElement("td");
@@ -1617,6 +1729,7 @@
       }
       tr.appendChild(tdName);
       tr.appendChild(tdAddr);
+      tr.appendChild(tdPing);
       tr.appendChild(tdRole);
       tr.appendChild(tdMods);
       el.peersTableBody.appendChild(tr);
@@ -2833,6 +2946,65 @@
       await switchUiModeImmediate("pro");
       if (getSelectedGame()) {
         setTab("diag");
+      }
+    });
+
+    if (el.runNetDiagBtn) {
+      el.runNetDiagBtn.addEventListener("click", () => runNetworkSelfTest(el.runNetDiagBtn));
+    }
+    if (el.setRunNetDiagBtn) {
+      el.setRunNetDiagBtn.addEventListener("click", () => runNetworkSelfTest(el.setRunNetDiagBtn));
+    }
+    if (el.crashDismissBtn) {
+      el.crashDismissBtn.addEventListener("click", hideCrashGuard);
+    }
+    if (el.crashLaunchVanillaBtn) {
+      el.crashLaunchVanillaBtn.addEventListener("click", async () => {
+        const targetId = lastCrashReport?.gameId || selectedGameId;
+        if (!targetId) return;
+        hideCrashGuard();
+        uiSettings.modProfiles = uiSettings.modProfiles || {};
+        uiSettings.modProfiles[targetId] = "vanilla";
+        try {
+          await invoke("save_ui_settings", { newSettings: uiSettings });
+          renderModProfileState();
+          await invoke("launch_game", {
+            gameId: targetId,
+            launchMode: "bridge",
+            gamePort: 47584,
+            enableOverlay: el.steamOverlayCheck ? el.steamOverlayCheck.checked : true,
+            enableOfflineCloudPatch: el.offlineCloudPatchCheck ? el.offlineCloudPatchCheck.checked : true,
+            modProfile: "vanilla",
+          });
+          showInfo("Игра запущена в профиле Ванилла (без модов)");
+        } catch (err) {
+          showError(String(err));
+        }
+      });
+    }
+    if (el.crashRestoreSaveBtn) {
+      el.crashRestoreSaveBtn.addEventListener("click", async () => {
+        const targetId = lastCrashReport?.gameId || selectedGameId;
+        const latest = currentSaveStatus?.snapshots?.[0];
+        if (!targetId || !latest) return;
+        try {
+          const count = await invoke("restore_save_snapshot", {
+            gameId: targetId,
+            snapshotId: latest.id,
+          });
+          await refreshSaveStatus(targetId);
+          hideCrashGuard();
+          showInfo(`Откат выполнен: восстановлено файлов ${count}`);
+        } catch (err) {
+          showError(String(err));
+        }
+      });
+    }
+
+    await listen("game-crash-detected", (event) => {
+      showCrashGuard(event.payload);
+      if (event.payload?.gameName) {
+        appendLog(`Crash Guard: «${event.payload.gameName}» завершилась (код 0x${(event.payload.exitCode || 0).toString(16)})`);
       }
     });
 

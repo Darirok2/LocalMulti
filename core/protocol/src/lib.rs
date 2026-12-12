@@ -203,6 +203,8 @@ pub struct PeerInfo {
     pub addr: String,
     pub is_host: bool,
     pub mod_diff: Option<ModDiff>,
+    #[serde(default)]
+    pub ping_ms: Option<u32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

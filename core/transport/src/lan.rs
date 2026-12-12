@@ -279,6 +279,7 @@ mod tests {
                 &LanPacket::Heartbeat {
                     room_id: "room-1".to_string(),
                     peer_id: "p2".to_string(),
+                    sent_epoch_ms: 0,
                 },
             )
             .unwrap();

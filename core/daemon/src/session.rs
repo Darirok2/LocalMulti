@@ -39,6 +39,13 @@ struct RemotePeer {
     last_seen: Instant,
 }
 
+fn current_epoch_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
 #[derive(Debug, Clone)]
 struct DiscoveredRoomEntry {
     summary: RoomSummary,
@@ -232,6 +239,7 @@ impl SessionManager {
                     addr: format!("{}:{}", self.bind_ip, self.transport.local_session_port()),
                     is_host: true,
                     mod_diff: None,
+                    ping_ms: Some(0),
                 });
                 for rp in remote_peers {
                     peers.push(rp.info.clone());
@@ -1013,6 +1021,7 @@ impl SessionManager {
                     let hb = LanPacket::Heartbeat {
                         room_id: room_id.clone(),
                         peer_id: self.peer_id.clone(),
+                        sent_epoch_ms: current_epoch_ms(),
                     };
                     let _ = self.transport.send_packet(*host_addr, &hb);
                 }
@@ -1191,6 +1200,7 @@ impl SessionManager {
                                 addr: from.to_string(),
                                 is_host: false,
                                 mod_diff: Some(mod_diff.clone()),
+                                ping_ms: None,
                             },
                             sock_addr: from,
                             last_seen: now,
@@ -1204,6 +1214,7 @@ impl SessionManager {
                         addr: format!("{}:{}", self.bind_ip, self.transport.local_session_port()),
                         is_host: true,
                         mod_diff: None,
+                        ping_ms: Some(0),
                     });
                     for rp in remote_peers.iter() {
                         all_peers.push(rp.info.clone());
@@ -1339,7 +1350,11 @@ impl SessionManager {
                     }
                 }
             }
-            LanPacket::Heartbeat { room_id, peer_id } => match &mut self.active {
+            LanPacket::Heartbeat {
+                room_id,
+                peer_id,
+                sent_epoch_ms,
+            } => match &mut self.active {
                 ActiveSession::Hosting {
                     room_id: active_room,
                     remote_peers,
@@ -1355,11 +1370,19 @@ impl SessionManager {
                             matched = true;
                         }
                         if matched {
-                            let reply = LanPacket::Heartbeat {
+                            let ack = LanPacket::HeartbeatAck {
                                 room_id: active_room.clone(),
                                 peer_id: self.peer_id.clone(),
+                                sent_epoch_ms,
                             };
-                            let _ = self.transport.send_packet(from, &reply);
+                            let _ = self.transport.send_packet(from, &ack);
+
+                            let host_ping = LanPacket::Heartbeat {
+                                room_id: active_room.clone(),
+                                peer_id: self.peer_id.clone(),
+                                sent_epoch_ms: current_epoch_ms(),
+                            };
+                            let _ = self.transport.send_packet(from, &host_ping);
                         }
                     }
                 }
@@ -1370,9 +1393,63 @@ impl SessionManager {
                     ..
                 } if *host_addr == from && *active_room == room_id => {
                     *last_host_seen = now;
+                    let ack = LanPacket::HeartbeatAck {
+                        room_id: active_room.clone(),
+                        peer_id: self.peer_id.clone(),
+                        sent_epoch_ms,
+                    };
+                    let _ = self.transport.send_packet(from, &ack);
                 }
                 _ => {}
             },
+            LanPacket::HeartbeatAck {
+                room_id,
+                peer_id,
+                sent_epoch_ms,
+            } => {
+                let rtt_ms = current_epoch_ms().saturating_sub(sent_epoch_ms).min(9999) as u32;
+                match &mut self.active {
+                    ActiveSession::Hosting {
+                        room_id: active_room,
+                        remote_peers,
+                        ..
+                    } => {
+                        if *active_room == room_id {
+                            let mut changed = false;
+                            if let Some(p) =
+                                remote_peers.iter_mut().find(|p| p.info.peer_id == peer_id)
+                            {
+                                p.last_seen = now;
+                                if p.info.ping_ms != Some(rtt_ms) {
+                                    p.info.ping_ms = Some(rtt_ms);
+                                    changed = true;
+                                }
+                            }
+                            if changed {
+                                let cloned_id = active_room.clone();
+                                self.broadcast_peer_list(&cloned_id);
+                                self.dirty = true;
+                            }
+                        }
+                    }
+                    ActiveSession::Joined {
+                        room_id: active_room,
+                        host_addr,
+                        peers,
+                        last_host_seen,
+                        ..
+                    } if *host_addr == from && *active_room == room_id => {
+                        *last_host_seen = now;
+                        if let Some(host_peer) = peers.iter_mut().find(|p| p.is_host) {
+                            if host_peer.ping_ms != Some(rtt_ms) {
+                                host_peer.ping_ms = Some(rtt_ms);
+                                self.dirty = true;
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
             LanPacket::Leave { room_id, peer_id } => match &mut self.active {
                 ActiveSession::Hosting {
                     room_id: active_room,
@@ -1444,6 +1521,7 @@ impl SessionManager {
                 addr: format!("{}:{}", self.bind_ip, self.transport.local_session_port()),
                 is_host: true,
                 mod_diff: None,
+                ping_ms: Some(0),
             });
             for rp in remote_peers {
                 all_peers.push(rp.info.clone());
@@ -1678,6 +1756,30 @@ mod tests {
             _ => panic!("expected joined session"),
         };
         assert!(refreshed_after > stale_before);
+
+        let host_sees_ping = mgr_a
+            .snapshot()
+            .session
+            .peers
+            .iter()
+            .find(|p| !p.is_host)
+            .and_then(|p| p.ping_ms);
+        assert!(
+            host_sees_ping.is_some(),
+            "expected host to measure peer RTT"
+        );
+
+        let client_sees_host_ping = mgr_b
+            .snapshot()
+            .session
+            .peers
+            .iter()
+            .find(|p| p.is_host)
+            .and_then(|p| p.ping_ms);
+        assert!(
+            client_sees_host_ping.is_some(),
+            "expected client to measure host RTT"
+        );
 
         mgr_b.leave_room();
         for _ in 0..10 {

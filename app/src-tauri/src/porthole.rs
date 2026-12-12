@@ -228,6 +228,67 @@ impl PortholeManager {
         Ok(self.status())
     }
 
+    pub fn run_selftest(&self) -> Result<String, String> {
+        let exe = self
+            .find_porthole_exe()
+            .ok_or_else(|| "porthole.exe не найден".to_string())?;
+        let cfg_path = ensure_isolated_config_file()?;
+        let mut cmd = Command::new(&exe);
+        if let Some(dir) = exe.parent() {
+            cmd.current_dir(dir);
+        }
+        cmd.args(["--config", &cfg_path.to_string_lossy(), "selftest"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        #[cfg(windows)]
+        cmd.creation_flags(CREATE_NO_WINDOW);
+
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| format!("Не удалось запустить selftest Porthole: {e}"))?;
+        let deadline = std::time::Instant::now() + Duration::from_secs(6);
+        loop {
+            match child.try_wait() {
+                Ok(Some(status)) => {
+                    let out = child
+                        .wait_with_output()
+                        .map_err(|e| format!("Ошибка чтения вывода Porthole: {e}"))?;
+                    let stdout_s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                    let stderr_s = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                    if status.success() {
+                        return Ok(if !stdout_s.is_empty() {
+                            stdout_s
+                        } else {
+                            "Porthole selftest пройден".to_string()
+                        });
+                    }
+                    let msg = if !stderr_s.is_empty() {
+                        stderr_s
+                    } else {
+                        stdout_s
+                    };
+                    return Err(format_porthole_error(
+                        "Porthole selftest завершился с ошибкой",
+                        &[msg],
+                    ));
+                }
+                Ok(None) => {
+                    if std::time::Instant::now() >= deadline {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        return Err("Таймаут selftest Porthole (6 сек)".to_string());
+                    }
+                    std::thread::sleep(Duration::from_millis(80));
+                }
+                Err(e) => {
+                    let _ = child.kill();
+                    return Err(format!("Ошибка ожидания Porthole selftest: {e}"));
+                }
+            }
+        }
+    }
+
     pub fn stop(&self) {
         if let Some(mut child) = self.active_child.lock().unwrap().take() {
             let _ = child.kill();

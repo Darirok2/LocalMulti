@@ -69,7 +69,19 @@ pub enum LanPacket {
         offer: Option<SharedBridgeOffer>,
     },
     #[serde(rename_all = "camelCase")]
-    Heartbeat { room_id: String, peer_id: String },
+    Heartbeat {
+        room_id: String,
+        peer_id: String,
+        #[serde(default)]
+        sent_epoch_ms: u64,
+    },
+    #[serde(rename_all = "camelCase")]
+    HeartbeatAck {
+        room_id: String,
+        peer_id: String,
+        #[serde(default)]
+        sent_epoch_ms: u64,
+    },
     #[serde(rename_all = "camelCase")]
     Leave { room_id: String, peer_id: String },
 }
@@ -228,7 +240,13 @@ impl LanPacket {
                     sanitize_shared_bridge_offer(o);
                 }
             }
-            LanPacket::Heartbeat { room_id, peer_id } | LanPacket::Leave { room_id, peer_id } => {
+            LanPacket::Heartbeat {
+                room_id, peer_id, ..
+            }
+            | LanPacket::HeartbeatAck {
+                room_id, peer_id, ..
+            }
+            | LanPacket::Leave { room_id, peer_id } => {
                 *room_id = sanitize_text(room_id, 64);
                 *peer_id = sanitize_text(peer_id, 64);
             }

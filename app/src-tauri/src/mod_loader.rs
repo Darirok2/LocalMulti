@@ -320,6 +320,30 @@ pub fn prepare_zero_overwrite_mods(
     let native_dir = rt_root.join("mods").join("native");
     let bepinex_root = rt_root.join("bepinex");
     let bepinex_plugins = bepinex_root.join("BepInEx").join("plugins");
+    let bepinex_config = bepinex_root.join("BepInEx").join("config");
+
+    let mut config_files: Vec<(PathBuf, String)> = Vec::new();
+    for cfg_sub in [
+        mod_lib_dir.join("config"),
+        mod_lib_dir.join("BepInEx").join("config"),
+    ] {
+        if let Ok(sub_entries) = fs::read_dir(&cfg_sub) {
+            for e in sub_entries.flatten() {
+                let Ok(ft) = e.file_type() else {
+                    continue;
+                };
+                if ft.is_symlink() || !ft.is_file() {
+                    continue;
+                }
+                if let Some(fname) = e.file_name().to_str().map(|s| s.to_string()) {
+                    let lower = fname.to_ascii_lowercase();
+                    if lower.ends_with(".cfg") || lower.ends_with(".json") {
+                        config_files.push((e.path(), fname));
+                    }
+                }
+            }
+        }
+    }
 
     let entries = fs::read_dir(mod_lib_dir)
         .map_err(|e| format!("Не удалось открыть библиотеку модов: {e}"))?;
@@ -381,7 +405,17 @@ pub fn prepare_zero_overwrite_mods(
                 runtime.native_mods.push(dst);
                 runtime.loaded_mod_count += 1;
             }
+        } else if lower.ends_with(".cfg") || lower.ends_with(".json") {
+            config_files.push((src_path, fname));
         }
+    }
+
+    for (src_cfg, fname) in config_files {
+        fs::create_dir_all(&bepinex_config)
+            .map_err(|e| format!("Ошибка подготовки BepInEx config: {e}"))?;
+        let dst = bepinex_config.join(&fname);
+        fs::copy(&src_cfg, &dst).map_err(|e| format!("Ошибка копирования конфига {fname}: {e}"))?;
+        runtime.loaded_mod_count += 1;
     }
 
     if has_managed_plugins {
@@ -468,10 +502,11 @@ mod tests {
         )
         .unwrap();
 
-        // Populate isolated library with 1 override, 1 managed plugin, 1 native mod
+        // Populate isolated library with 1 override, 1 managed plugin, 1 native mod, 1 config
         fs::write(mod_lib.join("shared.assets"), b"modded").unwrap();
         fs::write(mod_lib.join("MorePlayers.dll"), make_synthetic_pe(true)).unwrap();
         fs::write(mod_lib.join("NativeFix.dll"), make_synthetic_pe(false)).unwrap();
+        fs::write(mod_lib.join("MorePlayers.cfg"), b"[General]\nMax=8\n").unwrap();
 
         // 1. Vanilla profile loads nothing
         let vanilla =
@@ -483,11 +518,19 @@ mod tests {
         // 2. Coop profile routes each mod to its Zero-Overwrite layer
         let coop =
             prepare_zero_overwrite_mods(&data_root, "g1", &game_dir, &mod_lib, "coop").unwrap();
-        assert_eq!(coop.loaded_mod_count, 3);
+        assert_eq!(coop.loaded_mod_count, 4);
         assert_eq!(coop.file_redirects.len(), 1);
         assert_eq!(coop.file_redirects[0].0, "shared.assets");
         assert_eq!(coop.native_mods.len(), 1);
         assert!(coop.loader_dll.is_some());
+        assert!(data_root
+            .join("runtime")
+            .join("g1")
+            .join("bepinex")
+            .join("BepInEx")
+            .join("config")
+            .join("MorePlayers.cfg")
+            .is_file());
         assert!(coop
             .extra_env
             .iter()

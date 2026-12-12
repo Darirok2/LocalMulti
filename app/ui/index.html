@@ -113,6 +113,24 @@
     <div id="errorBanner" class="alert alert-error global-alert hidden"></div>
     <div id="infoBanner" class="alert alert-ok global-alert hidden"></div>
 
+    <div id="crashGuardBanner" class="crash-guard-banner global-alert hidden">
+      <div class="crash-guard-head">
+        <div>
+          <strong id="crashGuardTitle">Crash Guard: игра завершилась слишком быстро</strong>
+          <div id="crashGuardSummary" class="crash-guard-summary"></div>
+        </div>
+        <div class="crash-guard-actions">
+          <button id="crashLaunchVanillaBtn" class="btn btn-primary btn-sm" type="button">Запустить Ваниллу</button>
+          <button id="crashRestoreSaveBtn" class="btn btn-secondary btn-sm hidden" type="button">Откатить сохранение</button>
+          <button id="crashDismissBtn" class="btn btn-secondary btn-sm" type="button">Скрыть</button>
+        </div>
+      </div>
+      <details id="crashGuardDetails" class="crash-guard-details hidden">
+        <summary>Фрагмент лога (bridge.log / Player.log)</summary>
+        <pre id="crashGuardLogPre" class="crash-log mono"></pre>
+      </details>
+    </div>
+
     <!-- VIEW 1: STEAM-STYLE LIBRARY GRID -->
     <main id="libraryView" class="library-view">
       <div class="library-toolbar">
@@ -490,6 +508,7 @@
                   <tr>
                     <th>Игрок</th>
                     <th>Адрес</th>
+                    <th>Пинг</th>
                     <th>Роль</th>
                     <th>Моды</th>
                   </tr>
@@ -593,11 +612,16 @@
               <div class="btn-row diag-actions">
                 <button id="installSteamBridgeBtn" class="btn btn-primary btn-sm" type="button">Авто Steam</button>
                 <button id="installBepInExBtn" class="btn btn-primary btn-sm" type="button">Авто BepInEx</button>
+                <button id="runNetDiagBtn" class="btn btn-secondary btn-sm" type="button">Проверить связь</button>
                 <button id="importSteamBridgeBtn" class="btn btn-secondary btn-sm" type="button">Steam (.7z)</button>
                 <button id="importEosBridgeBtn" class="btn btn-secondary btn-sm" type="button">EOS (.7z)</button>
                 <button id="importBepInExBtn" class="btn btn-secondary btn-sm" type="button">BepInEx (.zip)</button>
                 <button id="openPortholeGuiBtn" class="btn btn-secondary btn-sm" type="button">Porthole</button>
                 <button id="pickPortholeBtn" class="btn btn-secondary btn-sm" type="button">Путь CLI</button>
+              </div>
+              <div id="diagNetWrap" class="netdiag-wrap hidden">
+                <div id="diagNetSummary" class="netdiag-summary"></div>
+                <div id="diagNetList" class="diag-check-list"></div>
               </div>
             </div>
           </div>
@@ -843,8 +867,13 @@
                 <div class="kv-row"><span class="muted">Porthole CLI</span><span id="setNetPorthole" class="mono">—</span></div>
               </div>
               <div class="btn-row">
+                <button id="setRunNetDiagBtn" class="btn btn-secondary btn-sm" type="button">Проверить связь</button>
                 <button id="setOpenBridgesFolderBtn" class="btn btn-secondary btn-sm" type="button">Открыть папку мостов</button>
                 <button id="setOpenProModeBtn" class="btn btn-primary btn-sm" type="button">Переключиться в Pro-режим</button>
+              </div>
+              <div id="setNetDiagWrap" class="netdiag-wrap hidden">
+                <div id="setNetDiagSummary" class="netdiag-summary"></div>
+                <div id="setNetDiagList" class="diag-check-list"></div>
               </div>
             </div>
           </section>

@@ -464,7 +464,12 @@ fn scan_mods(dir: &Path, local_mod_dir: Option<&Path>) -> Result<ModManifest, St
             continue;
         }
         active_loaders.push(loader_name);
-        collect_mod_files(dir, &mod_root, "game", None, &mut mods)?;
+        collect_mod_files(dir, &mod_root, "game", None, false, &mut mods)?;
+    }
+
+    let bepinex_config_dir = dir.join("BepInEx").join("config");
+    if bepinex_config_dir.is_dir() {
+        collect_mod_files(dir, &bepinex_config_dir, "game", None, true, &mut mods)?;
     }
 
     if let Some(lib_dir) = local_mod_dir {
@@ -475,6 +480,7 @@ fn scan_mods(dir: &Path, local_mod_dir: Option<&Path>) -> Result<ModManifest, St
                 lib_dir,
                 "localmulti",
                 Some("LocalMulti"),
+                false,
                 &mut mods,
             )?;
             if mods.len() > before {
@@ -504,11 +510,14 @@ fn scan_mods(dir: &Path, local_mod_dir: Option<&Path>) -> Result<ModManifest, St
     })
 }
 
+const MAX_MOD_CONFIG_BYTES: u64 = 256 * 1024;
+
 fn collect_mod_files(
     base_root: &Path,
     current_dir: &Path,
     source_tag: &str,
     rel_prefix: Option<&str>,
+    config_only: bool,
     out: &mut Vec<ModEntry>,
 ) -> Result<(), String> {
     if out.len() >= MAX_MOD_COUNT {
@@ -531,7 +540,7 @@ fn collect_mod_files(
         }
         let path = entry.path();
         if ft.is_dir() {
-            collect_mod_files(base_root, &path, source_tag, rel_prefix, out)?;
+            collect_mod_files(base_root, &path, source_tag, rel_prefix, config_only, out)?;
         } else if ft.is_file() {
             let name = entry.file_name().to_string_lossy().to_string();
             let lower = name.to_ascii_lowercase();
@@ -543,6 +552,12 @@ fn collect_mod_files(
                 continue;
             }
             let size_bytes = entry.metadata().map(|m| m.len()).unwrap_or(0);
+            if config_only
+                && ((!lower.ends_with(".cfg") && !lower.ends_with(".json"))
+                    || size_bytes > MAX_MOD_CONFIG_BYTES)
+            {
+                continue;
+            }
             let stripped = path
                 .strip_prefix(base_root)
                 .unwrap_or(&path)
@@ -1380,6 +1395,36 @@ mod tests {
             .iter()
             .any(|s| s == "Unity.Services.CloudSave"));
         assert!(ugs_insp.recommended_mode.contains("Unity Offline"));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn scans_bepinex_cfg_and_json_configs_with_size_limit() {
+        let root = make_temp_dir("bepinex_cfg");
+        let plugins_dir = root.join("BepInEx").join("plugins");
+        let cfg_dir = root.join("BepInEx").join("config");
+        fs::create_dir_all(&plugins_dir).unwrap();
+        fs::create_dir_all(&cfg_dir).unwrap();
+        fs::write(root.join("Coop.exe"), b"MZ").unwrap();
+        fs::write(root.join("UnityPlayer.dll"), b"u").unwrap();
+        fs::write(plugins_dir.join("MorePlayers.dll"), b"MZ_MOD").unwrap();
+        fs::write(cfg_dir.join("MorePlayers.cfg"), b"[General]\nMax=8\n").unwrap();
+        fs::write(cfg_dir.join("Balance.json"), b"{\"hp\":100}").unwrap();
+        fs::write(cfg_dir.join("debug.log"), b"ignored").unwrap();
+        fs::write(cfg_dir.join("Huge.cfg"), vec![b'x'; 300 * 1024]).unwrap();
+
+        let insp = inspect_game_dir(&root).unwrap();
+        let rels: Vec<&str> = insp
+            .mod_manifest
+            .mods
+            .iter()
+            .map(|m| m.relative_path.as_str())
+            .collect();
+        assert!(rels.contains(&"BepInEx/config/MorePlayers.cfg"));
+        assert!(rels.contains(&"BepInEx/config/Balance.json"));
+        assert!(!rels.contains(&"BepInEx/config/debug.log"));
+        assert!(!rels.contains(&"BepInEx/config/Huge.cfg"));
 
         let _ = fs::remove_dir_all(&root);
     }
