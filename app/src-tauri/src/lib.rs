@@ -962,9 +962,16 @@ async fn porthole_expose(
         .lock()
         .map(|g| g.is_some())
         .unwrap_or(false);
+    let daemon = Arc::clone(&app.daemon);
     let porthole = Arc::clone(&app.porthole);
     tauri::async_runtime::spawn_blocking(move || {
-        porthole.expose_udp(port, game_port, photon_active)
+        let bind_ip = daemon
+            .send_command(IpcCommand::GetState)
+            .ok()
+            .and_then(|p| expect_state(p).ok())
+            .map(|s| s.bind_ip)
+            .unwrap_or_else(|| "127.0.0.1".to_string());
+        porthole.expose_udp(&bind_ip, port, game_port, photon_active)
     })
     .await
     .map_err(|e| format!("Ошибка фонового запуска Porthole: {e}"))?
@@ -974,11 +981,14 @@ async fn porthole_expose(
 async fn porthole_connect(
     app: State<'_, AppState>,
     share_code: String,
+    expected_session_port: Option<u16>,
 ) -> Result<PortholeStatus, String> {
     let porthole = Arc::clone(&app.porthole);
-    tauri::async_runtime::spawn_blocking(move || porthole.connect(&share_code))
-        .await
-        .map_err(|e| format!("Ошибка фонового подключения Porthole: {e}"))?
+    tauri::async_runtime::spawn_blocking(move || {
+        porthole.connect(&share_code, expected_session_port)
+    })
+    .await
+    .map_err(|e| format!("Ошибка фонового подключения Porthole: {e}"))?
 }
 
 #[tauri::command]
@@ -2333,6 +2343,12 @@ async fn launch_game(
                 );
             }
 
+            let client_porthole_game_ep = if porthole_status.active_mode.as_deref() == Some("connect")
+            {
+                porthole_status.game_endpoint.clone()
+            } else {
+                None
+            };
             let mut broadcast_ipv4s = Vec::new();
             if bridges.steam_bridge_present {
                 let params = steam_bridge::SteamBridgeLaunchParams {
@@ -2344,7 +2360,7 @@ async fn launch_game(
                     host_addr: state.session.host_addr.clone(),
                     peer_addrs: peer_addrs.clone(),
                     extra_broadcast_addrs: state.broadcast_addrs.clone(),
-                    porthole_game_endpoint: porthole_status.game_endpoint.clone(),
+                    porthole_game_endpoint: client_porthole_game_ep.clone(),
                     custom_game_port: game_port,
                     overlay_enabled: enable_overlay.unwrap_or(true),
                 };

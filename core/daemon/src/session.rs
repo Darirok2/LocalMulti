@@ -1499,9 +1499,11 @@ impl SessionManager {
                         let mut matched = false;
                         if let Some(p) = remote_peers
                             .iter_mut()
-                            .find(|p| p.info.peer_id == peer_id && p.sock_addr == from)
+                            .find(|p| p.info.peer_id == peer_id && p.sock_addr.ip() == from.ip())
                         {
                             p.last_seen = now;
+                            p.sock_addr = from;
+                            p.info.addr = from.to_string();
                             matched = true;
                         }
                         if matched {
@@ -1519,6 +1521,12 @@ impl SessionManager {
                             };
                             let _ = self.transport.send_packet(from, &host_ping);
                         }
+                    } else {
+                        let leave = LanPacket::Leave {
+                            room_id,
+                            peer_id: self.peer_id.clone(),
+                        };
+                        let _ = self.transport.send_packet(from, &leave);
                     }
                 }
                 ActiveSession::Joined {
@@ -1551,11 +1559,12 @@ impl SessionManager {
                     } => {
                         if *active_room == room_id {
                             let mut changed = false;
-                            if let Some(p) = remote_peers
-                                .iter_mut()
-                                .find(|p| p.info.peer_id == peer_id && p.sock_addr == from)
-                            {
+                            if let Some(p) = remote_peers.iter_mut().find(|p| {
+                                p.info.peer_id == peer_id && p.sock_addr.ip() == from.ip()
+                            }) {
                                 p.last_seen = now;
+                                p.sock_addr = from;
+                                p.info.addr = from.to_string();
                                 if p.info.ping_ms != Some(rtt_ms) {
                                     p.info.ping_ms = Some(rtt_ms);
                                     changed = true;
@@ -1594,8 +1603,9 @@ impl SessionManager {
                 } => {
                     if *active_room == room_id {
                         let before = remote_peers.len();
-                        remote_peers
-                            .retain(|p| !(p.info.peer_id == peer_id && p.sock_addr == from));
+                        remote_peers.retain(|p| {
+                            !(p.info.peer_id == peer_id && p.sock_addr.ip() == from.ip())
+                        });
                         if remote_peers.len() != before {
                             let cloned_id = active_room.clone();
                             logs.push("Игрок вышел из комнаты".to_string());

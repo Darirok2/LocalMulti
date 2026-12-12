@@ -132,6 +132,7 @@ impl PortholeManager {
 
     pub fn expose_udp(
         &self,
+        session_host: &str,
         port: u16,
         game_port: Option<u16>,
         include_photon_ports: bool,
@@ -150,7 +151,13 @@ impl PortholeManager {
 
         let cfg_path = ensure_isolated_config_file()?;
         let effective_game_port = game_port.filter(|&gp| gp >= 1024 && gp != port);
-        let target = build_expose_backends(port, effective_game_port, include_photon_ports);
+        let resolved_host = resolve_session_host(session_host);
+        let target = build_expose_backends(
+            &resolved_host,
+            port,
+            effective_game_port,
+            include_photon_ports,
+        );
         let mut cmd = Command::new(&exe);
         if let Some(dir) = exe.parent() {
             cmd.current_dir(dir);
@@ -189,14 +196,18 @@ impl PortholeManager {
         st.active_child = Some(child);
         st.active_mode = Some("expose".to_string());
         st.share_code = Some(code);
-        st.local_endpoint = Some(format!("127.0.0.1:{port}"));
+        st.local_endpoint = Some(format!("{resolved_host}:{port}"));
         st.game_port = effective_game_port;
         st.game_endpoint = effective_game_port.map(|gp| format!("127.0.0.1:{gp}"));
 
         Ok(Self::build_status(&st))
     }
 
-    pub fn connect(&self, share_code: &str) -> Result<PortholeStatus, String> {
+    pub fn connect(
+        &self,
+        share_code: &str,
+        expected_session_port: Option<u16>,
+    ) -> Result<PortholeStatus, String> {
         let valid_code = validate_share_code(share_code)?;
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let exe =
@@ -242,13 +253,8 @@ impl PortholeManager {
             }
         };
 
-        let primary_ep = endpoints.first().cloned();
-        let primary_port = primary_ep.as_deref().and_then(extract_endpoint_port);
-        let secondary_ep = endpoints
-            .iter()
-            .skip(1)
-            .find(|ep| extract_endpoint_port(ep) != primary_port)
-            .cloned();
+        let (primary_ep, secondary_ep) =
+            select_session_and_game_endpoints(&endpoints, expected_session_port);
         let secondary_port = secondary_ep.as_deref().and_then(extract_endpoint_port);
 
         st.active_child = Some(child);
@@ -723,12 +729,23 @@ fn wait_for_share_code(
     ))
 }
 
+pub fn resolve_session_host(session_host: &str) -> String {
+    let trimmed = session_host.trim();
+    if trimmed.is_empty() || trimmed == "0.0.0.0" {
+        "127.0.0.1".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
 pub fn build_expose_backends(
+    session_host: &str,
     session_port: u16,
     game_port: Option<u16>,
     include_photon_ports: bool,
 ) -> String {
-    let mut entries = vec![format!("udp/127.0.0.1:{session_port}")];
+    let host = resolve_session_host(session_host);
+    let mut entries = vec![format!("udp/{host}:{session_port}")];
     if include_photon_ports {
         for p in [5058u16, 5055u16, 5056u16] {
             if p != session_port {
@@ -748,6 +765,39 @@ pub fn build_expose_backends(
         }
     }
     entries.join(",")
+}
+
+pub fn select_session_and_game_endpoints(
+    endpoints: &[String],
+    expected_session_port: Option<u16>,
+) -> (Option<String>, Option<String>) {
+    let target_session_port = expected_session_port.unwrap_or(47821);
+    let primary_ep = endpoints
+        .iter()
+        .find(|ep| extract_endpoint_port(ep) == Some(target_session_port))
+        .or_else(|| {
+            endpoints
+                .iter()
+                .find(|ep| !matches!(extract_endpoint_port(ep), Some(47584 | 5055 | 5056 | 5058)))
+        })
+        .or_else(|| endpoints.first())
+        .cloned();
+
+    let primary_port = primary_ep.as_deref().and_then(extract_endpoint_port);
+    let secondary_ep = endpoints
+        .iter()
+        .find(|ep| {
+            let p = extract_endpoint_port(ep);
+            p != primary_port && p == Some(47584)
+        })
+        .or_else(|| {
+            endpoints
+                .iter()
+                .find(|ep| extract_endpoint_port(ep) != primary_port)
+        })
+        .cloned();
+
+    (primary_ep, secondary_ep)
 }
 
 fn extract_endpoint_port(ep: &str) -> Option<u16> {
@@ -818,17 +868,34 @@ mod tests {
     #[test]
     fn builds_single_and_multi_port_backends() {
         assert_eq!(
-            build_expose_backends(47821, None, false),
+            build_expose_backends("0.0.0.0", 47821, None, false),
             "udp/127.0.0.1:47821"
         );
         assert_eq!(
-            build_expose_backends(47821, Some(47821), false),
+            build_expose_backends("198.51.100.10", 47821, Some(47584), false),
+            "udp/198.51.100.10:47821,udp/127.0.0.1:47584,tcp/127.0.0.1:47584"
+        );
+        assert_eq!(
+            build_expose_backends("127.0.0.1", 47821, Some(47821), false),
             "udp/127.0.0.1:47821"
         );
         assert_eq!(
-            build_expose_backends(47821, Some(47584), false),
+            build_expose_backends("", 47821, Some(47584), false),
             "udp/127.0.0.1:47821,udp/127.0.0.1:47584,tcp/127.0.0.1:47584"
         );
+    }
+
+    #[test]
+    fn selects_session_port_even_when_game_port_is_listed_first() {
+        let eps = vec!["127.0.0.1:47584".to_string(), "127.0.0.1:47821".to_string()];
+        let (primary, secondary) = select_session_and_game_endpoints(&eps, Some(47821));
+        assert_eq!(primary.as_deref(), Some("127.0.0.1:47821"));
+        assert_eq!(secondary.as_deref(), Some("127.0.0.1:47584"));
+
+        let eps_custom = vec!["127.0.0.1:47584".to_string(), "127.0.0.1:48000".to_string()];
+        let (p2, s2) = select_session_and_game_endpoints(&eps_custom, Some(48000));
+        assert_eq!(p2.as_deref(), Some("127.0.0.1:48000"));
+        assert_eq!(s2.as_deref(), Some("127.0.0.1:47584"));
     }
 
     #[test]
@@ -891,11 +958,11 @@ mod tests {
         )
         .contains("Steam не в сети"));
         assert_eq!(
-            build_expose_backends(27150, None, false),
+            build_expose_backends("0.0.0.0", 27150, None, false),
             "udp/127.0.0.1:27150"
         );
         assert_eq!(
-            build_expose_backends(27150, None, true),
+            build_expose_backends("0.0.0.0", 27150, None, true),
             "udp/127.0.0.1:27150,udp/127.0.0.1:5058,udp/127.0.0.1:5055,udp/127.0.0.1:5056"
         );
     }

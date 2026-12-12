@@ -1068,8 +1068,18 @@
         await openGamePage(matchedGame.id);
 
         if (payload.portholeCode) {
+          let expectedSessionPort = 47821;
+          if (payload.directAddr && payload.directAddr.includes(":")) {
+            const parsedPort = Number.parseInt(payload.directAddr.split(":").pop(), 10);
+            if (Number.isInteger(parsedPort) && parsedPort >= 1024 && parsedPort <= 65535) {
+              expectedSessionPort = parsedPort;
+            }
+          }
           try {
-            portholeStatus = await invoke("porthole_connect", { shareCode: payload.portholeCode });
+            portholeStatus = await invoke("porthole_connect", {
+              shareCode: payload.portholeCode,
+              expectedSessionPort,
+            });
             if (!portholeStatus.localEndpoint) {
               throw new Error("Porthole не выдал локальный порт туннеля");
             }
@@ -1122,7 +1132,11 @@
         );
       }
       try {
-        portholeStatus = await invoke("porthole_connect", { shareCode: code });
+        const expectedSessionPort = clampPort(el.sessionPortInput?.value, 47821);
+        portholeStatus = await invoke("porthole_connect", {
+          shareCode: code,
+          expectedSessionPort,
+        });
         if (!portholeStatus.localEndpoint) {
           throw new Error("Porthole не выдал локальный порт туннеля");
         }

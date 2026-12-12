@@ -229,7 +229,8 @@ pub fn prepare_steam_bridge_runtime(
     }
 
     let base_port = params.custom_game_port.unwrap_or(STEAM_LAN_DEFAULT_PORT);
-    let listen_port = if params.session_role == "client" && params.porthole_game_endpoint.is_some()
+    let listen_port = if matches!(params.session_role.as_str(), "client" | "joined")
+        && params.porthole_game_endpoint.is_some()
     {
         if base_port == STEAM_LAN_PORTHOLE_CLIENT_PORT {
             base_port.saturating_add(1)
@@ -1347,6 +1348,14 @@ mod tests {
         assert!(overlay_ini.contains("enable_experimental_overlay=1"));
         let broadcasts = fs::read_to_string(settings.join("custom_broadcasts.txt")).unwrap();
         assert!(broadcasts.contains("127.0.0.1:47584"));
+        assert!(settings.join("auto_accept_invite.txt").is_file());
+        assert!(!settings.join("auto_send_invite.txt").exists());
+
+        let mut joined_params = params.clone();
+        joined_params.session_role = "joined".to_string();
+        let joined_prep =
+            prepare_steam_bridge_runtime(&data_root, &bridge_src, &joined_params).unwrap();
+        assert_eq!(joined_prep.listen_port, STEAM_LAN_PORTHOLE_CLIENT_PORT);
         assert!(settings.join("auto_accept_invite.txt").is_file());
         assert!(!settings.join("auto_send_invite.txt").exists());
 
