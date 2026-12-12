@@ -1723,7 +1723,7 @@ checksum = "47d9d19d1d6efa0109d2f65ff4c85cddd50bd572e5a00127ab10987290bcefae"
 
 [[package]]
 name = "localmulti-app"
-version = "0.4.1"
+version = "0.4.2"
 dependencies = [
  "base64 0.23.1",
  "flate2",
@@ -1737,14 +1737,14 @@ dependencies = [
 
 [[package]]
 name = "localmulti-bridge"
-version = "0.4.1"
+version = "0.4.2"
 dependencies = [
  "windows-sys 0.52.0",
 ]
 
 [[package]]
 name = "localmulti-daemon"
-version = "0.4.1"
+version = "0.4.2"
 dependencies = [
  "localmulti-protocol",
  "localmulti-transport",
@@ -1756,7 +1756,7 @@ dependencies = [
 
 [[package]]
 name = "localmulti-protocol"
-version = "0.4.1"
+version = "0.4.2"
 dependencies = [
  "serde",
  "serde_json",
@@ -1764,7 +1764,7 @@ dependencies = [
 
 [[package]]
 name = "localmulti-setup"
-version = "0.4.1"
+version = "0.4.2"
 dependencies = [
  "flate2",
  "serde",
@@ -1777,7 +1777,7 @@ dependencies = [
 
 [[package]]
 name = "localmulti-transport"
-version = "0.4.1"
+version = "0.4.2"
 dependencies = [
  "localmulti-protocol",
  "serde_json",
