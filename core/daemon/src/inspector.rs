@@ -140,12 +140,28 @@ fn detect_engine(dir: &Path) -> String {
         return "Unity".to_string();
     }
 
-    if dir.join("Engine").join("Binaries").is_dir() {
+    if dir.join("Engine").join("Binaries").is_dir()
+        || has_file_in_depth(dir, 3, |name| {
+            let lower = name.to_ascii_lowercase();
+            lower.ends_with("-win64-shipping.exe") || lower.ends_with("-win64-test.exe")
+        })
+    {
         return "Unreal Engine".to_string();
     }
 
     if has_file_matching(dir, |name| name.to_ascii_lowercase().ends_with(".pck")) {
         return "Godot".to_string();
+    }
+
+    if dir.join("bin").join("tier0.dll").is_file()
+        || dir.join("bin").join("x64").join("tier0.dll").is_file()
+        || dir.join("hl2.exe").is_file()
+    {
+        return "Source Engine".to_string();
+    }
+
+    if dir.join("data.win").is_file() {
+        return "GameMaker".to_string();
     }
 
     "Native / Unknown".to_string()
@@ -227,57 +243,89 @@ fn extract_acf_value(content: &str, key: &str) -> Option<String> {
     None
 }
 
-fn detect_networking_stack(dir: &Path) -> Vec<String> {
-    let mut probe_dirs = vec![dir.to_path_buf(), dir.join("Managed"), dir.join("Plugins")];
-
-    if let Ok(entries) = fs::read_dir(dir) {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.is_dir() {
-                let name = path
-                    .file_name()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or("")
-                    .to_ascii_lowercase();
-                if name.ends_with("_data") {
-                    probe_dirs.push(path.join("Managed"));
-                    probe_dirs.push(path.join("Plugins"));
-                    probe_dirs.push(path.join("Plugins").join("x86_64"));
-                }
-            }
-        }
-    }
-
-    let mut file_names = BTreeSet::new();
-    let mut steamworks_sdk_ver: Option<String> = None;
-
-    for probe in probe_dirs {
-        let Ok(entries) = fs::read_dir(&probe) else {
+fn collect_stack_files_recursive(
+    dir: &Path,
+    depth: usize,
+    file_names: &mut BTreeSet<String>,
+    steamworks_sdk_ver: &mut Option<String>,
+) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let Ok(ft) = entry.file_type() else {
             continue;
         };
-        for entry in entries.flatten() {
-            let Ok(ft) = entry.file_type() else {
-                continue;
-            };
-            if !ft.is_file() || ft.is_symlink() {
-                continue;
+        if ft.is_symlink() {
+            continue;
+        }
+        let path = entry.path();
+        if ft.is_dir() {
+            if depth > 0 {
+                collect_stack_files_recursive(&path, depth - 1, file_names, steamworks_sdk_ver);
             }
-            let Some(name) = entry.file_name().to_str().map(|s| s.to_ascii_lowercase()) else {
-                continue;
-            };
-            if name == "steamworks.net.txt" {
-                if let Ok(txt) = fs::read_to_string(entry.path()) {
-                    for line in txt.lines() {
-                        if let Some(ver) = line.strip_prefix("Steamworks SDK Version:") {
-                            let clean = sanitize_text(ver, 16);
-                            if !clean.is_empty() {
-                                steamworks_sdk_ver = Some(clean);
-                            }
+            continue;
+        }
+        if !ft.is_file() {
+            continue;
+        }
+        let Some(name) = entry.file_name().to_str().map(|s| s.to_ascii_lowercase()) else {
+            continue;
+        };
+        if name == "steamworks.net.txt" {
+            if let Ok(txt) = fs::read_to_string(&path) {
+                for line in txt.lines() {
+                    if let Some(ver) = line.strip_prefix("Steamworks SDK Version:") {
+                        let clean = sanitize_text(ver, 16);
+                        if !clean.is_empty() {
+                            *steamworks_sdk_ver = Some(clean);
                         }
                     }
                 }
             }
-            file_names.insert(name);
+        }
+        file_names.insert(name);
+    }
+}
+
+fn detect_networking_stack(dir: &Path) -> Vec<String> {
+    let mut file_names = BTreeSet::new();
+    let mut steamworks_sdk_ver: Option<String> = None;
+
+    // Root directory (depth 1 includes root/bin/ etc. for Native/Godot/Source)
+    collect_stack_files_recursive(dir, 1, &mut file_names, &mut steamworks_sdk_ver);
+
+    // Unreal Engine binaries (Engine/Binaries/ThirdParty/Steamworks/.../Win64 + <Game>/Binaries/Win64)
+    let ue_engine_bin = dir.join("Engine").join("Binaries");
+    if ue_engine_bin.is_dir() {
+        collect_stack_files_recursive(&ue_engine_bin, 5, &mut file_names, &mut steamworks_sdk_ver);
+    }
+
+    if let Ok(entries) = fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if !ft.is_dir() || ft.is_symlink() {
+                continue;
+            }
+            let path = entry.path();
+            let name = entry
+                .file_name()
+                .to_str()
+                .map(|s| s.to_ascii_lowercase())
+                .unwrap_or_default();
+
+            if name.ends_with("_data") {
+                collect_stack_files_recursive(&path, 2, &mut file_names, &mut steamworks_sdk_ver);
+            } else if path.join("Binaries").is_dir() {
+                collect_stack_files_recursive(
+                    &path.join("Binaries"),
+                    3,
+                    &mut file_names,
+                    &mut steamworks_sdk_ver,
+                );
+            }
         }
     }
 
@@ -285,12 +333,30 @@ fn detect_networking_stack(dir: &Path) -> Vec<String> {
     if file_names.contains("steam_api64.dll")
         || file_names.contains("steam_api.dll")
         || file_names.contains("com.rlabrecque.steamworks.net.dll")
+        || file_names
+            .iter()
+            .any(|n| n.starts_with("facepunch.steamworks") && n.ends_with(".dll"))
+        || file_names
+            .iter()
+            .any(|n| n.contains("godotsteam") && n.ends_with(".dll"))
     {
         if let Some(ver) = steamworks_sdk_ver {
             stack.push(format!("Steamworks {ver}"));
         } else {
             stack.push("Steamworks".to_string());
         }
+    }
+    if file_names
+        .iter()
+        .any(|n| n.starts_with("facepunch.steamworks") && n.ends_with(".dll"))
+    {
+        stack.push("Facepunch.Steamworks".to_string());
+    }
+    if file_names
+        .iter()
+        .any(|n| n.contains("godotsteam") && n.ends_with(".dll"))
+    {
+        stack.push("GodotSteam".to_string());
     }
     if file_names
         .iter()
@@ -303,9 +369,18 @@ fn detect_networking_stack(dir: &Path) -> Vec<String> {
     }
     if file_names
         .iter()
+        .any(|n| (n == "enet.dll" || n.starts_with("libenet")) && n.ends_with(".dll"))
+    {
+        stack.push("ENet".to_string());
+    }
+    if file_names
+        .iter()
         .any(|n| n.starts_with("eossdk") && n.ends_with(".dll"))
     {
         stack.push("Epic Online Services".to_string());
+    }
+    if file_names.contains("galaxy64.dll") || file_names.contains("galaxy.dll") {
+        stack.push("GOG Galaxy".to_string());
     }
     if file_names.contains("mirror.dll") {
         stack.push("Mirror".to_string());
@@ -328,14 +403,17 @@ fn detect_networking_stack(dir: &Path) -> Vec<String> {
 
 fn recommend_mode(stack: &[String]) -> String {
     if stack.is_empty() {
-        return "Синглплеер (нужен движковый адаптер)".to_string();
+        return "Синглплеер (требуется движковый мод-адаптер)".to_string();
     }
     let has_steam = stack.iter().any(|s| s.starts_with("Steamworks"));
     let has_purr = stack.iter().any(|s| s == "PurrNet");
+    let has_eos = stack.iter().any(|s| s == "Epic Online Services");
     if has_steam && has_purr {
         "Мультиплеер (Steamworks / PurrNet LAN Bridge)".to_string()
     } else if has_steam {
         "Мультиплеер (Steamworks LAN Bridge)".to_string()
+    } else if has_eos {
+        "Мультиплеер (EOS / LAN Socket Bridge)".to_string()
     } else {
         "Мультиплеер (LAN Socket Bridge)".to_string()
     }
@@ -738,6 +816,30 @@ fn has_dir_matching<F: Fn(&str) -> bool>(dir: &Path, pred: F) -> bool {
     false
 }
 
+fn has_file_in_depth<F: Fn(&str) -> bool + Copy>(dir: &Path, depth: usize, pred: F) -> bool {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if ft.is_symlink() {
+            continue;
+        }
+        if ft.is_file() {
+            if let Some(name) = entry.file_name().to_str() {
+                if pred(name) {
+                    return true;
+                }
+            }
+        } else if ft.is_dir() && depth > 0 && has_file_in_depth(&entry.path(), depth - 1, pred) {
+            return true;
+        }
+    }
+    false
+}
+
 fn has_file_matching<F: Fn(&str) -> bool>(dir: &Path, pred: F) -> bool {
     let Ok(entries) = fs::read_dir(dir) else {
         return false;
@@ -869,6 +971,78 @@ mod tests {
 
         let found = scan_directory_recursive(&root, 3).unwrap();
         assert_eq!(found.len(), 2);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn inspects_unreal_il2cpp_and_godot_multi_engine_layouts() {
+        let root = make_temp_dir("multi_engine");
+
+        // 1. Unreal Engine + Steamworks nested under Engine/Binaries/ThirdParty
+        let ue_dir = root.join("CoopArenaUE");
+        fs::create_dir_all(
+            ue_dir
+                .join("Engine")
+                .join("Binaries")
+                .join("ThirdParty")
+                .join("Steamworks")
+                .join("Steamv157")
+                .join("Win64"),
+        )
+        .unwrap();
+        fs::write(ue_dir.join("CoopArenaUE.exe"), b"MZ").unwrap();
+        fs::write(
+            ue_dir
+                .join("Engine")
+                .join("Binaries")
+                .join("ThirdParty")
+                .join("Steamworks")
+                .join("Steamv157")
+                .join("Win64")
+                .join("steam_api64.dll"),
+            b"dll",
+        )
+        .unwrap();
+        let ue = inspect_game_dir(&ue_dir).unwrap();
+        assert_eq!(ue.engine, "Unreal Engine");
+        assert!(ue.networking_stack.iter().any(|s| s == "Steamworks"));
+
+        // 2. Unity IL2CPP + Facepunch.Steamworks
+        let il_dir = root.join("CrabTest");
+        fs::create_dir_all(il_dir.join("CrabTest_Data").join("Plugins").join("x86_64")).unwrap();
+        fs::write(il_dir.join("CrabTest.exe"), b"MZ").unwrap();
+        fs::write(il_dir.join("UnityPlayer.dll"), b"u").unwrap();
+        fs::write(il_dir.join("GameAssembly.dll"), b"il").unwrap();
+        fs::write(
+            il_dir
+                .join("CrabTest_Data")
+                .join("Plugins")
+                .join("x86_64")
+                .join("Facepunch.Steamworks.Win64.dll"),
+            b"fp",
+        )
+        .unwrap();
+        let il = inspect_game_dir(&il_dir).unwrap();
+        assert_eq!(il.engine, "Unity (IL2CPP)");
+        assert!(il
+            .networking_stack
+            .iter()
+            .any(|s| s == "Facepunch.Steamworks"));
+
+        // 3. Godot + GodotSteam + ENet
+        let gd_dir = root.join("VoxelFoundry");
+        fs::create_dir_all(&gd_dir).unwrap();
+        fs::write(gd_dir.join("VoxelFoundry.exe"), b"MZ").unwrap();
+        fs::write(gd_dir.join("VoxelFoundry.pck"), b"GDPC").unwrap();
+        fs::write(
+            gd_dir.join("godotsteam.windows.template_release.x86_64.dll"),
+            b"gs",
+        )
+        .unwrap();
+        let gd = inspect_game_dir(&gd_dir).unwrap();
+        assert_eq!(gd.engine, "Godot");
+        assert!(gd.networking_stack.iter().any(|s| s == "GodotSteam"));
 
         let _ = fs::remove_dir_all(&root);
     }

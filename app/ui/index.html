@@ -8,17 +8,59 @@
 </head>
 <body>
   <div class="app-shell">
+    <!-- Kinetic Network SVG Backdrop -->
+    <svg class="launcher-bg-net" viewBox="0 0 1120 740" preserveAspectRatio="none" aria-hidden="true">
+      <defs>
+        <radialGradient id="lglowTr" cx="85%" cy="18%" r="44%">
+          <stop offset="0%" stop-color="#3B82F6" stop-opacity="0.16" />
+          <stop offset="100%" stop-color="#3B82F6" stop-opacity="0" />
+        </radialGradient>
+        <radialGradient id="lglowBl" cx="18%" cy="84%" r="42%">
+          <stop offset="0%" stop-color="#3B82F6" stop-opacity="0.11" />
+          <stop offset="100%" stop-color="#3B82F6" stop-opacity="0" />
+        </radialGradient>
+      </defs>
+      <rect width="1120" height="740" fill="url(#lglowTr)" />
+      <rect width="1120" height="740" fill="url(#lglowBl)" />
+      <g class="lnet-lines">
+        <path class="lnet-line" d="M70 635 L255 565 L495 625 L765 510 L985 570 L1075 435" />
+        <path class="lnet-line delay-1" d="M255 565 L355 430 L640 465 L765 510" />
+        <path class="lnet-line" d="M640 465 L865 320 L1025 190" />
+        <path class="lnet-line delay-2" d="M865 320 L985 570" />
+        <path class="lnet-line delay-1" d="M165 215 L370 155 L580 230 L865 320" />
+      </g>
+      <g class="lnet-nodes">
+        <circle cx="255" cy="565" r="3.5" fill="#3B82F6" opacity="0.7" />
+        <circle cx="495" cy="625" r="3" fill="#60A5FA" opacity="0.65" />
+        <circle cx="765" cy="510" r="4" fill="#3B82F6" opacity="0.75" />
+        <circle cx="765" cy="510" r="10" fill="none" stroke="#3B82F6" stroke-opacity="0.35" />
+        <circle cx="985" cy="570" r="3.5" fill="#60A5FA" opacity="0.75" />
+        <circle cx="865" cy="320" r="4" fill="#3B82F6" opacity="0.75" />
+        <circle cx="1025" cy="190" r="3" fill="#60A5FA" opacity="0.7" />
+        <circle cx="1025" cy="190" r="8" fill="none" stroke="#3B82F6" stroke-opacity="0.35" />
+        <circle cx="580" cy="230" r="3" fill="#3B82F6" opacity="0.55" />
+        <circle cx="165" cy="215" r="2.5" fill="#60A5FA" opacity="0.55" />
+      </g>
+    </svg>
+
     <!-- Top Toolbar -->
     <header class="toolbar">
       <div class="toolbar-brand">
-        <button id="backToLibBtn" class="btn btn-secondary btn-sm hidden" type="button">← Библиотека</button>
+        <button id="backToLibBtn" class="btn btn-sm hidden" type="button">← Библиотека</button>
+        <span class="brand-mark" aria-hidden="true">
+          <svg viewBox="0 0 24 24" width="14" height="14">
+            <rect x="4" y="4" width="4" height="16" rx="1" fill="#E6EAF0" />
+            <rect x="4" y="16" width="12" height="4" rx="1" fill="#E6EAF0" />
+            <circle cx="17" cy="7" r="3.5" fill="#3B82F6" />
+          </svg>
+        </span>
         <span class="brand-title">LocalMulti</span>
         <span id="instanceBadge" class="badge badge-muted hidden"></span>
       </div>
 
       <div class="toolbar-controls">
         <label class="field-inline">
-          <span class="field-label">Никнейм</span>
+          <span class="field-label">Ник</span>
           <input id="playerNameInput" type="text" maxlength="32" placeholder="Игрок" />
         </label>
 
@@ -29,11 +71,11 @@
 
         <label class="checkbox-inline" title="Дублировать поиск комнат на 127.0.0.1 для теста в двух окнах на одном ПК">
           <input id="loopbackCheck" type="checkbox" />
-          <span>127.0.0.1 тест</span>
+          <span>127.0.0.1</span>
         </label>
 
-        <button id="scanDirBtn" class="btn btn-primary btn-sm" type="button">+ Сканировать папку</button>
-        <button id="spawnSecondBtn" class="btn btn-secondary btn-sm" type="button">2-е окно</button>
+        <button id="scanDirBtn" class="btn btn-primary btn-sm" type="button">+ Сканировать</button>
+        <button id="spawnSecondBtn" class="btn btn-sm" type="button">2-е окно</button>
 
         <div id="portholePill" class="status-pill" title="Статус Porthole CLI">
           <span class="status-dot"></span>
@@ -44,6 +86,8 @@
           <span class="status-dot"></span>
           <span id="daemonStatusText">Подключение…</span>
         </div>
+
+        <button id="settingsBtn" class="btn btn-sm btn-icon" type="button" title="Настройки темы и профиля">⚙</button>
       </div>
     </header>
 
@@ -305,6 +349,18 @@
         </div>
       </section>
     </main>
+
+    <!-- Status Bar -->
+    <footer class="statusbar">
+      <div class="sb-group">
+        <span class="sb-ok">Zero-Overwrite: активен</span>
+        <span class="mono">UDP Discovery: <span id="statusDiscoveryPort">47820</span></span>
+        <span class="mono">Локальный мост: localmulti_bridge.dll</span>
+      </div>
+      <div class="sb-group">
+        <span id="statusModLib" class="mono">Изолированное хранилище модов готово</span>
+      </div>
+    </footer>
   </div>
 
   <script src="app.js"></script>

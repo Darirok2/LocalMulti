@@ -27,6 +27,9 @@
     portholeStatusText: document.getElementById("portholeStatusText"),
     daemonStatusPill: document.getElementById("daemonStatusPill"),
     daemonStatusText: document.getElementById("daemonStatusText"),
+    settingsBtn: document.getElementById("settingsBtn"),
+    statusDiscoveryPort: document.getElementById("statusDiscoveryPort"),
+    statusModLib: document.getElementById("statusModLib"),
 
     errorBanner: document.getElementById("errorBanner"),
     infoBanner: document.getElementById("infoBanner"),
@@ -652,6 +655,12 @@
     }
     renderPortholePill();
     renderLibraryGrid();
+    if (el.statusDiscoveryPort && state.discoveryPort) {
+      el.statusDiscoveryPort.textContent = String(state.discoveryPort);
+    }
+    if (el.statusModLib && modLibraryDir) {
+      el.statusModLib.textContent = `Библиотека модов: ${modLibraryDir}`;
+    }
     if (currentView === "game") {
       renderGameDetail();
     }
@@ -993,6 +1002,12 @@
     el.clearLogBtn.addEventListener("click", () => {
       el.logOutput.textContent = "";
     });
+
+    if (el.settingsBtn) {
+      el.settingsBtn.addEventListener("click", () => {
+        showInfo("Активна тема Kinetic Pulse (1A Electric Cobalt). Переключение палитр (1B / 1C) будет добавлено в настройках.");
+      });
+    }
 
     await listen("daemon-state", (event) => {
       state = event.payload;

@@ -1,4 +1,5 @@
 use std::ffi::c_void;
+use std::mem::MaybeUninit;
 use std::path::Path;
 use windows_sys::Win32::Foundation::{CloseHandle, FALSE, WAIT_OBJECT_0};
 use windows_sys::Win32::System::Diagnostics::Debug::WriteProcessMemory;
@@ -55,10 +56,11 @@ pub fn launch_game_with_bridge(
     let dll_w = to_utf16_nul(&bridge_dll.to_string_lossy());
     let dll_byte_len = dll_w.len() * std::mem::size_of::<u16>();
 
+    // SAFETY: Win32 process creation + remote LoadLibraryW injection on a suspended child process.
     unsafe {
-        let mut si: STARTUPINFOW = std::mem::zeroed();
+        let mut si = MaybeUninit::<STARTUPINFOW>::zeroed().assume_init();
         si.cb = std::mem::size_of::<STARTUPINFOW>() as u32;
-        let mut pi: PROCESS_INFORMATION = std::mem::zeroed();
+        let mut pi = MaybeUninit::<PROCESS_INFORMATION>::zeroed().assume_init();
 
         let created = CreateProcessW(
             exe_w.as_ptr(),
@@ -85,7 +87,13 @@ pub fn launch_game_with_bridge(
             return Err(err);
         }
 
-        ResumeThread(pi.hThread);
+        if ResumeThread(pi.hThread) == u32::MAX {
+            let _ = TerminateProcess(pi.hProcess, 1);
+            let _ = CloseHandle(pi.hThread);
+            let _ = CloseHandle(pi.hProcess);
+            return Err("Не удалось возобновить главный поток игры (ResumeThread)".to_string());
+        }
+
         let pid = pi.dwProcessId;
         let _ = CloseHandle(pi.hThread);
         let _ = CloseHandle(pi.hProcess);

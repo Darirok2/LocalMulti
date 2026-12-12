@@ -86,21 +86,26 @@
         <div class="feature-row">
           <div class="feature-card">
             <span class="feature-title">Zero-Overwrite</span>
-            <span class="feature-desc">Папка игры и моды остаются нетронутыми</span>
+            <span class="feature-desc">Файлы игры и сторонние моды никогда не перезаписываются</span>
           </div>
           <div class="feature-card">
-            <span class="feature-title">Автопоиск в LAN</span>
-            <span class="feature-desc">Wi-Fi, Radmin VPN и туннель Porthole</span>
+            <span class="feature-title">Поиск в LAN и Porthole</span>
+            <span class="feature-desc">Wi-Fi, Radmin VPN, тест на 127.0.0.1 и код доступа Porthole</span>
           </div>
           <div class="feature-card">
-            <span class="feature-title">SHA-256 Моды</span>
-            <span class="feature-desc">Проверка и P2P-докачка от хоста</span>
+            <span class="feature-title">Сверка модов SHA-256</span>
+            <span class="feature-desc">Проверка хэшей и докачка недостающих файлов от хоста</span>
           </div>
+        </div>
+
+        <div class="meta-strip">
+          <span>Установка в профиль пользователя без прав администратора</span>
+          <span class="mono">LMPAK1 · ~24 МБ</span>
         </div>
 
         <div class="footer-actions">
           <button id="customSetupBtn" class="btn btn-secondary" type="button">Настроить путь…</button>
-          <button id="quickInstallBtn" class="btn btn-primary btn-glow" type="button">Быстрая установка</button>
+          <button id="quickInstallBtn" class="btn btn-primary" type="button">Быстрая установка</button>
         </div>
       </section>
 
@@ -140,7 +145,7 @@
 
         <div class="footer-actions">
           <button id="backToStep1Btn" class="btn btn-secondary" type="button">← Назад</button>
-          <button id="startInstallBtn" class="btn btn-primary btn-glow" type="button">Установить</button>
+          <button id="startInstallBtn" class="btn btn-primary" type="button">Установить</button>
         </div>
       </section>
 
@@ -180,13 +185,18 @@
               <path d="M15 27 L23 35 L37 19" class="success-check" />
             </svg>
           </div>
-          <h2>LocalMulti установлен!</h2>
-          <p id="finishedPathText" class="subtitle mono"></p>
+          <h2>LocalMulti установлен и готов к работе</h2>
+          <p id="finishedPathText" class="subtitle mono path-pill"></p>
+          <div class="done-pills">
+            <span class="dpill mono">LocalMulti.exe · OK</span>
+            <span class="dpill mono">localmulti-daemon.exe · OK</span>
+            <span class="dpill mono">localmulti_bridge.dll · OK</span>
+          </div>
         </div>
 
         <div class="footer-actions center-actions">
           <button id="finishCloseBtn" class="btn btn-secondary" type="button">Готово</button>
-          <button id="launchAppBtn" class="btn btn-success btn-glow" type="button">Запустить LocalMulti</button>
+          <button id="launchAppBtn" class="btn btn-success" type="button">Запустить LocalMulti</button>
         </div>
       </section>
     </main>

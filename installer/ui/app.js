@@ -65,8 +65,8 @@
     });
     el.stepDots.forEach((dot) => {
       const n = Number.parseInt(dot.getAttribute("data-step-dot"), 10);
-      dot.classList.toggle("active", n === stepNum);
-      dot.classList.toggle("done", n < stepNum);
+      dot.classList.toggle("active", n === stepNum && stepNum < 4);
+      dot.classList.toggle("done", n < stepNum || stepNum === 4);
     });
   }
 
