@@ -74,7 +74,6 @@
           <span>127.0.0.1</span>
         </label>
 
-        <button id="scanDirBtn" class="btn btn-primary btn-sm" type="button">+ Сканировать</button>
         <button id="spawnSecondBtn" class="btn btn-sm" type="button">2-е окно</button>
 
         <div id="portholePill" class="status-pill" title="Статус Porthole CLI">
@@ -103,16 +102,20 @@
         </div>
         <div class="library-actions">
           <input id="librarySearchInput" type="text" placeholder="Поиск игры…" />
-          <button id="addSingleGameBtn" class="btn btn-secondary btn-sm" type="button">+ Добавить одну игру</button>
-          <button id="libraryScanBtn" class="btn btn-primary btn-sm" type="button">Сканировать папку с играми</button>
+          <button id="autoDiscoverBtn" class="btn btn-primary btn-sm" type="button">Найти из магазинов</button>
+          <button id="libraryScanBtn" class="btn btn-secondary btn-sm" type="button">+ Папка с играми</button>
+          <button id="addSingleGameBtn" class="btn btn-secondary btn-sm" type="button">+ Одна игра</button>
         </div>
       </div>
 
       <div id="gamesGrid" class="games-grid"></div>
       <div id="emptyLibraryHint" class="empty-library hidden">
         <p class="empty-title">Игры ещё не добавлены</p>
-        <p class="muted">Укажите папку с игрой (например, Love Locks) или целую библиотеку (например, steamapps\common) — поиск рекурсивный.</p>
-        <button id="emptyScanBtn" class="btn btn-primary" type="button">Выбрать папку для сканирования</button>
+        <p class="muted">Можно автоматически найти игры из Steam / Epic / GOG / Xbox или указать папку вручную — поиск рекурсивный.</p>
+        <div class="btn-row">
+          <button id="emptyAutoDiscoverBtn" class="btn btn-primary" type="button">Найти игры из магазинов</button>
+          <button id="emptyScanBtn" class="btn btn-secondary" type="button">Выбрать папку вручную</button>
+        </div>
       </div>
     </main>
 
@@ -137,9 +140,13 @@
           </div>
 
           <div class="hero-launch-box">
-            <label class="checkbox-inline bridge-toggle" title="Запуск с инъекцией localmulti_bridge.dll в память (папка игры не изменяется)">
-              <input id="useBridgeCheck" type="checkbox" checked />
-              <span>Запуск с LAN-мостом (Zero-Overwrite)</span>
+            <label class="field-inline launch-mode-row" title="Через Steam (steam://) для игр со Steam-лобби, или с LAN-мостом (Zero-Overwrite)">
+              <span class="field-label">Запуск</span>
+              <select id="launchModeSelect">
+                <option value="steam">Через Steam (steam://)</option>
+                <option value="bridge">С LAN-мостом (Zero-Overwrite)</option>
+                <option value="direct">Напрямую (EXE)</option>
+              </select>
             </label>
             <div class="hero-buttons">
               <button id="launchGameBtn" class="btn btn-success" type="button">Запустить игру</button>
@@ -335,6 +342,7 @@
             </div>
             <div class="btn-row" style="margin-top: 10px;">
               <button id="openSteamBridgeBtn" class="btn btn-secondary btn-sm" type="button">Открыть папку Steam-моста</button>
+              <button id="openPortholeGuiBtn" class="btn btn-secondary btn-sm" type="button">Открыть Porthole</button>
               <button id="pickPortholeBtn" class="btn btn-secondary btn-sm" type="button">Указать porthole.exe</button>
             </div>
           </div>

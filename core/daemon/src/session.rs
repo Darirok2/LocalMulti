@@ -1,5 +1,6 @@
 use crate::inspector::{
-    hex_encode, inspect_game_dir_with_library, make_game_id, scan_directory_recursive,
+    discover_store_game_dirs, hex_encode, inspect_game_dir_with_library, make_game_id,
+    scan_directory_recursive,
 };
 use crate::mod_sync::{
     build_host_allowlist, game_mod_library_dir, import_mod_file, sync_missing_mods, ModSyncServer,
@@ -21,9 +22,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const BEACON_INTERVAL: Duration = Duration::from_millis(1500);
 const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(2);
-const ROOM_TTL: Duration = Duration::from_secs(6);
-const PEER_TIMEOUT: Duration = Duration::from_secs(10);
-const JOIN_TIMEOUT: Duration = Duration::from_secs(5);
+const ROOM_TTL: Duration = Duration::from_secs(12);
+const PEER_TIMEOUT: Duration = Duration::from_secs(25);
+const JOIN_TIMEOUT: Duration = Duration::from_secs(6);
 
 #[derive(Debug, Clone)]
 struct RemotePeer {
@@ -141,7 +142,8 @@ impl SessionManager {
         let player_name =
             validate_player_name(&cfg.player_name).unwrap_or_else(|_| "Игрок".to_string());
 
-        Ok(Self {
+        #[cfg_attr(test, allow(unused_mut))]
+        let mut mgr = Self {
             storage,
             transport,
             peer_id,
@@ -157,7 +159,15 @@ impl SessionManager {
                 error_message: None,
             },
             dirty: false,
-        })
+        };
+
+        #[cfg(not(test))]
+        if cfg.game_dirs.is_empty() {
+            let _ = mgr.auto_discover_store_games();
+            mgr.dirty = false;
+        }
+
+        Ok(mgr)
     }
 
     pub fn local_session_port(&self) -> u16 {
@@ -327,6 +337,34 @@ impl SessionManager {
 
     pub fn scan_directory(&mut self, root_dir: &str, max_depth: u8) -> Result<usize, String> {
         let found = scan_directory_recursive(Path::new(root_dir), max_depth)?;
+        let mut added_count = 0usize;
+        for dir in found {
+            let candidate_id = fs_safe_game_id(&dir);
+            let lib_dir = candidate_id
+                .as_deref()
+                .and_then(|id| game_mod_library_dir(self.storage.data_dir(), id).ok());
+            if let Ok(inspection) = inspect_game_dir_with_library(&dir, lib_dir.as_deref()) {
+                let id = make_game_id(Path::new(&inspection.game_dir));
+                let profile = GameProfile {
+                    id: id.clone(),
+                    inspection,
+                };
+                if let Some(existing) = self.games.iter_mut().find(|g| g.id == id) {
+                    *existing = profile;
+                } else {
+                    self.games.push(profile);
+                    added_count += 1;
+                }
+            }
+        }
+        self.save_config()?;
+        self.recompute_room_mod_diffs();
+        self.dirty = true;
+        Ok(added_count)
+    }
+
+    pub fn auto_discover_store_games(&mut self) -> Result<usize, String> {
+        let found = discover_store_game_dirs();
         let mut added_count = 0usize;
         for dir in found {
             let candidate_id = fs_safe_game_id(&dir);
@@ -913,9 +951,20 @@ impl SessionManager {
                     ..
                 } => {
                     if *active_room == room_id {
+                        let mut matched = false;
                         if let Some(p) = remote_peers.iter_mut().find(|p| p.info.peer_id == peer_id)
                         {
                             p.last_seen = now;
+                            p.sock_addr = from;
+                            p.info.addr = from.to_string();
+                            matched = true;
+                        }
+                        if matched {
+                            let reply = LanPacket::Heartbeat {
+                                room_id: active_room.clone(),
+                                peer_id: self.peer_id.clone(),
+                            };
+                            let _ = self.transport.send_packet(from, &reply);
                         }
                     }
                 }
@@ -1209,6 +1258,31 @@ mod tests {
             vec!["HostOnly.dll"]
         );
         assert_eq!(mgr_a.snapshot().session.peers.len(), 2);
+
+        // Verify bidirectional heartbeat: client sends Heartbeat and host refreshes + replies
+        if let ActiveSession::Joined {
+            last_heartbeat_sent,
+            last_host_seen,
+            ..
+        } = &mut mgr_b.active
+        {
+            *last_heartbeat_sent = Instant::now() - Duration::from_secs(5);
+            *last_host_seen = Instant::now() - Duration::from_secs(5);
+        }
+        let stale_before = match &mgr_b.active {
+            ActiveSession::Joined { last_host_seen, .. } => *last_host_seen,
+            _ => panic!("expected joined session"),
+        };
+        for _ in 0..15 {
+            mgr_b.tick();
+            mgr_a.tick();
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let refreshed_after = match &mgr_b.active {
+            ActiveSession::Joined { last_host_seen, .. } => *last_host_seen,
+            _ => panic!("expected joined session"),
+        };
+        assert!(refreshed_after > stale_before);
 
         mgr_b.leave_room();
         for _ in 0..10 {

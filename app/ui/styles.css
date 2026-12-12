@@ -665,6 +665,18 @@ select:focus {
   gap: 10px;
 }
 
+.launch-mode-row {
+  background: rgba(19, 24, 34, 0.90);
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  padding: 4px 8px;
+}
+
+.launch-mode-row select {
+  height: 26px;
+  font-size: 12px;
+}
+
 .hero-buttons {
   display: flex;
   gap: 8px;

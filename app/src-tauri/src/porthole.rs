@@ -1,4 +1,6 @@
 use serde::Serialize;
+use serde_json::Value;
+use std::fs;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -11,6 +13,7 @@ use std::os::windows::process::CommandExt;
 
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+const PORTHOLE_STEAM_APP_ID: &str = "4963920";
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -66,6 +69,33 @@ impl PortholeManager {
         }
     }
 
+    pub fn open_gui(&self) -> Result<(), String> {
+        let exe = self.find_porthole_exe().ok_or_else(|| {
+            "porthole.exe не найден. Установите Porthole в Steam или укажите путь вручную."
+                .to_string()
+        })?;
+
+        let lower = exe.to_string_lossy().to_ascii_lowercase();
+        if lower.contains(r"\steamapps\common\porthole\") {
+            #[cfg(windows)]
+            {
+                let explorer = std::env::var("SystemRoot")
+                    .map(|r| format!(r"{r}\explorer.exe"))
+                    .unwrap_or_else(|_| r"C:\Windows\explorer.exe".to_string());
+                Command::new(explorer)
+                    .arg(format!("steam://rungameid/{PORTHOLE_STEAM_APP_ID}"))
+                    .spawn()
+                    .map_err(|e| format!("Не удалось открыть Porthole через Steam: {e}"))?;
+                return Ok(());
+            }
+        }
+
+        Command::new(&exe)
+            .spawn()
+            .map_err(|e| format!("Не удалось запустить Porthole GUI: {e}"))?;
+        Ok(())
+    }
+
     pub fn expose_udp(&self, port: u16) -> Result<PortholeStatus, String> {
         if port < 1024 {
             return Err("Некорректный порт для Porthole".to_string());
@@ -76,12 +106,21 @@ impl PortholeManager {
 
         self.stop();
 
+        let cfg_path = ensure_isolated_config_file()?;
         let target = format!("udp/127.0.0.1:{port}");
         let mut cmd = Command::new(&exe);
-        cmd.args(["expose", &target])
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
+        cmd.args([
+            "--json",
+            "--config",
+            &cfg_path.to_string_lossy(),
+            "expose",
+            "--visibility",
+            "friends",
+            &target,
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
         #[cfg(windows)]
         cmd.creation_flags(CREATE_NO_WINDOW);
 
@@ -91,7 +130,14 @@ impl PortholeManager {
 
         let stdout = child.stdout.take();
         let stderr = child.stderr.take();
-        let code = wait_for_share_code(stdout, stderr)?;
+        let code = match wait_for_share_code(stdout, stderr) {
+            Ok(code) => code,
+            Err(err) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(err);
+            }
+        };
 
         *self.active_child.lock().unwrap() = Some(child);
         *self.active_mode.lock().unwrap() = Some("expose".to_string());
@@ -109,11 +155,19 @@ impl PortholeManager {
 
         self.stop();
 
+        let cfg_path = ensure_isolated_config_file()?;
         let mut cmd = Command::new(&exe);
-        cmd.args(["connect", &valid_code])
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
+        cmd.args([
+            "--json",
+            "--config",
+            &cfg_path.to_string_lossy(),
+            "connect",
+            "--auto-approve",
+            &valid_code,
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
         #[cfg(windows)]
         cmd.creation_flags(CREATE_NO_WINDOW);
 
@@ -123,7 +177,14 @@ impl PortholeManager {
 
         let stdout = child.stdout.take();
         let stderr = child.stderr.take();
-        let endpoint = wait_for_local_endpoint(stdout, stderr)?;
+        let endpoint = match wait_for_local_endpoint(stdout, stderr) {
+            Ok(ep) => ep,
+            Err(err) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(err);
+            }
+        };
 
         *self.active_child.lock().unwrap() = Some(child);
         *self.active_mode.lock().unwrap() = Some("connect".to_string());
@@ -159,6 +220,17 @@ impl PortholeManager {
             }
         }
 
+        for lib_root in discover_steam_library_roots() {
+            let steam_porthole = lib_root
+                .join("steamapps")
+                .join("common")
+                .join("porthole")
+                .join("porthole.exe");
+            if steam_porthole.is_file() {
+                return Some(steam_porthole);
+            }
+        }
+
         if let Ok(local_app) = std::env::var("LOCALAPPDATA") {
             let c1 = Path::new(&local_app)
                 .join("Programs")
@@ -174,6 +246,8 @@ impl PortholeManager {
         }
 
         for fixed in [
+            r"C:\Program Files (x86)\Steam\steamapps\common\porthole\porthole.exe",
+            r"C:\Program Files\Steam\steamapps\common\porthole\porthole.exe",
             r"C:\Program Files\Porthole\porthole.exe",
             r"C:\Program Files (x86)\Porthole\porthole.exe",
         ] {
@@ -193,10 +267,86 @@ impl Drop for PortholeManager {
     }
 }
 
+fn ensure_isolated_config_file() -> Result<PathBuf, String> {
+    let base = if let Ok(local_app_data) = std::env::var("LOCALAPPDATA") {
+        if !local_app_data.trim().is_empty() {
+            PathBuf::from(local_app_data).join("LocalMulti")
+        } else {
+            PathBuf::from("data")
+        }
+    } else {
+        PathBuf::from("data")
+    };
+    fs::create_dir_all(&base)
+        .map_err(|e| format!("Не удалось создать папку конфигурации Porthole: {e}"))?;
+    let cfg = base.join("porthole_cli.toml");
+    if !cfg.exists() {
+        fs::write(&cfg, "").map_err(|e| format!("Не удалось подготовить конфиг Porthole: {e}"))?;
+    }
+    Ok(cfg)
+}
+
+fn discover_steam_library_roots() -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    #[cfg(windows)]
+    {
+        if let Ok(out) = Command::new("reg")
+            .args(["query", r"HKCU\Software\Valve\Steam", "/v", "SteamPath"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+        {
+            if out.status.success() {
+                let text = String::from_utf8_lossy(&out.stdout);
+                for line in text.lines() {
+                    if let Some(idx) = line.find("REG_SZ") {
+                        let raw = line[idx + 6..].trim().replace('/', r"\");
+                        if !raw.is_empty() {
+                            roots.push(PathBuf::from(raw));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for def in [
+        r"C:\Program Files (x86)\Steam",
+        r"C:\Program Files\Steam",
+        r"D:\Steam",
+    ] {
+        let p = PathBuf::from(def);
+        if p.is_dir() && !roots.contains(&p) {
+            roots.push(p);
+        }
+    }
+
+    let mut all_libs = roots.clone();
+    for root in roots {
+        let vdf_path = root.join("steamapps").join("libraryfolders.vdf");
+        if let Ok(vdf) = fs::read_to_string(&vdf_path) {
+            for line in vdf.lines() {
+                let trimmed = line.trim();
+                if trimmed.to_ascii_lowercase().starts_with("\"path\"") {
+                    let parts: Vec<&str> = trimmed.split('"').collect();
+                    if parts.len() >= 4 {
+                        let p = PathBuf::from(parts[3].replace(r"\\", r"\"));
+                        if !all_libs.contains(&p) {
+                            all_libs.push(p);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    all_libs
+}
+
 pub fn validate_share_code(code: &str) -> Result<String, String> {
     let trimmed = code.trim();
     if trimmed.len() < 4 || trimmed.len() > 128 {
         return Err("SHARE_CODE Porthole должен быть длиной от 4 до 128 символов".to_string());
+    }
+    if trimmed.starts_with('-') {
+        return Err("SHARE_CODE не может начинаться с '-'".to_string());
     }
     if !trimmed
         .chars()
@@ -208,8 +358,35 @@ pub fn validate_share_code(code: &str) -> Result<String, String> {
 }
 
 pub fn parse_share_code_from_line(line: &str) -> Option<String> {
+    let trimmed = line.trim();
+    if trimmed.starts_with('{') {
+        if let Ok(v) = serde_json::from_str::<Value>(trimmed) {
+            let ev = v.get("event").and_then(|x| x.as_str()).unwrap_or("");
+            if matches!(ev, "static_code" | "temp_code" | "share_code") {
+                if let Some(code) = v
+                    .get("code")
+                    .or_else(|| v.get("share_code"))
+                    .and_then(|x| x.as_str())
+                {
+                    if validate_share_code(code).is_ok() {
+                        return Some(code.trim().to_string());
+                    }
+                }
+            }
+            if let Some(code) = v.get("share_code").and_then(|x| x.as_str()) {
+                if validate_share_code(code).is_ok() {
+                    return Some(code.trim().to_string());
+                }
+            }
+            return None;
+        }
+    }
+
     for token in line.split(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ',' | ';')) {
         let cleaned = token.trim();
+        if cleaned.starts_with('-') {
+            continue;
+        }
         if cleaned.len() >= 6
             && cleaned.len() <= 128
             && cleaned
@@ -226,7 +403,39 @@ pub fn parse_share_code_from_line(line: &str) -> Option<String> {
     None
 }
 
+fn find_loopback_endpoint_in_value(val: &Value) -> Option<String> {
+    match val {
+        Value::String(s) => parse_local_endpoint_from_line(s),
+        Value::Object(map) => {
+            for key in ["local_endpoint", "local_addr", "endpoint", "bind", "addr"] {
+                if let Some(v) = map.get(key) {
+                    if let Some(hit) = find_loopback_endpoint_in_value(v) {
+                        return Some(hit);
+                    }
+                }
+            }
+            for key in ["local_port", "bind_port", "port"] {
+                if let Some(p) = map.get(key).and_then(|x| x.as_u64()) {
+                    if (1024..=65535).contains(&p) {
+                        return Some(format!("127.0.0.1:{p}"));
+                    }
+                }
+            }
+            None
+        }
+        Value::Array(arr) => arr.iter().find_map(find_loopback_endpoint_in_value),
+        _ => None,
+    }
+}
+
 pub fn parse_local_endpoint_from_line(line: &str) -> Option<String> {
+    let trimmed = line.trim();
+    if trimmed.starts_with('{') {
+        if let Ok(v) = serde_json::from_str::<Value>(trimmed) {
+            return find_loopback_endpoint_in_value(&v);
+        }
+    }
+
     for token in line.split_whitespace() {
         let cleaned = token.trim_matches(|c: char| matches!(c, '"' | '\'' | ',' | ';'));
         let candidate = cleaned.strip_prefix("udp/").unwrap_or(cleaned);
@@ -268,14 +477,15 @@ fn wait_for_share_code(
     spawn_pipe_collector(stdout, tx.clone());
     spawn_pipe_collector(stderr, tx);
 
-    let deadline = std::time::Instant::now() + Duration::from_secs(8);
+    let deadline = std::time::Instant::now() + Duration::from_secs(12);
     let mut last_lines = Vec::new();
     while std::time::Instant::now() < deadline {
         if let Ok(line) = rx.recv_timeout(Duration::from_millis(200)) {
             if let Some(code) = parse_share_code_from_line(&line) {
                 return Ok(code);
             }
-            if !line.is_empty() {
+            if !line.is_empty() && !line.starts_with("{\"event\":\"tick\"") && last_lines.len() < 5
+            {
                 last_lines.push(line);
             }
         }
@@ -294,14 +504,15 @@ fn wait_for_local_endpoint(
     spawn_pipe_collector(stdout, tx.clone());
     spawn_pipe_collector(stderr, tx);
 
-    let deadline = std::time::Instant::now() + Duration::from_secs(8);
+    let deadline = std::time::Instant::now() + Duration::from_secs(12);
     let mut last_lines = Vec::new();
     while std::time::Instant::now() < deadline {
         if let Ok(line) = rx.recv_timeout(Duration::from_millis(200)) {
             if let Some(ep) = parse_local_endpoint_from_line(&line) {
                 return Ok(ep);
             }
-            if !line.is_empty() {
+            if !line.is_empty() && !line.starts_with("{\"event\":\"tick\"") && last_lines.len() < 5
+            {
                 last_lines.push(line);
             }
         }
@@ -319,6 +530,8 @@ mod tests {
     #[test]
     fn validates_share_codes_strictly() {
         assert_eq!(validate_share_code("ab12-cd34").unwrap(), "ab12-cd34");
+        assert_eq!(validate_share_code("5AS38BH").unwrap(), "5AS38BH");
+        assert!(validate_share_code("--config").is_err());
         assert!(validate_share_code("abc").is_err());
         assert!(validate_share_code("bad code; rm -rf").is_err());
         assert!(validate_share_code("bad&cmd").is_err());
@@ -327,8 +540,26 @@ mod tests {
     #[test]
     fn parses_porthole_cli_output() {
         assert_eq!(
+            parse_share_code_from_line(r#"{"code":"5AS38BH","event":"static_code"}"#),
+            Some("5AS38BH".to_string())
+        );
+        assert_eq!(
+            parse_share_code_from_line(r#"{"event":"steam_id","steam_id":"76561198000000000"}"#),
+            None
+        );
+        assert_eq!(
+            parse_share_code_from_line("Usage: porthole.exe --config <FILE>"),
+            None
+        );
+        assert_eq!(
             parse_share_code_from_line("Share code: porthole_91ab-cd22"),
             Some("porthole_91ab-cd22".to_string())
+        );
+        assert_eq!(
+            parse_local_endpoint_from_line(
+                r#"{"event":"listening","local_addr":"udp/127.0.0.1:51234"}"#
+            ),
+            Some("127.0.0.1:51234".to_string())
         );
         assert_eq!(
             parse_local_endpoint_from_line("Tunnel listening on udp/127.0.0.1:51234 -> peer"),

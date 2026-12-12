@@ -314,6 +314,20 @@ fn scan_directory(
 }
 
 #[tauri::command]
+fn auto_discover_store_games(app: State<'_, AppState>) -> Result<ScanResponse, String> {
+    let payload = app
+        .daemon
+        .send_command(IpcCommand::AutoDiscoverStoreGames)?;
+    match payload {
+        Some(IpcPayload::ScanResult { added_count, state }) => Ok(ScanResponse {
+            added_count,
+            state: *state,
+        }),
+        _ => Err("Неожиданный ответ автопоиска игр из магазинов".to_string()),
+    }
+}
+
+#[tauri::command]
 fn import_mod(
     app: State<'_, AppState>,
     game_id: String,
@@ -456,10 +470,16 @@ fn porthole_stop(app: State<'_, AppState>) -> PortholeStatus {
 }
 
 #[tauri::command]
+fn open_porthole_gui(app: State<'_, AppState>) -> Result<(), String> {
+    app.porthole.open_gui()
+}
+
+#[tauri::command]
 fn launch_game(
     app: State<'_, AppState>,
     game_id: String,
     use_bridge: Option<bool>,
+    launch_mode: Option<String>,
 ) -> Result<(), String> {
     let state = expect_state(app.daemon.send_command(IpcCommand::GetState)?)?;
     let game = state
@@ -467,6 +487,38 @@ fn launch_game(
         .iter()
         .find(|g| g.id == game_id)
         .ok_or_else(|| "Выбранная игра не найдена".to_string())?;
+
+    let mode = launch_mode.unwrap_or_else(|| {
+        if use_bridge.unwrap_or(false) {
+            "bridge".to_string()
+        } else {
+            "direct".to_string()
+        }
+    });
+
+    if mode == "steam" {
+        let app_id = game.inspection.steam_app_id.as_deref().ok_or_else(|| {
+            "У этой игры не определён Steam AppID для запуска через steam://".to_string()
+        })?;
+        if app_id.is_empty() || !app_id.chars().all(|c| c.is_ascii_digit()) {
+            return Err("Некорректный Steam AppID".to_string());
+        }
+        #[cfg(windows)]
+        {
+            let explorer = std::env::var("SystemRoot")
+                .map(|r| format!(r"{r}\explorer.exe"))
+                .unwrap_or_else(|_| r"C:\Windows\explorer.exe".to_string());
+            Command::new(explorer)
+                .arg(format!("steam://rungameid/{app_id}"))
+                .spawn()
+                .map_err(|e| format!("Не удалось запустить игру через Steam: {e}"))?;
+            return Ok(());
+        }
+        #[cfg(not(windows))]
+        {
+            return Err("Запуск через steam:// поддерживается только на Windows".to_string());
+        }
+    }
 
     let exe_path = Path::new(&game.inspection.executable_path);
     if !exe_path.is_file() {
@@ -494,7 +546,7 @@ fn launch_game(
         extra_env.push(("SteamAppId".to_string(), app_id.clone()));
     }
 
-    if use_bridge.unwrap_or(false) {
+    if mode == "bridge" {
         if game.inspection.has_anti_cheat {
             return Err(
                 "Обнаружен системный античит — запуск с LAN-мостом в память заблокирован"
@@ -600,6 +652,7 @@ pub fn run() {
             inspect_game,
             add_game,
             scan_directory,
+            auto_discover_store_games,
             import_mod,
             sync_mods_from_host,
             get_mod_library_dir,
@@ -614,6 +667,7 @@ pub fn run() {
             porthole_expose,
             porthole_connect,
             porthole_stop,
+            open_porthole_gui,
             launch_game,
             spawn_second_instance
         ])

@@ -582,6 +582,12 @@ pub fn find_steam_artwork(game_dir: &Path, steam_app_id: Option<&str>) -> GameAr
             cache_roots.push(p);
         }
     }
+    if let Some(steam_path) = resolve_steam_path() {
+        let reg_cache = steam_path.join("appcache").join("librarycache");
+        if reg_cache.is_dir() && !cache_roots.contains(&reg_cache) {
+            cache_roots.push(reg_cache);
+        }
+    }
 
     let mut artwork = GameArtwork::default();
     for cache_root in cache_roots {
@@ -660,6 +666,228 @@ fn scan_artwork_dir(dir: &Path, depth: u8, artwork: &mut GameArtwork) {
             }
         }
     }
+}
+
+const SKIP_STEAM_TOOL_APPIDS: &[&str] = &[
+    "228980",  // Steamworks Common Redistributables
+    "1905180", // OBS Studio
+    "365670",  // Blender
+    "629520",  // Soundpad
+    "4963920", // Porthole
+    "431960",  // Wallpaper Engine
+    "1070560", // Steam Linux Runtime
+    "1391110", // Steam Linux Runtime - Soldier
+    "1628350", // Steam Linux Runtime - Sniper
+];
+
+/// Resolves the Steam installation root read-only via Windows Registry (`HKCU\Software\Valve\Steam`)
+/// or standard Program Files fallbacks.
+pub fn resolve_steam_path() -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        if let Ok(out) = std::process::Command::new("reg")
+            .args(["query", r"HKCU\Software\Valve\Steam", "/v", "SteamPath"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+        {
+            if out.status.success() {
+                let text = String::from_utf8_lossy(&out.stdout);
+                for line in text.lines() {
+                    if let Some(idx) = line.find("REG_SZ") {
+                        let raw = line[idx + 6..].trim().replace('/', r"\");
+                        if !raw.is_empty() {
+                            let p = PathBuf::from(raw);
+                            if p.is_dir() {
+                                return Some(p);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    for candidate in [
+        r"C:\Program Files (x86)\Steam",
+        r"C:\Program Files\Steam",
+        r"D:\Steam",
+    ] {
+        let p = PathBuf::from(candidate);
+        if p.is_dir() {
+            return Some(p);
+        }
+    }
+    None
+}
+
+fn parse_steam_library_paths_from_vdf(vdf_content: &str) -> Vec<PathBuf> {
+    let mut libs = Vec::new();
+    for line in vdf_content.lines() {
+        if let Some(raw) = extract_acf_value(line, "path") {
+            let unescaped = raw.replace(r"\\", r"\");
+            let p = PathBuf::from(unescaped);
+            if !libs.contains(&p) {
+                libs.push(p);
+            }
+        }
+    }
+    libs
+}
+
+fn collect_steam_games_from_library(lib_root: &Path, out: &mut Vec<PathBuf>) {
+    let steamapps = lib_root.join("steamapps");
+    let Ok(entries) = fs::read_dir(&steamapps) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if !ft.is_file() || ft.is_symlink() {
+            continue;
+        }
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        let lower = name.to_ascii_lowercase();
+        if !lower.starts_with("appmanifest_") || !lower.ends_with(".acf") {
+            continue;
+        }
+        if entry.metadata().map(|m| m.len()).unwrap_or(0) > MAX_ACF_FILE_BYTES {
+            continue;
+        }
+        let Ok(content) = fs::read_to_string(&path) else {
+            continue;
+        };
+        if let Some(appid) = extract_acf_value(&content, "appid") {
+            if SKIP_STEAM_TOOL_APPIDS.contains(&appid.as_str()) {
+                continue;
+            }
+        }
+        let Some(installdir) = extract_acf_value(&content, "installdir") else {
+            continue;
+        };
+        let game_dir = steamapps.join("common").join(&installdir);
+        if game_dir.is_dir() && find_executable(&game_dir, &installdir).is_some() {
+            out.push(game_dir);
+        }
+    }
+}
+
+fn parse_epic_item_install_dir(json_text: &str) -> Option<PathBuf> {
+    let v: serde_json::Value = serde_json::from_str(json_text).ok()?;
+    let display = v
+        .get("DisplayName")
+        .and_then(|x| x.as_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let loc = v.get("InstallLocation").and_then(|x| x.as_str())?;
+    let loc_lower = loc.to_ascii_lowercase();
+    if display.contains("unreal engine")
+        || display.contains("ue plugin")
+        || loc_lower.contains(r"\ue_")
+    {
+        return None;
+    }
+    Some(PathBuf::from(loc))
+}
+
+/// Discovers installed games across Steam, Epic Games, GOG Galaxy, and Xbox libraries strictly read-only.
+pub fn discover_store_game_dirs() -> Vec<PathBuf> {
+    let mut raw_dirs = Vec::new();
+
+    // 1. Steam libraries
+    if let Some(steam_root) = resolve_steam_path() {
+        let mut libs = vec![steam_root.clone()];
+        let vdf_path = steam_root.join("steamapps").join("libraryfolders.vdf");
+        if let Ok(vdf) = fs::read_to_string(&vdf_path) {
+            for p in parse_steam_library_paths_from_vdf(&vdf) {
+                if !libs.contains(&p) {
+                    libs.push(p);
+                }
+            }
+        }
+        for lib in libs {
+            if raw_dirs.len() >= MAX_SCAN_GAMES {
+                break;
+            }
+            collect_steam_games_from_library(&lib, &mut raw_dirs);
+        }
+    }
+
+    // 2. Epic Games manifests
+    let epic_manifests = Path::new(r"C:\ProgramData\Epic\EpicGamesLauncher\Data\Manifests");
+    if let Ok(entries) = fs::read_dir(epic_manifests) {
+        for entry in entries.flatten() {
+            if raw_dirs.len() >= MAX_SCAN_GAMES {
+                break;
+            }
+            let path = entry.path();
+            if path
+                .extension()
+                .and_then(|s| s.to_str())
+                .map(|s| s.eq_ignore_ascii_case("item"))
+                != Some(true)
+            {
+                continue;
+            }
+            if let Ok(raw) = fs::read_to_string(&path) {
+                if let Some(game_dir) = parse_epic_item_install_dir(&raw) {
+                    let folder = game_dir.file_name().and_then(|s| s.to_str()).unwrap_or("");
+                    if game_dir.is_dir() && find_executable(&game_dir, folder).is_some() {
+                        raw_dirs.push(game_dir);
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. GOG / Xbox / common store folders (depth 1, only folders with an .exe)
+    for root_str in [
+        r"C:\GOG Games",
+        r"D:\GOG Games",
+        r"C:\XboxGames",
+        r"D:\XboxGames",
+    ] {
+        let root = Path::new(root_str);
+        if let Ok(entries) = fs::read_dir(root) {
+            for entry in entries.flatten() {
+                if raw_dirs.len() >= MAX_SCAN_GAMES {
+                    break;
+                }
+                let Ok(ft) = entry.file_type() else {
+                    continue;
+                };
+                if !ft.is_dir() || ft.is_symlink() {
+                    continue;
+                }
+                let dir = entry.path();
+                let folder = dir.file_name().and_then(|s| s.to_str()).unwrap_or("");
+                let lower = folder.to_ascii_lowercase();
+                if lower == "gamesave" || lower.contains("launcher") {
+                    continue;
+                }
+                if find_executable(&dir, folder).is_some() {
+                    raw_dirs.push(dir);
+                }
+            }
+        }
+    }
+
+    // Deduplicate canonical paths
+    let mut seen = BTreeSet::new();
+    let mut deduped = Vec::new();
+    for dir in raw_dirs {
+        let canon = fs::canonicalize(&dir).unwrap_or(dir);
+        let key = clean_display_path(&canon).to_ascii_lowercase();
+        if seen.insert(key) {
+            deduped.push(canon);
+        }
+    }
+    deduped
 }
 
 const MAX_SCAN_GAMES: usize = 100;
@@ -1043,6 +1271,52 @@ mod tests {
         let gd = inspect_game_dir(&gd_dir).unwrap();
         assert_eq!(gd.engine, "Godot");
         assert!(gd.networking_stack.iter().any(|s| s == "GodotSteam"));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn parses_steam_libraries_manifests_and_epic_items() {
+        let root = make_temp_dir("store_discovery");
+        let steam_lib = root.join("SteamLib");
+        let steamapps = steam_lib.join("steamapps");
+        let game_dir = steamapps.join("common").join("SampleCoop");
+        let tool_dir = steamapps.join("common").join("Blender");
+        fs::create_dir_all(&game_dir).unwrap();
+        fs::create_dir_all(&tool_dir).unwrap();
+        fs::write(game_dir.join("SampleCoop.exe"), b"MZ").unwrap();
+        fs::write(tool_dir.join("blender.exe"), b"MZ").unwrap();
+
+        fs::write(
+            steamapps.join("appmanifest_1000001.acf"),
+            "\"AppState\"\n{\n\t\"appid\"\t\t\"1000001\"\n\t\"installdir\"\t\t\"SampleCoop\"\n}\n",
+        )
+        .unwrap();
+        fs::write(
+            steamapps.join("appmanifest_365670.acf"),
+            "\"AppState\"\n{\n\t\"appid\"\t\t\"365670\"\n\t\"installdir\"\t\t\"Blender\"\n}\n",
+        )
+        .unwrap();
+
+        let vdf = format!(
+            "\"libraryfolders\"\n{{\n\t\"0\"\n\t{{\n\t\t\"path\"\t\t\"{}\"\n\t}}\n}}\n",
+            steam_lib.to_string_lossy().replace('\\', r"\\")
+        );
+        let libs = parse_steam_library_paths_from_vdf(&vdf);
+        assert_eq!(libs, vec![steam_lib.clone()]);
+
+        let mut discovered = Vec::new();
+        collect_steam_games_from_library(&steam_lib, &mut discovered);
+        assert_eq!(discovered, vec![game_dir]);
+
+        let epic_game_item =
+            r#"{"DisplayName":"CoopQuest","InstallLocation":"C:\\Games\\CoopQuest"}"#;
+        let epic_ue_item = r#"{"DisplayName":"Unreal Engine 5.6","InstallLocation":"C:\\Program Files\\Epic Games\\UE_5.6"}"#;
+        assert_eq!(
+            parse_epic_item_install_dir(epic_game_item),
+            Some(PathBuf::from(r"C:\Games\CoopQuest"))
+        );
+        assert_eq!(parse_epic_item_install_dir(epic_ue_item), None);
 
         let _ = fs::remove_dir_all(&root);
     }

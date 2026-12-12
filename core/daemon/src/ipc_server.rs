@@ -199,6 +199,19 @@ fn handle_command(
             ),
             Err(e) => (IpcResponse::failure(id, e), false),
         },
+        IpcCommand::AutoDiscoverStoreGames => match manager.auto_discover_store_games() {
+            Ok(added_count) => (
+                IpcResponse::success(
+                    id,
+                    Some(IpcPayload::ScanResult {
+                        added_count,
+                        state: Box::new(manager.snapshot()),
+                    }),
+                ),
+                false,
+            ),
+            Err(e) => (IpcResponse::failure(id, e), false),
+        },
         IpcCommand::ImportMod { game_id, file_path } => {
             match manager.import_mod(&game_id, &file_path) {
                 Ok(game) => (

@@ -27,6 +27,7 @@ pub enum IpcCommand {
         root_dir: String,
         max_depth: u8,
     },
+    AutoDiscoverStoreGames,
     #[serde(rename_all = "camelCase")]
     ImportMod {
         game_id: String,

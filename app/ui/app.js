@@ -21,7 +21,6 @@
     playerNameInput: document.getElementById("playerNameInput"),
     adapterSelect: document.getElementById("adapterSelect"),
     loopbackCheck: document.getElementById("loopbackCheck"),
-    scanDirBtn: document.getElementById("scanDirBtn"),
     spawnSecondBtn: document.getElementById("spawnSecondBtn"),
     portholePill: document.getElementById("portholePill"),
     portholeStatusText: document.getElementById("portholeStatusText"),
@@ -37,10 +36,12 @@
     libraryView: document.getElementById("libraryView"),
     libraryStats: document.getElementById("libraryStats"),
     librarySearchInput: document.getElementById("librarySearchInput"),
+    autoDiscoverBtn: document.getElementById("autoDiscoverBtn"),
     addSingleGameBtn: document.getElementById("addSingleGameBtn"),
     libraryScanBtn: document.getElementById("libraryScanBtn"),
     gamesGrid: document.getElementById("gamesGrid"),
     emptyLibraryHint: document.getElementById("emptyLibraryHint"),
+    emptyAutoDiscoverBtn: document.getElementById("emptyAutoDiscoverBtn"),
     emptyScanBtn: document.getElementById("emptyScanBtn"),
 
     gameView: document.getElementById("gameView"),
@@ -52,7 +53,7 @@
     heroStackBadge: document.getElementById("heroStackBadge"),
     heroAntiCheatBadge: document.getElementById("heroAntiCheatBadge"),
     heroModeLine: document.getElementById("heroModeLine"),
-    useBridgeCheck: document.getElementById("useBridgeCheck"),
+    launchModeSelect: document.getElementById("launchModeSelect"),
     launchGameBtn: document.getElementById("launchGameBtn"),
     rescanGameBtn: document.getElementById("rescanGameBtn"),
     removeGameBtn: document.getElementById("removeGameBtn"),
@@ -112,6 +113,7 @@
     diagSteamBridgeDir: document.getElementById("diagSteamBridgeDir"),
     diagPortholePath: document.getElementById("diagPortholePath"),
     openSteamBridgeBtn: document.getElementById("openSteamBridgeBtn"),
+    openPortholeGuiBtn: document.getElementById("openPortholeGuiBtn"),
     pickPortholeBtn: document.getElementById("pickPortholeBtn"),
     clearLogBtn: document.getElementById("clearLogBtn"),
     logOutput: document.getElementById("logOutput"),
@@ -409,11 +411,19 @@
     el.heroAntiCheatBadge.classList.toggle("hidden", !insp.hasAntiCheat);
     el.heroModeLine.textContent = insp.recommendedMode;
 
-    if (insp.hasAntiCheat) {
-      el.useBridgeCheck.checked = false;
-      el.useBridgeCheck.disabled = true;
-    } else {
-      el.useBridgeCheck.disabled = false;
+    if (el.launchModeSelect) {
+      const steamOpt = el.launchModeSelect.querySelector('option[value="steam"]');
+      const bridgeOpt = el.launchModeSelect.querySelector('option[value="bridge"]');
+      if (steamOpt) steamOpt.disabled = !insp.steamAppId;
+      if (bridgeOpt) bridgeOpt.disabled = Boolean(insp.hasAntiCheat);
+
+      if (insp.steamAppId && !bridgesStatus?.steamBridgePresent) {
+        el.launchModeSelect.value = "steam";
+      } else if (!insp.hasAntiCheat) {
+        el.launchModeSelect.value = "bridge";
+      } else {
+        el.launchModeSelect.value = insp.steamAppId ? "steam" : "direct";
+      }
     }
 
     const mods = insp.modManifest.mods || [];
@@ -697,6 +707,20 @@
     }
   }
 
+  async function handleAutoDiscoverStores() {
+    showError("");
+    showInfo("");
+    try {
+      const res = await invoke("auto_discover_store_games");
+      state = res.state;
+      showInfo(`Автопоиск завершён: добавлено игр — ${res.addedCount}`);
+      appendLog(`Автопоиск из магазинов: +${res.addedCount} игр`);
+      renderAll();
+    } catch (err) {
+      showError(String(err));
+    }
+  }
+
   async function handleRecursiveScan() {
     showError("");
     showInfo("");
@@ -752,7 +776,10 @@
     el.tabBtnDiag.addEventListener("click", () => setTab("diag"));
 
     el.librarySearchInput.addEventListener("input", renderLibraryGrid);
-    el.scanDirBtn.addEventListener("click", handleRecursiveScan);
+    if (el.autoDiscoverBtn) el.autoDiscoverBtn.addEventListener("click", handleAutoDiscoverStores);
+    if (el.emptyAutoDiscoverBtn) {
+      el.emptyAutoDiscoverBtn.addEventListener("click", handleAutoDiscoverStores);
+    }
     el.libraryScanBtn.addEventListener("click", handleRecursiveScan);
     el.emptyScanBtn.addEventListener("click", handleRecursiveScan);
     el.addSingleGameBtn.addEventListener("click", handleAddSingleGame);
@@ -775,11 +802,15 @@
       if (!game) return;
       showError("");
       try {
-        const useBridge = Boolean(el.useBridgeCheck.checked);
-        await invoke("launch_game", { gameId: game.id, useBridge });
-        appendLog(
-          `Запущена игра "${game.inspection.gameName}" (${useBridge ? "с LAN-мостом" : "обычный режим"})`
-        );
+        const launchMode = el.launchModeSelect ? el.launchModeSelect.value : "direct";
+        await invoke("launch_game", { gameId: game.id, launchMode });
+        const label =
+          launchMode === "steam"
+            ? "через Steam"
+            : launchMode === "bridge"
+              ? "с LAN-мостом"
+              : "напрямую";
+        appendLog(`Запущена игра "${game.inspection.gameName}" (${label})`);
       } catch (err) {
         showError(String(err));
       }
@@ -984,6 +1015,18 @@
         showError(String(err));
       }
     });
+
+    if (el.openPortholeGuiBtn) {
+      el.openPortholeGuiBtn.addEventListener("click", async () => {
+        showError("");
+        try {
+          await invoke("open_porthole_gui");
+          appendLog("Открыт интерфейс Porthole");
+        } catch (err) {
+          showError(String(err));
+        }
+      });
+    }
 
     el.pickPortholeBtn.addEventListener("click", async () => {
       showError("");
