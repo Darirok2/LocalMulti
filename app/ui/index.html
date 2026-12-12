@@ -6,18 +6,18 @@
   <title>LocalMulti</title>
   <link rel="stylesheet" href="styles.css" />
 </head>
-<body>
+<body class="mode-simple">
   <div class="app-shell">
     <!-- Kinetic Network SVG Backdrop -->
     <svg class="launcher-bg-net" viewBox="0 0 1120 740" preserveAspectRatio="none" aria-hidden="true">
       <defs>
         <radialGradient id="lglowTr" cx="85%" cy="18%" r="44%">
-          <stop offset="0%" stop-color="#3B82F6" stop-opacity="0.16" />
-          <stop offset="100%" stop-color="#3B82F6" stop-opacity="0" />
+          <stop offset="0%" stop-color="var(--accent)" stop-opacity="0.16" />
+          <stop offset="100%" stop-color="var(--accent)" stop-opacity="0" />
         </radialGradient>
         <radialGradient id="lglowBl" cx="18%" cy="84%" r="42%">
-          <stop offset="0%" stop-color="#3B82F6" stop-opacity="0.11" />
-          <stop offset="100%" stop-color="#3B82F6" stop-opacity="0" />
+          <stop offset="0%" stop-color="var(--accent)" stop-opacity="0.11" />
+          <stop offset="100%" stop-color="var(--accent)" stop-opacity="0" />
         </radialGradient>
       </defs>
       <rect width="1120" height="740" fill="url(#lglowTr)" />
@@ -30,16 +30,16 @@
         <path class="lnet-line delay-1" d="M165 215 L370 155 L580 230 L865 320" />
       </g>
       <g class="lnet-nodes">
-        <circle cx="255" cy="565" r="3.5" fill="#3B82F6" opacity="0.7" />
-        <circle cx="495" cy="625" r="3" fill="#60A5FA" opacity="0.65" />
-        <circle cx="765" cy="510" r="4" fill="#3B82F6" opacity="0.75" />
-        <circle cx="765" cy="510" r="10" fill="none" stroke="#3B82F6" stroke-opacity="0.35" />
-        <circle cx="985" cy="570" r="3.5" fill="#60A5FA" opacity="0.75" />
-        <circle cx="865" cy="320" r="4" fill="#3B82F6" opacity="0.75" />
-        <circle cx="1025" cy="190" r="3" fill="#60A5FA" opacity="0.7" />
-        <circle cx="1025" cy="190" r="8" fill="none" stroke="#3B82F6" stroke-opacity="0.35" />
-        <circle cx="580" cy="230" r="3" fill="#3B82F6" opacity="0.55" />
-        <circle cx="165" cy="215" r="2.5" fill="#60A5FA" opacity="0.55" />
+        <circle cx="255" cy="565" r="3.5" class="lnet-node-primary" />
+        <circle cx="495" cy="625" r="3" class="lnet-node-secondary" />
+        <circle cx="765" cy="510" r="4" class="lnet-node-primary" />
+        <circle cx="765" cy="510" r="10" class="lnet-node-ring" />
+        <circle cx="985" cy="570" r="3.5" class="lnet-node-secondary" />
+        <circle cx="865" cy="320" r="4" class="lnet-node-primary" />
+        <circle cx="1025" cy="190" r="3" class="lnet-node-secondary" />
+        <circle cx="1025" cy="190" r="8" class="lnet-node-ring" />
+        <circle cx="580" cy="230" r="3" class="lnet-node-primary" />
+        <circle cx="165" cy="215" r="2.5" class="lnet-node-secondary" />
       </g>
     </svg>
 
@@ -49,44 +49,64 @@
         <button id="backToLibBtn" class="btn btn-sm hidden" type="button">← Библиотека</button>
         <span class="brand-mark" aria-hidden="true">
           <svg viewBox="0 0 24 24" width="14" height="14">
-            <rect x="4" y="4" width="4" height="16" rx="1" fill="#E6EAF0" />
-            <rect x="4" y="16" width="12" height="4" rx="1" fill="#E6EAF0" />
-            <circle cx="17" cy="7" r="3.5" fill="#3B82F6" />
+            <rect x="4" y="4" width="4" height="16" rx="1" class="brand-svg-stem" />
+            <rect x="4" y="16" width="12" height="4" rx="1" class="brand-svg-stem" />
+            <circle cx="17" cy="7" r="3.5" class="brand-svg-dot" />
           </svg>
         </span>
         <span class="brand-title">LocalMulti</span>
         <span id="instanceBadge" class="badge badge-muted hidden"></span>
+        <div class="segmented mode-toggle" role="group" aria-label="Режим интерфейса">
+          <button id="modeSimpleBtn" class="seg-btn active" type="button">Обычный</button>
+          <button id="modeProBtn" class="seg-btn" type="button">Pro</button>
+        </div>
       </div>
 
       <div class="toolbar-controls">
-        <label class="field-inline">
+        <!-- Simple Mode Controls -->
+        <label class="field-inline simple-only">
+          <span class="field-label">Ник</span>
+          <input id="simplePlayerNameInput" type="text" maxlength="32" placeholder="Игрок" />
+        </label>
+
+        <div id="quickInviteBar" class="quick-join-pill simple-only">
+          <input id="quickInviteInput" class="quick-join-input mono" type="text" placeholder="Код приглашения LM-…" />
+          <button id="quickInviteJoinBtn" class="btn btn-primary btn-sm" type="button">Войти</button>
+        </div>
+
+        <!-- Pro Mode Controls -->
+        <label class="field-inline pro-only">
           <span class="field-label">Ник</span>
           <input id="playerNameInput" type="text" maxlength="32" placeholder="Игрок" />
         </label>
 
-        <label class="field-inline">
+        <label class="field-inline pro-only">
           <span class="field-label">Сеть</span>
           <select id="adapterSelect"></select>
         </label>
 
-        <label class="checkbox-inline" title="Дублировать поиск комнат на 127.0.0.1 для теста в двух окнах на одном ПК">
+        <label class="checkbox-inline pro-only" title="Дублировать поиск комнат на 127.0.0.1 для теста в двух окнах на одном ПК">
           <input id="loopbackCheck" type="checkbox" />
           <span>127.0.0.1</span>
         </label>
 
-        <button id="spawnSecondBtn" class="btn btn-sm" type="button">2-е окно</button>
+        <button id="spawnSecondBtn" class="btn btn-sm pro-only" type="button">2-е окно</button>
 
-        <div id="portholePill" class="status-pill" title="Статус Porthole CLI">
+        <div id="portholePill" class="status-pill pro-only" title="Статус Porthole CLI">
           <span class="status-dot"></span>
           <span id="portholeStatusText">Porthole: —</span>
         </div>
 
-        <div id="daemonStatusPill" class="status-pill status-connecting">
+        <div id="daemonStatusPill" class="status-pill status-connecting pro-only">
           <span class="status-dot"></span>
           <span id="daemonStatusText">Подключение…</span>
         </div>
 
-        <button id="settingsBtn" class="btn btn-sm btn-icon" type="button" title="Настройки темы и профиля">⚙</button>
+        <button id="settingsBtn" class="btn btn-sm btn-settings" type="button" title="Настройки интерфейса, палитры и обновлений">
+          <span>⚙</span>
+          <span id="updateBadgeDot" class="upd-dot hidden"></span>
+          <span id="updateBadgePill" class="upd-pill hidden"></span>
+        </button>
       </div>
     </header>
 
@@ -104,7 +124,7 @@
           <input id="librarySearchInput" type="text" placeholder="Поиск игры…" />
           <button id="autoDiscoverBtn" class="btn btn-primary btn-sm" type="button">Найти из магазинов</button>
           <button id="libraryScanBtn" class="btn btn-secondary btn-sm" type="button">+ Папка с играми</button>
-          <button id="addSingleGameBtn" class="btn btn-secondary btn-sm" type="button">+ Одна игра</button>
+          <button id="addSingleGameBtn" class="btn btn-secondary btn-sm pro-only" type="button">+ Одна игра</button>
         </div>
       </div>
 
@@ -117,288 +137,685 @@
           <button id="emptyScanBtn" class="btn btn-secondary" type="button">Выбрать папку вручную</button>
         </div>
       </div>
+
+      <div class="hint-strip simple-only">
+        <span>Подсказка: вставьте код приглашения <strong class="mono">LM-…</strong> в верхнюю строку — нужная игра, туннель и моды подключатся сами.</span>
+        <span class="muted-dim">Для портов, логов и теста 127.0.0.1 переключитесь на <strong>Pro</strong></span>
+      </div>
     </main>
 
     <!-- VIEW 2: GAME DETAIL PAGE -->
     <main id="gameView" class="game-view hidden">
-      <!-- Hero Banner -->
-      <section class="hero-banner">
-        <img id="heroBgImg" class="hero-bg-img hidden" alt="" />
-        <div class="hero-scrim"></div>
-
-        <div class="hero-content">
-          <div class="hero-identity">
-            <img id="heroLogoImg" class="hero-logo hidden" alt="" />
-            <h1 id="heroTitle">Игра</h1>
-            <div class="hero-badges">
-              <span id="heroEngineBadge" class="badge"></span>
-              <span id="heroAppIdBadge" class="badge badge-muted hidden"></span>
-              <span id="heroStackBadge" class="badge badge-muted"></span>
-              <span id="heroAntiCheatBadge" class="badge badge-err hidden">Обнаружен античит</span>
+      <!-- SIMPLE MODE VARIANT B ("Карточка-мастер") -->
+      <div id="simpleGameLayout" class="simple-game-layout simple-only">
+        <div class="split-b">
+          <aside class="sidebar-card">
+            <div class="side-poster">
+              <div id="sgPosterFallback" class="side-poster-fallback"></div>
+              <img id="sgCoverImg" class="side-poster-img hidden" alt="" />
+              <div class="side-poster-fade"></div>
+              <div id="sgTitle" class="side-poster-title">Игра</div>
             </div>
-            <p id="heroModeLine" class="hero-subtitle"></p>
-          </div>
-
-          <div class="hero-launch-box">
-            <label class="field-inline launch-mode-row" title="Через Steam (steam://) для игр со Steam-лобби, или с LAN-мостом (Zero-Overwrite)">
-              <span class="field-label">Запуск</span>
-              <select id="launchModeSelect">
-                <option value="steam">Через Steam (steam://)</option>
-                <option value="bridge">С LAN-мостом (Zero-Overwrite)</option>
-                <option value="direct">Напрямую (EXE)</option>
-              </select>
-            </label>
-            <div class="hero-buttons">
-              <button id="launchGameBtn" class="btn btn-success" type="button">Запустить игру</button>
-              <button id="rescanGameBtn" class="btn btn-secondary" type="button">Обновить</button>
-              <button id="removeGameBtn" class="btn btn-danger-outline" type="button">Убрать</button>
-            </div>
-          </div>
-        </div>
-      </section>
-
-      <!-- Tabs Bar -->
-      <nav class="tabs-bar">
-        <button id="tabBtnLobby" class="tab-btn active" type="button">Лобби LAN / Porthole</button>
-        <button id="tabBtnMods" class="tab-btn" type="button">Моды и хранилище (<span id="tabModsCount">0</span>)</button>
-        <button id="tabBtnDiag" class="tab-btn" type="button">Диагностика и Мост</button>
-      </nav>
-
-      <!-- TAB 1: LOBBY -->
-      <section id="tabLobby" class="tab-panel">
-        <!-- Idle / Joining -->
-        <div id="sessionIdleView" class="session-split">
-          <div class="card">
-            <h3>Создать комнату (Хост)</h3>
-            <div class="form-stack">
-              <label class="field-stack">
-                <span class="field-label">Название комнаты</span>
-                <input id="roomNameInput" type="text" maxlength="48" value="Локальная комната" />
-              </label>
-              <div class="form-row">
-                <label class="field-stack">
-                  <span class="field-label">Макс. игроков</span>
-                  <input id="maxPlayersInput" type="number" min="2" max="16" value="4" />
-                </label>
-                <label class="field-stack">
-                  <span class="field-label">UDP-порт сессии</span>
-                  <input id="sessionPortInput" type="number" min="1024" max="65535" value="47821" />
-                </label>
+            <div class="side-body">
+              <div class="side-badges">
+                <span id="sgModeBadge" class="badge badge-accent">LAN-мост</span>
+                <span id="sgZeroBadge" class="badge badge-ok">Zero-Overwrite</span>
+                <span id="sgAntiCheatBadge" class="badge badge-err hidden">Античит</span>
               </div>
-              <label class="field-stack">
-                <span class="field-label">Игровой порт (Steam / LAN)</span>
-                <input id="gamePortInput" type="number" min="1024" max="65535" value="47584" />
+
+              <div class="cta-row-b">
+                <button id="sgLaunchBtn" class="btn btn-success btn-lg" type="button">▶ Запустить игру</button>
+                <div class="more-menu-wrap">
+                  <button id="sgMoreBtn" class="btn btn-more" type="button" title="Дополнительные действия">•••</button>
+                  <div id="sgMoreMenu" class="more-popover hidden">
+                    <button id="sgRescanBtn" class="popover-item" type="button">Обновить карточку</button>
+                    <button id="sgOpenFolderBtn" class="popover-item" type="button">Открыть папку игры</button>
+                    <button id="sgRemoveBtn" class="popover-item popover-danger" type="button">Убрать из списка</button>
+                  </div>
+                </div>
+              </div>
+
+              <div class="side-divider"></div>
+
+              <div class="side-block">
+                <div class="side-block-head">
+                  <span>Профиль модов</span>
+                  <button id="sgAddModBtn" class="btn btn-sm btn-compact" type="button">+ Мод</button>
+                </div>
+                <div class="segmented profile-seg-b">
+                  <button id="sgProfileVanillaBtn" class="seg-btn" type="button">Ванилла</button>
+                  <button id="sgProfileCoopBtn" class="seg-btn active" type="button">Кооп · 0</button>
+                </div>
+                <div id="sgModsStatusText" class="side-note-ok">✓ Чистая сборка</div>
+              </div>
+
+              <div class="side-divider"></div>
+
+              <div class="side-block">
+                <div class="side-block-head">
+                  <span>Сохранения мира</span>
+                  <button id="sgPickSaveBtn" class="btn-link btn-xs" type="button" title="Указать папку сохранений вручную">Папка…</button>
+                </div>
+                <div id="sgSaveTime" class="mono side-save-meta">Нет сохранённых бэкапов</div>
+                <div class="btn-row-2">
+                  <button id="sgSaveBtn" class="btn btn-sm" type="button">Сохранить</button>
+                  <button id="sgRestoreBtn" class="btn btn-sm" type="button">Откатить</button>
+                </div>
+              </div>
+            </div>
+          </aside>
+
+          <section class="right-b">
+            <div class="stepper-strip">
+              <div id="sgStepRoom" class="step-item-b"><span class="step-dot-b"></span><span id="sgStepRoomText">1. Комната</span></div>
+              <div class="step-sep"></div>
+              <div id="sgStepMods" class="step-item-b"><span class="step-dot-b"></span><span id="sgStepModsText">2. Моды</span></div>
+              <div class="step-sep"></div>
+              <div id="sgStepPlay" class="step-item-b"><span class="step-dot-b"></span><span>3. Можно играть (Shift+Tab)</span></div>
+            </div>
+
+            <!-- Simple Mode: Idle State -->
+            <div id="sgIdleCard" class="card sg-idle-card">
+              <div class="sg-idle-split">
+                <div class="sg-idle-col">
+                  <h3>Создать игру с друзьями</h3>
+                  <p class="muted sg-help-text">Создайте комнату и отправьте другу один код приглашения.</p>
+                  <label class="field-stack">
+                    <span class="field-label">Название комнаты</span>
+                    <input id="sgRoomNameInput" type="text" maxlength="48" value="Локальная комната" />
+                  </label>
+                  <button id="sgHostBtn" class="btn btn-primary" type="button">Создать комнату и код</button>
+                </div>
+
+                <div class="sg-idle-col sg-idle-divider">
+                  <h3>Войти к другу</h3>
+                  <p class="muted sg-help-text">Вставьте код <span class="mono">LM-…</span> или код Porthole.</p>
+                  <div class="direct-join-row">
+                    <input id="sgJoinCodeInput" type="text" class="mono" placeholder="Код приглашения LM-…" />
+                    <button id="sgJoinCodeBtn" class="btn btn-secondary" type="button">Войти</button>
+                  </div>
+                  <div class="sg-lan-header">
+                    <span class="field-label">Рядом в локальной сети / VPN</span>
+                    <button id="sgRefreshLanBtn" class="btn-link btn-xs" type="button">Обновить</button>
+                  </div>
+                  <div id="sgLanRoomsList" class="sg-lan-list"></div>
+                </div>
+              </div>
+            </div>
+
+            <!-- Simple Mode: Active Session Card -->
+            <div id="sgActiveCard" class="card invite-hero-b hidden">
+              <div class="card-header-row">
+                <div>
+                  <h3 id="sgActiveRoomName">Комната</h3>
+                  <span id="sgActiveSubInfo" class="muted"></span>
+                </div>
+                <span id="sgActiveRoleBadge" class="badge badge-ok">Хост</span>
+              </div>
+
+              <div class="invite-main-row">
+                <div class="invite-code-wrap">
+                  <div class="invite-label">Код-приглашение для друга</div>
+                  <div id="sgInviteCodeText" class="invite-code-big mono">LM-…</div>
+                </div>
+                <div class="invite-btns-b">
+                  <button id="sgCopyInviteBtn" class="btn btn-primary" type="button">Копировать приглашение</button>
+                  <button id="sgShareSaveBtn" class="btn btn-secondary" type="button" title="Сохранить копию мира и открыть папку для отправки другу">Передать мир</button>
+                  <button id="sgLeaveCloseBtn" class="btn btn-danger-outline" type="button">Закрыть</button>
+                </div>
+              </div>
+
+              <div class="muted sg-help-text">
+                Друг вставляет этот код на главном экране — LocalMulti сам выберет игру, туннель и докачает моды.
+              </div>
+            </div>
+
+            <!-- Simple Mode: Participants Card -->
+            <div id="sgPeersCard" class="card sg-peers-card hidden">
+              <div class="card-header-row">
+                <h3>Участники сессии (<span id="sgPeersCount">0</span>)</h3>
+                <span id="sgPeersCompatBadge" class="badge badge-ok">Ожидание</span>
+              </div>
+              <div id="sgSyncBanner" class="alert alert-warn hidden">
+                <span id="sgSyncBannerText"></span>
+                <button id="sgSyncModsBtn" class="btn btn-primary btn-sm" type="button">Синхронизировать моды</button>
+              </div>
+              <div id="sgPeersGrid" class="peer-card-list"></div>
+            </div>
+
+            <!-- Simple Mode: Bottom Quick Reconnect Bar -->
+            <div id="sgReconnectBar" class="reconnect-bar">
+              <div class="reconnect-left">
+                <span class="muted">Последняя сессия:</span>
+                <strong id="sgLastSessionText" class="mono">пока нет</strong>
+                <button id="sgReconnectBtn" class="btn btn-sm" type="button" disabled>Переподключиться</button>
+              </div>
+              <div class="reconnect-right">
+                <input id="sgQuickJoinCodeInput" type="text" class="mono" placeholder="Другой код LM-…" />
+                <button id="sgQuickJoinCodeBtn" class="btn btn-primary btn-sm" type="button">Войти</button>
+              </div>
+            </div>
+          </section>
+        </div>
+      </div>
+
+      <!-- PRO MODE FULL VIEW (Preserved) -->
+      <div id="proGameLayout" class="pro-game-layout pro-only">
+        <!-- Hero Banner -->
+        <section class="hero-banner">
+          <img id="heroBgImg" class="hero-bg-img hidden" alt="" />
+          <div class="hero-scrim"></div>
+
+          <div class="hero-content">
+            <div class="hero-identity">
+              <img id="heroLogoImg" class="hero-logo hidden" alt="" />
+              <h1 id="heroTitle">Игра</h1>
+              <div class="hero-badges">
+                <span id="heroEngineBadge" class="badge"></span>
+                <span id="heroAppIdBadge" class="badge badge-muted hidden"></span>
+                <span id="heroStackBadge" class="badge badge-muted"></span>
+                <span id="heroAntiCheatBadge" class="badge badge-err hidden">Обнаружен античит</span>
+              </div>
+              <p id="heroModeLine" class="hero-subtitle"></p>
+            </div>
+
+            <div class="hero-launch-box">
+              <label class="field-inline launch-mode-row" title="Через Steam (steam://) для игр со Steam-лобби, или с LAN-мостом (Zero-Overwrite)">
+                <span class="field-label">Запуск</span>
+                <select id="launchModeSelect">
+                  <option value="steam">Через Steam (steam://)</option>
+                  <option value="bridge">С LAN-мостом (Zero-Overwrite)</option>
+                  <option value="direct">Напрямую (EXE)</option>
+                </select>
               </label>
-              <button id="hostRoomBtn" class="btn btn-primary" type="button">Создать комнату</button>
+              <div class="hero-buttons">
+                <button id="launchGameBtn" class="btn btn-success" type="button">Запустить игру</button>
+                <button id="rescanGameBtn" class="btn btn-secondary" type="button">Обновить</button>
+                <button id="removeGameBtn" class="btn btn-danger-outline" type="button">Убрать</button>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- Tabs Bar -->
+        <nav class="tabs-bar">
+          <button id="tabBtnLobby" class="tab-btn active" type="button">Лобби LAN / Porthole</button>
+          <button id="tabBtnMods" class="tab-btn" type="button">Моды и хранилище (<span id="tabModsCount">0</span>)</button>
+          <button id="tabBtnDiag" class="tab-btn" type="button">Диагностика и Мост</button>
+        </nav>
+
+        <!-- TAB 1: LOBBY -->
+        <section id="tabLobby" class="tab-panel">
+          <!-- Idle / Joining -->
+          <div id="sessionIdleView" class="session-split">
+            <div class="card">
+              <h3>Создать комнату (Хост)</h3>
+              <div class="form-stack">
+                <label class="field-stack">
+                  <span class="field-label">Название комнаты</span>
+                  <input id="roomNameInput" type="text" maxlength="48" value="Локальная комната" />
+                </label>
+                <div class="form-row">
+                  <label class="field-stack">
+                    <span class="field-label">Макс. игроков</span>
+                    <input id="maxPlayersInput" type="number" min="2" max="16" value="4" />
+                  </label>
+                  <label class="field-stack">
+                    <span class="field-label">UDP-порт сессии</span>
+                    <input id="sessionPortInput" type="number" min="1024" max="65535" value="47821" />
+                  </label>
+                </div>
+                <label class="field-stack">
+                  <span class="field-label">Игровой порт (Steam / LAN)</span>
+                  <input id="gamePortInput" type="number" min="1024" max="65535" value="47584" />
+                </label>
+                <button id="hostRoomBtn" class="btn btn-primary" type="button">Создать комнату</button>
+              </div>
+            </div>
+
+            <div class="card">
+              <div class="card-header-row">
+                <h3>Комнаты в локальной сети</h3>
+                <button id="refreshRoomsBtn" class="btn btn-secondary btn-sm" type="button">Обновить</button>
+              </div>
+
+              <div class="table-wrap">
+                <table class="data-table">
+                  <thead>
+                    <tr>
+                      <th>Комната</th>
+                      <th>Адрес</th>
+                      <th>Игроки</th>
+                      <th>Моды</th>
+                      <th></th>
+                    </tr>
+                  </thead>
+                  <tbody id="roomsTableBody"></tbody>
+                </table>
+                <div id="noRoomsHint" class="empty-hint">
+                  Активные комнаты для этой игры пока не найдены.
+                </div>
+              </div>
+
+              <div class="join-methods">
+                <div class="direct-join-row">
+                  <input id="directIpInput" type="text" class="mono" placeholder="Прямой IP:Port (например 192.168.1.15:47821)" />
+                  <button id="directJoinBtn" class="btn btn-secondary" type="button">Войти по IP</button>
+                </div>
+                <div class="direct-join-row">
+                  <input id="portholeCodeInput" type="text" class="mono" placeholder="SHARE_CODE Porthole или код LM-…" />
+                  <button id="portholeJoinBtn" class="btn btn-secondary" type="button">Войти через Porthole</button>
+                </div>
+              </div>
             </div>
           </div>
 
+          <!-- Active Room -->
+          <div id="sessionActiveView" class="card hidden">
+            <div class="active-room-header">
+              <div>
+                <div class="room-title-row">
+                  <h3 id="activeRoomName">Комната</h3>
+                  <span id="activeRoleBadge" class="badge"></span>
+                </div>
+                <p class="muted">
+                  Адрес LAN: <span id="activeRoomAddr" class="mono"></span>
+                  <button id="copyAddrBtn" class="btn btn-link btn-sm" type="button">Копировать</button>
+                </p>
+              </div>
+
+              <div class="active-room-actions">
+                <button id="copyInviteBtnPro" class="btn btn-primary hidden" type="button">Код LM-…</button>
+                <button id="portholeExposeBtn" class="btn btn-secondary hidden" type="button">Поделиться через Porthole</button>
+                <button id="portholeStopBtn" class="btn btn-secondary hidden" type="button">Закрыть туннель</button>
+                <button id="leaveOrCloseBtn" class="btn btn-danger-outline" type="button">Закрыть комнату</button>
+              </div>
+            </div>
+
+            <div id="portholeShareBanner" class="alert alert-ok hidden">
+              <span>Код Porthole для друга: </span>
+              <strong id="portholeShareCodeText" class="mono"></strong>
+              <button id="copyPortholeCodeBtn" class="btn btn-link btn-sm" type="button">Копировать код</button>
+            </div>
+
+            <div id="modDiffBanner" class="alert hidden">
+              <span id="modDiffText"></span>
+              <button id="syncModsBtn" class="btn btn-primary btn-sm hidden" type="button">Синхронизировать моды с хостом</button>
+            </div>
+
+            <div class="sub-header">Участники (<span id="peersCount">0</span>)</div>
+            <div class="table-wrap">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th>Игрок</th>
+                    <th>Адрес</th>
+                    <th>Роль</th>
+                    <th>Моды</th>
+                  </tr>
+                </thead>
+                <tbody id="peersTableBody"></tbody>
+              </table>
+            </div>
+          </div>
+        </section>
+
+        <!-- TAB 2: MODS & ISOLATED LIBRARY -->
+        <section id="tabMods" class="tab-panel hidden">
           <div class="card">
             <div class="card-header-row">
-              <h3>Комнаты в локальной сети</h3>
-              <button id="refreshRoomsBtn" class="btn btn-secondary btn-sm" type="button">Обновить</button>
+              <div>
+                <h3>Изолированное хранилище модов LocalMulti</h3>
+                <p id="modLibPathText" class="mono muted"></p>
+              </div>
+              <div class="btn-row">
+                <button id="importModBtn" class="btn btn-primary btn-sm" type="button">+ Импортировать мод</button>
+                <button id="openModLibBtn" class="btn btn-secondary btn-sm" type="button">Открыть папку</button>
+              </div>
             </div>
 
             <div class="table-wrap">
               <table class="data-table">
                 <thead>
                   <tr>
-                    <th>Комната</th>
-                    <th>Адрес</th>
-                    <th>Игроки</th>
-                    <th>Моды</th>
-                    <th></th>
+                    <th>Файл / путь</th>
+                    <th>Источник</th>
+                    <th>Размер</th>
+                    <th>SHA-256</th>
                   </tr>
                 </thead>
-                <tbody id="roomsTableBody"></tbody>
+                <tbody id="modsTableBody"></tbody>
               </table>
-              <div id="noRoomsHint" class="empty-hint">
-                Активные комнаты для этой игры пока не найдены.
-              </div>
-            </div>
-
-            <div class="join-methods">
-              <div class="direct-join-row">
-                <input id="directIpInput" type="text" class="mono" placeholder="Прямой IP:Port (например 192.168.1.15:47821)" />
-                <button id="directJoinBtn" class="btn btn-secondary" type="button">Войти по IP</button>
-              </div>
-              <div class="direct-join-row">
-                <input id="portholeCodeInput" type="text" class="mono" placeholder="SHARE_CODE из Porthole (без VPN и проброса портов)" />
-                <button id="portholeJoinBtn" class="btn btn-secondary" type="button">Войти через Porthole</button>
+              <div id="noModsHint" class="empty-hint">
+                Моды не найдены — используется чистая сборка игры.
               </div>
             </div>
           </div>
-        </div>
+        </section>
 
-        <!-- Active Room -->
-        <div id="sessionActiveView" class="card hidden">
-          <div class="active-room-header">
-            <div>
-              <div class="room-title-row">
-                <h3 id="activeRoomName">Комната</h3>
-                <span id="activeRoleBadge" class="badge"></span>
+        <!-- TAB 3: DIAGNOSTICS & BRIDGE -->
+        <section id="tabDiag" class="tab-panel hidden">
+          <div class="diag-grid">
+            <div class="card">
+              <h3>Техническая сводка игры</h3>
+              <div class="kv-list">
+                <div class="kv-row"><span class="muted">Папка игры</span><span id="diagDir" class="mono"></span></div>
+                <div class="kv-row"><span class="muted">Исполняемый файл</span><span id="diagExe" class="mono"></span></div>
+                <div class="kv-row"><span class="muted">Движок</span><span id="diagEngine"></span></div>
+                <div class="kv-row"><span class="muted">Steam AppID</span><span id="diagAppId" class="mono"></span></div>
+                <div class="kv-row"><span class="muted">Сетевой стек</span><span id="diagStack"></span></div>
+                <div class="kv-row"><span class="muted">Античит</span><span id="diagAntiCheat"></span></div>
+                <div class="kv-row"><span class="muted">Хэш модов</span><span id="diagManifestHash" class="mono"></span></div>
               </div>
-              <p class="muted">
-                Адрес LAN: <span id="activeRoomAddr" class="mono"></span>
-                <button id="copyAddrBtn" class="btn btn-link btn-sm" type="button">Копировать</button>
-              </p>
             </div>
 
-            <div class="active-room-actions">
-              <button id="portholeExposeBtn" class="btn btn-secondary hidden" type="button">Поделиться через Porthole</button>
-              <button id="portholeStopBtn" class="btn btn-secondary hidden" type="button">Закрыть туннель</button>
-              <button id="leaveOrCloseBtn" class="btn btn-danger-outline" type="button">Закрыть комнату</button>
-            </div>
-          </div>
-
-          <div id="portholeShareBanner" class="alert alert-ok hidden">
-            <span>Код Porthole для друга: </span>
-            <strong id="portholeShareCodeText" class="mono"></strong>
-            <button id="copyPortholeCodeBtn" class="btn btn-link btn-sm" type="button">Копировать код</button>
-          </div>
-
-          <div id="modDiffBanner" class="alert hidden">
-            <span id="modDiffText"></span>
-            <button id="syncModsBtn" class="btn btn-primary btn-sm hidden" type="button">Синхронизировать моды с хостом</button>
-          </div>
-
-          <div class="sub-header">Участники (<span id="peersCount">0</span>)</div>
-          <div class="table-wrap">
-            <table class="data-table">
-              <thead>
-                <tr>
-                  <th>Игрок</th>
-                  <th>Адрес</th>
-                  <th>Роль</th>
-                  <th>Моды</th>
-                </tr>
-              </thead>
-              <tbody id="peersTableBody"></tbody>
-            </table>
-          </div>
-        </div>
-      </section>
-
-      <!-- TAB 2: MODS & ISOLATED LIBRARY -->
-      <section id="tabMods" class="tab-panel hidden">
-        <div class="card">
-          <div class="card-header-row">
-            <div>
-              <h3>Изолированное хранилище модов LocalMulti</h3>
-              <p id="modLibPathText" class="mono muted"></p>
-            </div>
-            <div class="btn-row">
-              <button id="importModBtn" class="btn btn-primary btn-sm" type="button">+ Импортировать мод</button>
-              <button id="openModLibBtn" class="btn btn-secondary btn-sm" type="button">Открыть папку</button>
-            </div>
-          </div>
-
-          <div class="table-wrap">
-            <table class="data-table">
-              <thead>
-                <tr>
-                  <th>Файл / путь</th>
-                  <th>Источник</th>
-                  <th>Размер</th>
-                  <th>SHA-256</th>
-                </tr>
-              </thead>
-              <tbody id="modsTableBody"></tbody>
-            </table>
-            <div id="noModsHint" class="empty-hint">
-              Моды не найдены — используется чистая сборка игры.
-            </div>
-          </div>
-        </div>
-      </section>
-
-      <!-- TAB 3: DIAGNOSTICS & BRIDGE -->
-      <section id="tabDiag" class="tab-panel hidden">
-        <div class="diag-grid">
-          <div class="card">
-            <h3>Техническая сводка игры</h3>
-            <div class="kv-list">
-              <div class="kv-row"><span class="muted">Папка игры</span><span id="diagDir" class="mono"></span></div>
-              <div class="kv-row"><span class="muted">Исполняемый файл</span><span id="diagExe" class="mono"></span></div>
-              <div class="kv-row"><span class="muted">Движок</span><span id="diagEngine"></span></div>
-              <div class="kv-row"><span class="muted">Steam AppID</span><span id="diagAppId" class="mono"></span></div>
-              <div class="kv-row"><span class="muted">Сетевой стек</span><span id="diagStack"></span></div>
-              <div class="kv-row"><span class="muted">Античит</span><span id="diagAntiCheat"></span></div>
-              <div class="kv-row"><span class="muted">Хэш модов</span><span id="diagManifestHash" class="mono"></span></div>
+            <div class="card">
+              <div class="card-header-row">
+                <h3>Универсальные мосты и Porthole CLI</h3>
+                <button id="openSteamBridgeBtn" class="btn btn-secondary btn-sm" type="button">Папки мостов</button>
+              </div>
+              <div class="kv-list">
+                <div class="kv-row">
+                  <span class="muted">Модуль моста (localmulti_bridge.dll)</span>
+                  <span id="diagBridgeDll" class="mono"></span>
+                </div>
+                <div class="kv-row">
+                  <span class="muted">Папка внешнего Steam-моста</span>
+                  <span id="diagSteamBridgeDir" class="mono"></span>
+                </div>
+                <div class="kv-row">
+                  <span class="muted">EOS LAN-мост (Epic Online Services)</span>
+                  <span id="diagEosBridgeDir" class="mono"></span>
+                </div>
+                <div class="kv-row">
+                  <span class="muted">Porthole CLI</span>
+                  <span id="diagPortholePath" class="mono"></span>
+                </div>
+                <div class="kv-row">
+                  <span class="muted">LAN-оверлей (Shift+Tab)</span>
+                  <label class="checkbox-inline">
+                    <input id="steamOverlayCheck" type="checkbox" checked />
+                    <span>Включить (experimental)</span>
+                  </label>
+                </div>
+                <div class="kv-row">
+                  <span class="muted">Обход Unity Cloud (Zero-Overwrite)</span>
+                  <label class="checkbox-inline">
+                    <input id="offlineCloudPatchCheck" type="checkbox" checked />
+                    <span>Автономный патч в памяти</span>
+                  </label>
+                </div>
+              </div>
+              <div class="btn-row diag-actions">
+                <button id="installSteamBridgeBtn" class="btn btn-primary btn-sm" type="button">Авто Steam</button>
+                <button id="importSteamBridgeBtn" class="btn btn-secondary btn-sm" type="button">Импорт Steam</button>
+                <button id="importEosBridgeBtn" class="btn btn-secondary btn-sm" type="button">Импорт EOS</button>
+                <button id="openPortholeGuiBtn" class="btn btn-secondary btn-sm" type="button">Porthole</button>
+                <button id="pickPortholeBtn" class="btn btn-secondary btn-sm" type="button">Путь CLI</button>
+              </div>
             </div>
           </div>
 
           <div class="card">
             <div class="card-header-row">
-              <h3>Универсальные мосты и Porthole CLI</h3>
-              <button id="openSteamBridgeBtn" class="btn btn-secondary btn-sm" type="button">Папки мостов</button>
-            </div>
-            <div class="kv-list">
-              <div class="kv-row">
-                <span class="muted">Модуль моста (localmulti_bridge.dll)</span>
-                <span id="diagBridgeDll" class="mono"></span>
-              </div>
-              <div class="kv-row">
-                <span class="muted">Папка внешнего Steam-моста</span>
-                <span id="diagSteamBridgeDir" class="mono"></span>
-              </div>
-              <div class="kv-row">
-                <span class="muted">EOS LAN-мост (Epic Online Services)</span>
-                <span id="diagEosBridgeDir" class="mono"></span>
-              </div>
-              <div class="kv-row">
-                <span class="muted">Porthole CLI</span>
-                <span id="diagPortholePath" class="mono"></span>
-              </div>
-              <div class="kv-row">
-                <span class="muted">LAN-оверлей (Shift+Tab)</span>
-                <label class="checkbox-inline">
-                  <input id="steamOverlayCheck" type="checkbox" checked />
-                  <span>Включить (experimental)</span>
-                </label>
-              </div>
-              <div class="kv-row">
-                <span class="muted">Обход Unity Cloud (Zero-Overwrite)</span>
-                <label class="checkbox-inline">
-                  <input id="offlineCloudPatchCheck" type="checkbox" checked />
-                  <span>Автономный патч в памяти</span>
-                </label>
+              <h3>Журнал событий</h3>
+              <div class="btn-row">
+                <button id="readBridgeLogBtn" class="btn btn-secondary btn-sm" type="button">Лог моста</button>
+                <button id="clearLogBtn" class="btn btn-secondary btn-sm" type="button">Очистить</button>
               </div>
             </div>
-            <div class="btn-row diag-actions" style="margin-top: 10px;">
-              <button id="installSteamBridgeBtn" class="btn btn-primary btn-sm" type="button">Авто Steam</button>
-              <button id="importSteamBridgeBtn" class="btn btn-secondary btn-sm" type="button">Импорт Steam</button>
-              <button id="importEosBridgeBtn" class="btn btn-secondary btn-sm" type="button">Импорт EOS</button>
-              <button id="openPortholeGuiBtn" class="btn btn-secondary btn-sm" type="button">Porthole</button>
-              <button id="pickPortholeBtn" class="btn btn-secondary btn-sm" type="button">Путь CLI</button>
-            </div>
+            <pre id="logOutput" class="log-output mono"></pre>
           </div>
-        </div>
-
-        <div class="card">
-          <div class="card-header-row">
-            <h3>Журнал событий</h3>
-            <div class="btn-row">
-              <button id="readBridgeLogBtn" class="btn btn-secondary btn-sm" type="button">Лог моста</button>
-              <button id="clearLogBtn" class="btn btn-secondary btn-sm" type="button">Очистить</button>
-            </div>
-          </div>
-          <pre id="logOutput" class="log-output mono"></pre>
-        </div>
-      </section>
+        </section>
+      </div>
     </main>
 
     <!-- Status Bar -->
     <footer class="statusbar">
       <div class="sb-group">
         <span class="sb-ok">Zero-Overwrite: активен</span>
-        <span class="mono">UDP Discovery: <span id="statusDiscoveryPort">47820</span></span>
-        <span class="mono">Локальный мост: localmulti_bridge.dll</span>
+        <span class="pro-only mono">UDP Discovery: <span id="statusDiscoveryPort">47820</span></span>
+        <span class="pro-only mono">Локальный мост: localmulti_bridge.dll</span>
+        <span id="sbTrayStatus" class="simple-only">Сворачивание в трей: вкл · Авто-реконнект: вкл</span>
       </div>
       <div class="sb-group">
         <span id="statusModLib" class="mono">Изолированное хранилище модов готово</span>
       </div>
     </footer>
+
+    <!-- SETTINGS & PALETTE STUDIO MODAL -->
+    <div id="settingsModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="settingsModalTitle">
+      <div class="settings-modal">
+        <header class="modal-header">
+          <div class="modal-title-row">
+            <h2 id="settingsModalTitle">Настройки LocalMulti</h2>
+            <span id="settingsModalVersion" class="badge mono">v0.1.0</span>
+          </div>
+          <button id="closeSettingsBtn" class="btn-close-x" type="button" title="Закрыть">✕</button>
+        </header>
+
+        <div class="modal-body">
+          <aside class="nav-rail">
+            <div class="nav-items">
+              <button id="setNavAppearance" class="nav-item active" type="button"><span>Интерфейс и палитра</span></button>
+              <button id="setNavTray" class="nav-item" type="button">
+                <span>Трей и обновления</span>
+                <span id="settingsUpdatePill" class="upd-pill hidden"></span>
+              </button>
+              <button id="setNavNetwork" class="nav-item" type="button"><span>Сеть и мосты (Pro)</span></button>
+            </div>
+            <div class="rail-foot">
+              Zero-Telemetry · профиль и тема хранятся только локально
+            </div>
+          </aside>
+
+          <!-- Settings Tab 1: Interface & Palette Studio -->
+          <section id="setTabAppearance" class="settings-pane">
+            <div>
+              <div class="sec-label"><span>Режим интерфейса</span></div>
+              <div class="mode-cards">
+                <button id="setModeSimpleCard" class="mode-card selected" type="button">
+                  <div class="mode-head">
+                    <span>Обычный (рекомендуется)</span>
+                    <span id="setModeSimpleBadge" class="badge badge-accent">Активен</span>
+                  </div>
+                  <div class="mode-desc">Минимум кнопок для игры с друзьями: «Запустить», единый код LM-…, профиль модов и сохранения.</div>
+                </button>
+                <button id="setModeProCard" class="mode-card" type="button">
+                  <div class="mode-head">
+                    <span>Расширенный (Pro)</span>
+                    <span id="setModeProBadge" class="badge badge-accent hidden">Активен</span>
+                  </div>
+                  <div class="mode-desc">Порты сессии/игры, тест в 2 окна (127.0.0.1), выбор адаптера, диагностика DLL и логи.</div>
+                </button>
+              </div>
+            </div>
+
+            <div>
+              <div class="sec-label"><span>Пресеты палитры</span></div>
+              <div class="presets-row">
+                <button id="presetBtn1A" class="preset-card selected" type="button" data-preset="1A_electric_cobalt">
+                  <div class="preset-dots">
+                    <span class="pdot pdot-1a-bg"></span>
+                    <span class="pdot pdot-1a-sf"></span>
+                    <span class="pdot pdot-1a-ac"></span>
+                  </div>
+                  <div class="preset-name">1A Electric Cobalt</div>
+                </button>
+                <button id="presetBtn1B" class="preset-card" type="button" data-preset="1B_cyber_cyan">
+                  <div class="preset-dots">
+                    <span class="pdot pdot-1b-bg"></span>
+                    <span class="pdot pdot-1b-sf"></span>
+                    <span class="pdot pdot-1b-ac"></span>
+                  </div>
+                  <div class="preset-name">1B Cyber Cyan</div>
+                </button>
+                <button id="presetBtn1C" class="preset-card" type="button" data-preset="1C_signal_amber">
+                  <div class="preset-dots">
+                    <span class="pdot pdot-1c-bg"></span>
+                    <span class="pdot pdot-1c-sf"></span>
+                    <span class="pdot pdot-1c-ac"></span>
+                  </div>
+                  <div class="preset-name">1C Signal Amber</div>
+                </button>
+                <button id="presetBtnCustom" class="preset-card" type="button" data-preset="custom">
+                  <div class="preset-dots">
+                    <span id="customDotBg" class="pdot pdot-1a-bg"></span>
+                    <span id="customDotSf" class="pdot pdot-1a-sf"></span>
+                    <span id="customDotAc" class="pdot pdot-1a-ac"></span>
+                    <span class="badge badge-accent badge-xs">Ред.</span>
+                  </div>
+                  <div class="preset-name">Своя палитра</div>
+                </button>
+              </div>
+            </div>
+
+            <div class="editor-block">
+              <div class="sec-label">
+                <span>Ручной редактор палитры</span>
+                <span id="paletteContrastBadge" class="badge badge-ok">Контраст текста 14.2:1 · AAA</span>
+              </div>
+              <div class="editor-split">
+                <div class="color-controls">
+                  <label class="color-item">
+                    <span class="color-item-left">
+                      <input id="palBgColor" class="c-picker" type="color" value="#0B0E14" />
+                      <span class="c-lbl">Основной фон</span>
+                    </span>
+                    <input id="palBgHex" class="c-hex" type="text" maxlength="7" value="#0B0E14" />
+                  </label>
+                  <label class="color-item">
+                    <span class="color-item-left">
+                      <input id="palSurfaceColor" class="c-picker" type="color" value="#131822" />
+                      <span class="c-lbl">Панели</span>
+                    </span>
+                    <input id="palSurfaceHex" class="c-hex" type="text" maxlength="7" value="#131822" />
+                  </label>
+                  <label class="color-item">
+                    <span class="color-item-left">
+                      <input id="palBorderColor" class="c-picker" type="color" value="#232D42" />
+                      <span class="c-lbl">Контуры</span>
+                    </span>
+                    <input id="palBorderHex" class="c-hex" type="text" maxlength="7" value="#232D42" />
+                  </label>
+                  <label class="color-item">
+                    <span class="color-item-left">
+                      <input id="palTextColor" class="c-picker" type="color" value="#E6EAF0" />
+                      <span class="c-lbl">Текст</span>
+                    </span>
+                    <input id="palTextHex" class="c-hex" type="text" maxlength="7" value="#E6EAF0" />
+                  </label>
+                  <label class="color-item">
+                    <span class="color-item-left">
+                      <input id="palAccentColor" class="c-picker" type="color" value="#3B82F6" />
+                      <span class="c-lbl">Акцент</span>
+                    </span>
+                    <input id="palAccentHex" class="c-hex" type="text" maxlength="7" value="#3B82F6" />
+                  </label>
+                  <label class="color-item">
+                    <span class="color-item-left">
+                      <input id="palOkColor" class="c-picker" type="color" value="#22C55E" />
+                      <span class="c-lbl">Кнопка «Играть»</span>
+                    </span>
+                    <input id="palOkHex" class="c-hex" type="text" maxlength="7" value="#22C55E" />
+                  </label>
+                  <div class="auto-calc-note">Hover, поля ввода и вторичный текст рассчитываются автоматически от базовых цветов.</div>
+                </div>
+
+                <div id="palettePreviewBox" class="live-preview-box">
+                  <div class="lp-header">
+                    <span>Предпросмотр темы</span>
+                    <span id="lpReadabilityBadge" class="badge badge-ok badge-xs">Читаемо</span>
+                  </div>
+                  <div class="lp-surface">
+                    <div class="lp-top">
+                      <span class="lp-game-title">Love Locks · Кооп</span>
+                      <span class="lp-room-pill">Хост · 2/4</span>
+                    </div>
+                    <div class="lp-sub">Участники: Игрок 1, Друг · Моды 2/2</div>
+                    <div class="lp-input-sample mono">LM-5288-91AB</div>
+                    <div class="lp-btns">
+                      <span class="lp-btn-primary">Пригласить</span>
+                      <span class="lp-btn-ok">▶ Играть</span>
+                    </div>
+                  </div>
+                </div>
+              </div>
+
+              <div id="paletteImportRow" class="palette-import-row hidden">
+                <input id="paletteImportInput" type="text" class="mono" placeholder="Вставьте код LM-THEME:…" />
+                <button id="applyPaletteImportBtn" class="btn btn-primary btn-sm" type="button">Применить код</button>
+              </div>
+            </div>
+          </section>
+
+          <!-- Settings Tab 2: Tray & Updates -->
+          <section id="setTabTray" class="settings-pane hidden">
+            <div>
+              <div class="sec-label"><span>Поведение окна и трея</span></div>
+              <div class="form-stack">
+                <label class="check-card">
+                  <input id="chkMinimizeToTray" type="checkbox" checked />
+                  <div>
+                    <strong>Сворачивать в системный трей при закрытии окна</strong>
+                    <div class="mode-desc">Туннель, комната и раздача модов продолжают работать в фоне, пока окно скрыто (полный выход — в меню трея).</div>
+                  </div>
+                </label>
+                <label class="check-card">
+                  <input id="chkCheckUpdatesOnStart" type="checkbox" checked />
+                  <div>
+                    <strong>Проверять новые релизы на GitHub при запуске</strong>
+                    <div class="mode-desc">Только локальный запрос к api.github.com (без телеметрии и счётчиков).</div>
+                  </div>
+                </label>
+              </div>
+            </div>
+
+            <div class="card update-card">
+              <div class="card-header-row">
+                <div>
+                  <h3>Обновления LocalMulti</h3>
+                  <span id="settingsUpdateStatusText" class="muted">Текущая версия: v0.1.0</span>
+                </div>
+                <div class="btn-row">
+                  <button id="checkUpdatesNowBtn" class="btn btn-secondary btn-sm" type="button">Проверить сейчас</button>
+                  <button id="openReleasePageBtn" class="btn btn-primary btn-sm hidden" type="button">Открыть релиз GitHub</button>
+                </div>
+              </div>
+            </div>
+          </section>
+
+          <!-- Settings Tab 3: Network & Bridges Overview -->
+          <section id="setTabNetwork" class="settings-pane hidden">
+            <div class="card">
+              <h3>Состояние локальных мостов</h3>
+              <div class="kv-list">
+                <div class="kv-row"><span class="muted">Инжектор (localmulti_bridge.dll)</span><span id="setNetBridgeDll" class="mono">—</span></div>
+                <div class="kv-row"><span class="muted">Steam LAN-мост (gbe_fork)</span><span id="setNetSteam" class="mono">—</span></div>
+                <div class="kv-row"><span class="muted">EOS LAN-мост (Nemirtingas)</span><span id="setNetEos" class="mono">—</span></div>
+                <div class="kv-row"><span class="muted">Porthole CLI</span><span id="setNetPorthole" class="mono">—</span></div>
+              </div>
+              <div class="btn-row">
+                <button id="setOpenBridgesFolderBtn" class="btn btn-secondary btn-sm" type="button">Открыть папку мостов</button>
+                <button id="setOpenProModeBtn" class="btn btn-primary btn-sm" type="button">Переключиться в Pro-режим</button>
+              </div>
+            </div>
+          </section>
+        </div>
+
+        <footer class="modal-footer">
+          <div id="paletteFooterActions" class="modal-foot-group">
+            <button id="resetPaletteBtn" class="btn btn-sm" type="button">Сбросить к 1A</button>
+            <button id="importPaletteBtn" class="btn btn-sm" type="button">Импорт кода</button>
+            <button id="copyPaletteBtn" class="btn btn-sm" type="button">Копировать код палитры</button>
+          </div>
+          <div class="modal-foot-group modal-foot-right">
+            <button id="cancelSettingsBtn" class="btn btn-sm" type="button">Отмена</button>
+            <button id="saveSettingsBtn" class="btn btn-primary btn-sm" type="button">Сохранить и применить</button>
+          </div>
+        </footer>
+      </div>
+    </div>
   </div>
 
   <script src="app.js"></script>

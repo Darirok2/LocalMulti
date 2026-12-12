@@ -2,8 +2,11 @@ mod daemon_client;
 mod eos_bridge;
 mod http_client;
 mod injector;
+mod invite;
 mod network;
 mod porthole;
+mod save_manager;
+mod settings;
 mod steam_bridge;
 mod unity_patcher;
 
@@ -16,15 +19,33 @@ use porthole::{PortholeManager, PortholeStatus};
 use serde::Serialize;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::Arc;
-use tauri::{Manager, RunEvent, State};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use tauri::menu::{Menu, MenuItem};
+use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+use tauri::{Manager, RunEvent, State, WindowEvent};
 
 const MAX_ARTWORK_BYTES: u64 = 5 * 1024 * 1024;
+const GITHUB_RELEASES_API: &str =
+    "https://api.github.com/repos/Darirok2/LocalMulti/releases/latest";
+const GITHUB_REPO_PREFIX: &str = "https://github.com/Darirok2/LocalMulti/";
 
 struct AppState {
     instance_id: u32,
     daemon: Arc<DaemonClient>,
     porthole: PortholeManager,
+    settings_lock: Mutex<settings::UiSettings>,
+    minimize_to_tray: Arc<AtomicBool>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct UpdateCheckResult {
+    current_version: String,
+    latest_version: Option<String>,
+    update_available: bool,
+    release_url: Option<String>,
+    error: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -616,7 +637,291 @@ fn resolve_unreal_shipping_exe(game_dir: &Path, fallback_exe: &Path) -> PathBuf 
         .unwrap_or_else(|| fallback_exe.to_path_buf())
 }
 
+fn parse_semver_triplet(raw: &str) -> Option<(u64, u64, u64)> {
+    let clean = raw
+        .trim()
+        .trim_start_matches(['v', 'V'])
+        .split('-')
+        .next()?;
+    let mut parts = clean.split('.');
+    let major = parts.next()?.parse::<u64>().ok()?;
+    let minor = parts.next().unwrap_or("0").parse::<u64>().ok()?;
+    let patch = parts.next().unwrap_or("0").parse::<u64>().ok()?;
+    Some((major, minor, patch))
+}
+
 #[tauri::command]
+fn get_ui_settings(app: State<'_, AppState>) -> Result<settings::UiSettings, String> {
+    let guard = app
+        .settings_lock
+        .lock()
+        .map_err(|_| "Внутренняя блокировка настроек повреждена".to_string())?;
+    Ok(guard.clone())
+}
+
+#[tauri::command]
+fn save_ui_settings(
+    app: State<'_, AppState>,
+    new_settings: settings::UiSettings,
+) -> Result<settings::UiSettings, String> {
+    let saved = settings::save_ui_settings(&local_data_root(), new_settings)?;
+    app.minimize_to_tray
+        .store(saved.minimize_to_tray, Ordering::Relaxed);
+    if let Ok(mut guard) = app.settings_lock.lock() {
+        *guard = saved.clone();
+    }
+    Ok(saved)
+}
+
+#[tauri::command]
+fn encode_palette_code(palette: settings::CustomPalette) -> Result<String, String> {
+    settings::encode_palette_code(&palette)
+}
+
+#[tauri::command]
+fn decode_palette_code(code: String) -> Result<settings::CustomPalette, String> {
+    settings::decode_palette_code(&code)
+}
+
+#[tauri::command]
+fn encode_invite_code(payload: invite::InvitePayload) -> Result<String, String> {
+    invite::encode_invite_code(&payload)
+}
+
+#[tauri::command]
+fn decode_invite_code(code: String) -> Result<invite::InvitePayload, String> {
+    invite::decode_invite_code(&code)
+}
+
+fn build_save_status_for_game(
+    app: &AppState,
+    game_id: &str,
+) -> Result<
+    (
+        GameProfile,
+        Option<PathBuf>,
+        save_manager::SaveStatusResponse,
+    ),
+    String,
+> {
+    let state = expect_state(app.daemon.send_command(IpcCommand::GetState)?)?;
+    let game = state
+        .games
+        .into_iter()
+        .find(|g| g.id == game_id)
+        .ok_or_else(|| "Выбранная игра не найдена".to_string())?;
+
+    let custom_dir = app
+        .settings_lock
+        .lock()
+        .ok()
+        .and_then(|s| s.custom_save_dirs.get(game_id).cloned());
+
+    let detected = save_manager::resolve_game_save_dir(
+        &game.inspection.game_name,
+        &game.inspection.engine,
+        Path::new(&game.inspection.game_dir),
+        custom_dir.as_deref(),
+    );
+
+    let root = local_data_root();
+    let snapshots = save_manager::list_save_snapshots(&root, game_id);
+    let snapshots_root = save_manager::snapshots_game_root(&root, game_id)
+        .to_string_lossy()
+        .to_string();
+
+    let resp = save_manager::SaveStatusResponse {
+        detected_save_dir: detected.as_ref().map(|p| p.to_string_lossy().to_string()),
+        snapshots_root,
+        snapshots,
+    };
+    Ok((game, detected, resp))
+}
+
+#[tauri::command]
+fn get_save_status(
+    app: State<'_, AppState>,
+    game_id: String,
+) -> Result<save_manager::SaveStatusResponse, String> {
+    let (_, _, resp) = build_save_status_for_game(&app, &game_id)?;
+    Ok(resp)
+}
+
+#[tauri::command]
+fn pick_save_folder(
+    app: State<'_, AppState>,
+    game_id: String,
+) -> Result<Option<save_manager::SaveStatusResponse>, String> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let (game, _, _) = build_save_status_for_game(&app, &game_id)?;
+        let ps = network::powershell_path();
+        let script = "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; Add-Type -AssemblyName System.Windows.Forms; $d = New-Object System.Windows.Forms.FolderBrowserDialog; $d.Description = 'Выберите папку сохранений игры (вне папки самой игры)'; $d.UseDescriptionForTitle = $true; if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { Write-Output $d.SelectedPath }";
+        let out = Command::new(ps)
+            .args(["-NoProfile", "-STA", "-Command", script])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .map_err(|e| format!("Ошибка диалога выбора папки: {e}"))?;
+        if !out.status.success() {
+            return Ok(None);
+        }
+        let path = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        if path.is_empty() {
+            return Ok(None);
+        }
+        save_manager::validate_save_dir_safe(
+            Path::new(&path),
+            Path::new(&game.inspection.game_dir),
+        )?;
+        let updated_settings = {
+            let mut guard = app
+                .settings_lock
+                .lock()
+                .map_err(|_| "Блокировка настроек".to_string())?;
+            guard.custom_save_dirs.insert(game_id.clone(), path);
+            guard.clone()
+        };
+        let saved = settings::save_ui_settings(&local_data_root(), updated_settings)?;
+        if let Ok(mut guard) = app.settings_lock.lock() {
+            *guard = saved;
+        }
+        let (_, _, resp) = build_save_status_for_game(&app, &game_id)?;
+        Ok(Some(resp))
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (app, game_id);
+        Ok(None)
+    }
+}
+
+#[tauri::command]
+fn create_save_snapshot(
+    app: State<'_, AppState>,
+    game_id: String,
+    note: Option<String>,
+) -> Result<save_manager::SaveStatusResponse, String> {
+    let (game, detected, _) = build_save_status_for_game(&app, &game_id)?;
+    let save_dir = detected.ok_or_else(|| {
+        "Папка сохранений игры не найдена автоматически — укажите её кнопкой «Папка сейвов»."
+            .to_string()
+    })?;
+    save_manager::create_save_snapshot(
+        &local_data_root(),
+        &game_id,
+        &save_dir,
+        Path::new(&game.inspection.game_dir),
+        note.as_deref().unwrap_or("Ручное сохранение"),
+    )?;
+    let (_, _, resp) = build_save_status_for_game(&app, &game_id)?;
+    Ok(resp)
+}
+
+#[tauri::command]
+fn restore_save_snapshot(
+    app: State<'_, AppState>,
+    game_id: String,
+    snapshot_id: String,
+) -> Result<usize, String> {
+    let (game, detected, _) = build_save_status_for_game(&app, &game_id)?;
+    let target_dir = detected.ok_or_else(|| {
+        "Папка сохранений игры не определена — укажите её перед откатом.".to_string()
+    })?;
+    save_manager::restore_save_snapshot(
+        &local_data_root(),
+        &game_id,
+        &snapshot_id,
+        &target_dir,
+        Path::new(&game.inspection.game_dir),
+    )
+}
+
+#[tauri::command]
+fn open_save_snapshots_dir(game_id: String) -> Result<(), String> {
+    let root = save_manager::snapshots_game_root(&local_data_root(), &game_id);
+    open_folder_in_explorer(root.to_string_lossy().to_string())
+}
+
+#[tauri::command]
+async fn check_github_update() -> UpdateCheckResult {
+    let current_version = env!("CARGO_PKG_VERSION").to_string();
+    let current_clone = current_version.clone();
+    let res = tauri::async_runtime::spawn_blocking(move || {
+        let bytes = http_client::https_get_bytes(
+            GITHUB_RELEASES_API,
+            256 * 1024,
+            Some("application/vnd.github+json"),
+        )?;
+        let json: serde_json::Value =
+            serde_json::from_slice(&bytes).map_err(|e| format!("Некорректный JSON ответа: {e}"))?;
+        let tag = json
+            .get("tag_name")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| "В ответе GitHub отсутствует tag_name".to_string())?;
+        let html_url = json
+            .get("html_url")
+            .and_then(|v| v.as_str())
+            .filter(|u| u.starts_with(GITHUB_REPO_PREFIX))
+            .map(|s| s.to_string());
+        let latest_num = parse_semver_triplet(tag);
+        let cur_num = parse_semver_triplet(&current_clone);
+        let update_available = match (latest_num, cur_num) {
+            (Some(l), Some(c)) => l > c,
+            _ => false,
+        };
+        Ok::<UpdateCheckResult, String>(UpdateCheckResult {
+            current_version: current_clone.clone(),
+            latest_version: Some(tag.trim_start_matches(['v', 'V']).to_string()),
+            update_available,
+            release_url: html_url,
+            error: None,
+        })
+    })
+    .await;
+
+    match res {
+        Ok(Ok(r)) => r,
+        Ok(Err(err)) => UpdateCheckResult {
+            current_version,
+            latest_version: None,
+            update_available: false,
+            release_url: None,
+            error: Some(err),
+        },
+        Err(err) => UpdateCheckResult {
+            current_version,
+            latest_version: None,
+            update_available: false,
+            release_url: None,
+            error: Some(format!("Ошибка фоновой проверки обновлений: {err}")),
+        },
+    }
+}
+
+#[tauri::command]
+fn open_release_url(url: String) -> Result<(), String> {
+    if !url.starts_with(GITHUB_REPO_PREFIX)
+        || url.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return Err("Разрешены только официальные ссылки GitHub-релиза LocalMulti".to_string());
+    }
+    #[cfg(windows)]
+    {
+        let explorer = std::env::var("SystemRoot")
+            .map(|r| format!(r"{r}\explorer.exe"))
+            .unwrap_or_else(|_| r"C:\Windows\explorer.exe".to_string());
+        Command::new(explorer)
+            .arg(&url)
+            .spawn()
+            .map_err(|e| format!("Не удалось открыть ссылку в браузере: {e}"))?;
+    }
+    Ok(())
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
 fn launch_game(
     app: State<'_, AppState>,
     game_id: String,
@@ -625,6 +930,7 @@ fn launch_game(
     game_port: Option<u16>,
     enable_overlay: Option<bool>,
     enable_offline_cloud_patch: Option<bool>,
+    mod_profile: Option<String>,
 ) -> Result<(), String> {
     let state = expect_state(app.daemon.send_command(IpcCommand::GetState)?)?;
     let game = state
@@ -673,6 +979,11 @@ fn launch_game(
         ));
     }
 
+    let profile_tag = match mod_profile.as_deref() {
+        Some("vanilla") => "vanilla",
+        _ => "coop",
+    };
+
     let mut extra_env = vec![
         (
             "LOCALMULTI_IPC_PORT".to_string(),
@@ -682,6 +993,10 @@ fn launch_game(
         (
             "LOCALMULTI_PEER_NAME".to_string(),
             state.player_name.clone(),
+        ),
+        (
+            "LOCALMULTI_MOD_PROFILE".to_string(),
+            profile_tag.to_string(),
         ),
     ];
     if let Some(room_id) = &state.session.room_id {
@@ -884,9 +1199,20 @@ fn parse_instance_id() -> u32 {
     1
 }
 
+fn show_main_window(app: &tauri::AppHandle) {
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.show();
+        let _ = window.unminimize();
+        let _ = window.set_focus();
+    }
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let instance_id = parse_instance_id();
+    let initial_settings = settings::load_ui_settings(&local_data_root());
+    let minimize_flag = Arc::new(AtomicBool::new(initial_settings.minimize_to_tray));
+    let tray_flag = Arc::clone(&minimize_flag);
 
     let app = tauri::Builder::default()
         .setup(move |app| {
@@ -898,13 +1224,72 @@ pub fn run() {
                 instance_id,
                 daemon,
                 porthole: PortholeManager::new(),
+                settings_lock: Mutex::new(initial_settings),
+                minimize_to_tray: tray_flag,
             });
+
+            if instance_id == 1 {
+                let show_item =
+                    MenuItem::with_id(app, "show", "Открыть LocalMulti", true, None::<&str>)?;
+                let quit_item = MenuItem::with_id(app, "quit", "Выход", true, None::<&str>)?;
+                let menu = Menu::with_items(app, &[&show_item, &quit_item])?;
+
+                let mut builder = TrayIconBuilder::new()
+                    .menu(&menu)
+                    .tooltip("LocalMulti")
+                    .show_menu_on_left_click(false)
+                    .on_menu_event(|app_handle, event| match event.id.as_ref() {
+                        "show" => show_main_window(app_handle),
+                        "quit" => app_handle.exit(0),
+                        _ => {}
+                    })
+                    .on_tray_icon_event(|tray, event| {
+                        if let TrayIconEvent::Click {
+                            button: MouseButton::Left,
+                            button_state: MouseButtonState::Up,
+                            ..
+                        } = event
+                        {
+                            show_main_window(tray.app_handle());
+                        }
+                    });
+                if let Some(icon) = app.default_window_icon().cloned() {
+                    builder = builder.icon(icon);
+                }
+                let _tray = builder.build(app)?;
+            }
+
             Ok(())
+        })
+        .on_window_event(move |window, event| {
+            if instance_id == 1 && window.label() == "main" {
+                if let WindowEvent::CloseRequested { api, .. } = event {
+                    if let Some(state) = window.app_handle().try_state::<AppState>() {
+                        if state.minimize_to_tray.load(Ordering::Relaxed) {
+                            api.prevent_close();
+                            let _ = window.hide();
+                        }
+                    }
+                }
+            }
         })
         .invoke_handler(tauri::generate_handler![
             get_bootstrap_info,
             get_state,
             get_bridges_status,
+            get_ui_settings,
+            save_ui_settings,
+            encode_palette_code,
+            decode_palette_code,
+            encode_invite_code,
+            decode_invite_code,
+            get_save_status,
+            pick_save_folder,
+            create_save_snapshot,
+            restore_save_snapshot,
+            open_save_snapshots_dir,
+            check_github_update,
+            open_release_url,
             pick_game_folder,
             pick_bridge_file,
             pick_mod_file,
@@ -948,4 +1333,18 @@ pub fn run() {
             }
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_semver_triplets_for_update_check() {
+        assert_eq!(parse_semver_triplet("v0.4.0"), Some((0, 4, 0)));
+        assert_eq!(parse_semver_triplet("0.3.2-beta"), Some((0, 3, 2)));
+        assert_eq!(parse_semver_triplet("V1.2.10"), Some((1, 2, 10)));
+        assert!(parse_semver_triplet("v0.4.0").unwrap() > parse_semver_triplet("0.3.2").unwrap());
+        assert_eq!(parse_semver_triplet("invalid"), None);
+    }
 }

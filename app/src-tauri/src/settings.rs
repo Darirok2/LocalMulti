@@ -1,0 +1,290 @@
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct CustomPalette {
+    pub bg: String,
+    pub surface: String,
+    pub border: String,
+    pub text: String,
+    pub accent: String,
+    pub ok: String,
+}
+
+impl Default for CustomPalette {
+    fn default() -> Self {
+        Self {
+            bg: "#0B0E14".to_string(),
+            surface: "#131822".to_string(),
+            border: "#232D42".to_string(),
+            text: "#E6EAF0".to_string(),
+            accent: "#3B82F6".to_string(),
+            ok: "#22C55E".to_string(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct LastSessionInfo {
+    pub game_id: String,
+    pub game_name: String,
+    pub room_name: String,
+    pub invite_code: String,
+    pub porthole_code: Option<String>,
+    pub direct_addr: Option<String>,
+    pub role: String,
+}
+
+fn default_ui_mode() -> String {
+    "simple".to_string()
+}
+
+fn default_theme_preset() -> String {
+    "1A_electric_cobalt".to_string()
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct UiSettings {
+    #[serde(default = "default_ui_mode")]
+    pub ui_mode: String,
+    #[serde(default = "default_theme_preset")]
+    pub theme_preset: String,
+    #[serde(default)]
+    pub custom_palette: CustomPalette,
+    #[serde(default = "default_true")]
+    pub minimize_to_tray: bool,
+    #[serde(default = "default_true")]
+    pub check_updates_on_start: bool,
+    #[serde(default)]
+    pub last_session: Option<LastSessionInfo>,
+    #[serde(default)]
+    pub mod_profiles: BTreeMap<String, String>,
+    #[serde(default)]
+    pub custom_save_dirs: BTreeMap<String, String>,
+}
+
+impl Default for UiSettings {
+    fn default() -> Self {
+        Self {
+            ui_mode: default_ui_mode(),
+            theme_preset: default_theme_preset(),
+            custom_palette: CustomPalette::default(),
+            minimize_to_tray: true,
+            check_updates_on_start: true,
+            last_session: None,
+            mod_profiles: BTreeMap::new(),
+            custom_save_dirs: BTreeMap::new(),
+        }
+    }
+}
+
+/// Validates and normalizes a `#RRGGBB` hexadecimal color string.
+pub fn sanitize_hex_color(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    let hex = trimmed.strip_prefix('#').unwrap_or(trimmed);
+    if hex.len() != 6 || !hex.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Err(format!(
+            "Некорректный цвет '{raw}' — ожидается формат #RRGGBB"
+        ));
+    }
+    Ok(format!("#{}", hex.to_ascii_uppercase()))
+}
+
+impl CustomPalette {
+    /// Returns a validated palette where every field conforms to `#RRGGBB`.
+    pub fn validated(&self) -> Result<Self, String> {
+        Ok(Self {
+            bg: sanitize_hex_color(&self.bg)?,
+            surface: sanitize_hex_color(&self.surface)?,
+            border: sanitize_hex_color(&self.border)?,
+            text: sanitize_hex_color(&self.text)?,
+            accent: sanitize_hex_color(&self.accent)?,
+            ok: sanitize_hex_color(&self.ok)?,
+        })
+    }
+}
+
+impl UiSettings {
+    /// Normalizes and validates user settings before persistence.
+    pub fn normalized(mut self) -> Result<Self, String> {
+        self.ui_mode = match self.ui_mode.as_str() {
+            "simple" | "pro" => self.ui_mode,
+            _ => default_ui_mode(),
+        };
+        self.theme_preset = match self.theme_preset.as_str() {
+            "1A_electric_cobalt" | "1B_cyber_cyan" | "1C_signal_amber" | "custom" => {
+                self.theme_preset
+            }
+            _ => default_theme_preset(),
+        };
+        self.custom_palette = self.custom_palette.validated()?;
+
+        let mut clean_profiles = BTreeMap::new();
+        for (k, v) in self.mod_profiles {
+            if !k.trim().is_empty() && (v == "vanilla" || v == "coop") {
+                clean_profiles.insert(k, v);
+            }
+        }
+        self.mod_profiles = clean_profiles;
+
+        let mut clean_save_dirs = BTreeMap::new();
+        for (k, v) in self.custom_save_dirs {
+            let trimmed = v.trim();
+            if !k.trim().is_empty() && !trimmed.is_empty() {
+                clean_save_dirs.insert(k, trimmed.to_string());
+            }
+        }
+        self.custom_save_dirs = clean_save_dirs;
+
+        if let Some(ref mut ls) = self.last_session {
+            ls.game_id = localmulti_protocol::sanitize_text(&ls.game_id, 128);
+            ls.game_name = localmulti_protocol::sanitize_text(&ls.game_name, 96);
+            ls.room_name = localmulti_protocol::sanitize_text(&ls.room_name, 64);
+            ls.invite_code = localmulti_protocol::sanitize_text(&ls.invite_code, 1024);
+            ls.role = if ls.role == "hosting" {
+                "hosting".to_string()
+            } else {
+                "joined".to_string()
+            };
+        }
+        Ok(self)
+    }
+}
+
+/// Encodes a palette into a compact shareable string `LM-THEME:...`.
+pub fn encode_palette_code(palette: &CustomPalette) -> Result<String, String> {
+    let valid = palette.validated()?;
+    let strip = |c: &str| c.trim_start_matches('#').to_ascii_uppercase();
+    Ok(format!(
+        "LM-THEME:{}-{}-{}-{}-{}-{}",
+        strip(&valid.bg),
+        strip(&valid.surface),
+        strip(&valid.border),
+        strip(&valid.text),
+        strip(&valid.accent),
+        strip(&valid.ok),
+    ))
+}
+
+/// Decodes an `LM-THEME:RRGGBB-...` string back into a validated palette.
+pub fn decode_palette_code(raw: &str) -> Result<CustomPalette, String> {
+    let trimmed = raw.trim();
+    let body = trimmed
+        .strip_prefix("LM-THEME:")
+        .or_else(|| trimmed.strip_prefix("lm-theme:"))
+        .ok_or_else(|| "Код палитры должен начинаться с LM-THEME:".to_string())?;
+    let parts: Vec<&str> = body.split('-').collect();
+    if parts.len() != 6 {
+        return Err("Ожидалось 6 цветов в коде палитры".to_string());
+    }
+    let palette = CustomPalette {
+        bg: sanitize_hex_color(parts[0])?,
+        surface: sanitize_hex_color(parts[1])?,
+        border: sanitize_hex_color(parts[2])?,
+        text: sanitize_hex_color(parts[3])?,
+        accent: sanitize_hex_color(parts[4])?,
+        ok: sanitize_hex_color(parts[5])?,
+    };
+    Ok(palette)
+}
+
+fn settings_file_path(data_root: &Path) -> PathBuf {
+    data_root.join("ui-settings.json")
+}
+
+/// Loads UI settings from disk, falling back to safe defaults if missing or unreadable.
+pub fn load_ui_settings(data_root: &Path) -> UiSettings {
+    let path = settings_file_path(data_root);
+    let Ok(raw) = fs::read_to_string(&path) else {
+        return UiSettings::default();
+    };
+    serde_json::from_str::<UiSettings>(&raw)
+        .ok()
+        .and_then(|s| s.normalized().ok())
+        .unwrap_or_default()
+}
+
+/// Atomically persists validated UI settings to `ui-settings.json`.
+pub fn save_ui_settings(data_root: &Path, settings: UiSettings) -> Result<UiSettings, String> {
+    let clean = settings.normalized()?;
+    fs::create_dir_all(data_root).map_err(|e| format!("Не удалось создать папку настроек: {e}"))?;
+    let target = settings_file_path(data_root);
+    let tmp = data_root.join("ui-settings.json.tmp");
+    let json = serde_json::to_string_pretty(&clean)
+        .map_err(|e| format!("Ошибка сериализации настроек: {e}"))?;
+    fs::write(&tmp, json.as_bytes()).map_err(|e| format!("Ошибка записи настроек: {e}"))?;
+    if target.exists() {
+        let _ = fs::remove_file(&target);
+    }
+    fs::rename(&tmp, &target).map_err(|e| format!("Ошибка сохранения настроек: {e}"))?;
+    Ok(clean)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_root(tag: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("localmulti_settings_{tag}_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn validates_hex_and_palette_roundtrip() {
+        assert_eq!(sanitize_hex_color("#3b82f6").unwrap(), "#3B82F6");
+        assert_eq!(sanitize_hex_color("22c55e").unwrap(), "#22C55E");
+        assert!(sanitize_hex_color("#XYZ123").is_err());
+        assert!(sanitize_hex_color("#12345").is_err());
+
+        let palette = CustomPalette {
+            bg: "#10141c".to_string(),
+            surface: "#18202c".to_string(),
+            border: "#2a3548".to_string(),
+            text: "#f0f4f8".to_string(),
+            accent: "#06b6d4".to_string(),
+            ok: "#10b981".to_string(),
+        };
+        let code = encode_palette_code(&palette).unwrap();
+        assert_eq!(code, "LM-THEME:10141C-18202C-2A3548-F0F4F8-06B6D4-10B981");
+        let decoded = decode_palette_code(&code).unwrap();
+        assert_eq!(decoded, palette.validated().unwrap());
+        assert!(decode_palette_code("INVALID:111111").is_err());
+    }
+
+    #[test]
+    fn atomic_settings_save_and_load_roundtrip() {
+        let root = temp_root("roundtrip");
+        let mut s = UiSettings {
+            ui_mode: "pro".to_string(),
+            theme_preset: "custom".to_string(),
+            minimize_to_tray: false,
+            ..Default::default()
+        };
+        s.mod_profiles
+            .insert("game-1".to_string(), "vanilla".to_string());
+
+        let saved = save_ui_settings(&root, s).unwrap();
+        let loaded = load_ui_settings(&root);
+        assert_eq!(saved, loaded);
+        assert_eq!(loaded.ui_mode, "pro");
+        assert!(!loaded.minimize_to_tray);
+        assert_eq!(
+            loaded.mod_profiles.get("game-1").map(String::as_str),
+            Some("vanilla")
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+}

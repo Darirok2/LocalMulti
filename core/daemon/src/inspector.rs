@@ -397,6 +397,24 @@ fn detect_networking_stack(dir: &Path) -> Vec<String> {
     {
         stack.push("Photon".to_string());
     }
+    if file_names.contains("unity.services.authentication.dll") {
+        stack.push("Unity.Services.Authentication".to_string());
+    }
+    if file_names.contains("unity.services.cloudsave.dll") {
+        stack.push("Unity.Services.CloudSave".to_string());
+    }
+    if file_names
+        .iter()
+        .any(|n| n.starts_with("unity.services.relay") && n.ends_with(".dll"))
+    {
+        stack.push("Unity Relay".to_string());
+    }
+    if file_names
+        .iter()
+        .any(|n| n.starts_with("playfab") && n.ends_with(".dll"))
+    {
+        stack.push("PlayFab".to_string());
+    }
 
     stack
 }
@@ -408,8 +426,15 @@ fn recommend_mode(stack: &[String]) -> String {
     let has_steam = stack.iter().any(|s| s.starts_with("Steamworks"));
     let has_purr = stack.iter().any(|s| s == "PurrNet");
     let has_eos = stack.iter().any(|s| s == "Epic Online Services");
-    if has_steam && has_purr {
+    let has_photon = stack.iter().any(|s| s == "Photon");
+    let has_unity_auth = stack.iter().any(|s| s == "Unity.Services.Authentication");
+
+    if has_photon && !has_steam && !has_eos {
+        "Облако Photon (требуется Steam или мод-транспорт)".to_string()
+    } else if has_steam && has_purr {
         "Мультиплеер (Steamworks / PurrNet LAN Bridge)".to_string()
+    } else if has_steam && has_unity_auth {
+        "Мультиплеер (Steam LAN-мост + Unity Offline)".to_string()
     } else if has_steam {
         "Мультиплеер (Steamworks LAN Bridge)".to_string()
     } else if has_eos {
@@ -1317,6 +1342,44 @@ mod tests {
             Some(PathBuf::from(r"C:\Games\CoopQuest"))
         );
         assert_eq!(parse_epic_item_install_dir(epic_ue_item), None);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn detects_photon_and_unity_services_and_recommends_modes() {
+        let root = make_temp_dir("cloud_detect");
+
+        // 1. Photon-only Unity game
+        let photon_dir = root.join("PhotonGame");
+        let photon_managed = photon_dir.join("PhotonGame_Data").join("Managed");
+        fs::create_dir_all(&photon_managed).unwrap();
+        fs::write(photon_dir.join("PhotonGame.exe"), b"MZ").unwrap();
+        fs::write(photon_dir.join("UnityPlayer.dll"), b"u").unwrap();
+        fs::write(photon_managed.join("PhotonUnityNetworking.dll"), b"p").unwrap();
+        let photon_insp = inspect_game_dir(&photon_dir).unwrap();
+        assert!(photon_insp.networking_stack.iter().any(|s| s == "Photon"));
+        assert!(photon_insp.recommended_mode.contains("Photon"));
+
+        // 2. Steamworks + Unity.Services.Authentication + CloudSave game
+        let ugs_dir = root.join("UgsGame");
+        let ugs_managed = ugs_dir.join("UgsGame_Data").join("Managed");
+        fs::create_dir_all(&ugs_managed).unwrap();
+        fs::write(ugs_dir.join("UgsGame.exe"), b"MZ").unwrap();
+        fs::write(ugs_dir.join("UnityPlayer.dll"), b"u").unwrap();
+        fs::write(ugs_managed.join("steam_api64.dll"), b"s").unwrap();
+        fs::write(ugs_managed.join("Unity.Services.Authentication.dll"), b"a").unwrap();
+        fs::write(ugs_managed.join("Unity.Services.CloudSave.dll"), b"c").unwrap();
+        let ugs_insp = inspect_game_dir(&ugs_dir).unwrap();
+        assert!(ugs_insp
+            .networking_stack
+            .iter()
+            .any(|s| s == "Unity.Services.Authentication"));
+        assert!(ugs_insp
+            .networking_stack
+            .iter()
+            .any(|s| s == "Unity.Services.CloudSave"));
+        assert!(ugs_insp.recommended_mode.contains("Unity Offline"));
 
         let _ = fs::remove_dir_all(&root);
     }
