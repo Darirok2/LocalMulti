@@ -22,10 +22,7 @@ New-Item -ItemType Directory -Force -Path $portableDir | Out-Null
 Copy-Item "target\release\localmulti-app.exe" (Join-Path $portableDir "LocalMulti.exe") -Force
 Copy-Item "target\release\localmulti-daemon.exe" (Join-Path $portableDir "localmulti-daemon.exe") -Force
 Copy-Item "target\release\localmulti_bridge.dll" (Join-Path $portableDir "localmulti_bridge.dll") -Force
-
-if (-not (Test-Path (Join-Path $portableDir "КАК_ЗАПУСТИТЬ.txt"))) {
-    Copy-Item "README.md" (Join-Path $portableDir "КАК_ЗАПУСТИТЬ.txt") -Force
-}
+Remove-Item (Join-Path $portableDir "КАК_ЗАПУСТИТЬ.txt") -Force -ErrorAction SilentlyContinue
 
 Write-Host "[2/5] Creating Portable ZIP..." -ForegroundColor Cyan
 $portableZip = Join-Path $distRoot "LocalMulti-Portable-$Version-win64.zip"
