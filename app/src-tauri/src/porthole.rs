@@ -1,3 +1,4 @@
+use crate::job_object::ChildJobObject;
 use serde::Serialize;
 use serde_json::Value;
 use std::fs;
@@ -27,14 +28,34 @@ pub struct PortholeStatus {
     pub game_endpoint: Option<String>,
 }
 
+#[derive(Default)]
+struct PortholeState {
+    custom_exe: Option<PathBuf>,
+    active_child: Option<Child>,
+    active_mode: Option<String>,
+    share_code: Option<String>,
+    local_endpoint: Option<String>,
+    game_port: Option<u16>,
+    game_endpoint: Option<String>,
+}
+
+impl PortholeState {
+    fn clear_active(&mut self) {
+        if let Some(mut child) = self.active_child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        self.active_mode = None;
+        self.share_code = None;
+        self.local_endpoint = None;
+        self.game_port = None;
+        self.game_endpoint = None;
+    }
+}
+
 pub struct PortholeManager {
-    custom_exe: Mutex<Option<PathBuf>>,
-    active_child: Mutex<Option<Child>>,
-    active_mode: Mutex<Option<String>>,
-    share_code: Mutex<Option<String>>,
-    local_endpoint: Mutex<Option<String>>,
-    game_port: Mutex<Option<u16>>,
-    game_endpoint: Mutex<Option<String>>,
+    state: Mutex<PortholeState>,
+    job: ChildJobObject,
 }
 
 impl Default for PortholeManager {
@@ -46,13 +67,8 @@ impl Default for PortholeManager {
 impl PortholeManager {
     pub fn new() -> Self {
         Self {
-            custom_exe: Mutex::new(None),
-            active_child: Mutex::new(None),
-            active_mode: Mutex::new(None),
-            share_code: Mutex::new(None),
-            local_endpoint: Mutex::new(None),
-            game_port: Mutex::new(None),
-            game_endpoint: Mutex::new(None),
+            state: Mutex::new(PortholeState::default()),
+            job: ChildJobObject::new(),
         }
     }
 
@@ -60,25 +76,35 @@ impl PortholeManager {
         if !path.is_file() {
             return Err(format!("Файл не найден: {}", path.display()));
         }
-        *self.custom_exe.lock().unwrap() = Some(path);
-        Ok(self.status())
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.custom_exe = Some(path);
+        Ok(Self::build_status(&st))
     }
 
     pub fn status(&self) -> PortholeStatus {
-        let exe = self.find_porthole_exe();
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        Self::build_status(&st)
+    }
+
+    fn build_status(st: &PortholeState) -> PortholeStatus {
+        let exe = Self::find_porthole_exe_with_custom(st.custom_exe.as_deref());
         PortholeStatus {
             available: exe.is_some(),
             exe_path: exe.map(|p| p.to_string_lossy().to_string()),
-            active_mode: self.active_mode.lock().unwrap().clone(),
-            share_code: self.share_code.lock().unwrap().clone(),
-            local_endpoint: self.local_endpoint.lock().unwrap().clone(),
-            game_port: *self.game_port.lock().unwrap(),
-            game_endpoint: self.game_endpoint.lock().unwrap().clone(),
+            active_mode: st.active_mode.clone(),
+            share_code: st.share_code.clone(),
+            local_endpoint: st.local_endpoint.clone(),
+            game_port: st.game_port,
+            game_endpoint: st.game_endpoint.clone(),
         }
     }
 
     pub fn open_gui(&self) -> Result<(), String> {
-        let exe = self.find_porthole_exe().ok_or_else(|| {
+        let exe = {
+            let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            Self::find_porthole_exe_with_custom(st.custom_exe.as_deref())
+        }
+        .ok_or_else(|| {
             "porthole.exe не найден. Установите Porthole в Steam или укажите путь вручную."
                 .to_string()
         })?;
@@ -113,11 +139,14 @@ impl PortholeManager {
         if port < 1024 {
             return Err("Некорректный порт для Porthole".to_string());
         }
-        let exe = self.find_porthole_exe().ok_or_else(|| {
-            "porthole.exe не найден. Укажите его путь во вкладке «Диагностика и Мост»".to_string()
-        })?;
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let exe =
+            Self::find_porthole_exe_with_custom(st.custom_exe.as_deref()).ok_or_else(|| {
+                "porthole.exe не найден. Укажите его путь во вкладке «Диагностика и Мост»"
+                    .to_string()
+            })?;
 
-        self.stop();
+        st.clear_active();
 
         let cfg_path = ensure_isolated_config_file()?;
         let effective_game_port = game_port.filter(|&gp| gp >= 1024 && gp != port);
@@ -144,6 +173,7 @@ impl PortholeManager {
         let mut child = cmd
             .spawn()
             .map_err(|e| format!("Не удалось запустить Porthole: {e}"))?;
+        self.job.assign_child(&child);
 
         let stdout = child.stdout.take();
         let stderr = child.stderr.take();
@@ -156,24 +186,26 @@ impl PortholeManager {
             }
         };
 
-        *self.active_child.lock().unwrap() = Some(child);
-        *self.active_mode.lock().unwrap() = Some("expose".to_string());
-        *self.share_code.lock().unwrap() = Some(code);
-        *self.local_endpoint.lock().unwrap() = Some(format!("127.0.0.1:{port}"));
-        *self.game_port.lock().unwrap() = effective_game_port;
-        *self.game_endpoint.lock().unwrap() =
-            effective_game_port.map(|gp| format!("127.0.0.1:{gp}"));
+        st.active_child = Some(child);
+        st.active_mode = Some("expose".to_string());
+        st.share_code = Some(code);
+        st.local_endpoint = Some(format!("127.0.0.1:{port}"));
+        st.game_port = effective_game_port;
+        st.game_endpoint = effective_game_port.map(|gp| format!("127.0.0.1:{gp}"));
 
-        Ok(self.status())
+        Ok(Self::build_status(&st))
     }
 
     pub fn connect(&self, share_code: &str) -> Result<PortholeStatus, String> {
         let valid_code = validate_share_code(share_code)?;
-        let exe = self.find_porthole_exe().ok_or_else(|| {
-            "porthole.exe не найден. Укажите его путь во вкладке «Диагностика и Мост»".to_string()
-        })?;
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let exe =
+            Self::find_porthole_exe_with_custom(st.custom_exe.as_deref()).ok_or_else(|| {
+                "porthole.exe не найден. Укажите его путь во вкладке «Диагностика и Мост»"
+                    .to_string()
+            })?;
 
-        self.stop();
+        st.clear_active();
 
         let cfg_path = ensure_isolated_config_file()?;
         let mut cmd = Command::new(&exe);
@@ -197,6 +229,7 @@ impl PortholeManager {
         let mut child = cmd
             .spawn()
             .map_err(|e| format!("Не удалось запустить Porthole connect: {e}"))?;
+        self.job.assign_child(&child);
 
         let stdout = child.stdout.take();
         let stderr = child.stderr.take();
@@ -218,20 +251,22 @@ impl PortholeManager {
             .cloned();
         let secondary_port = secondary_ep.as_deref().and_then(extract_endpoint_port);
 
-        *self.active_child.lock().unwrap() = Some(child);
-        *self.active_mode.lock().unwrap() = Some("connect".to_string());
-        *self.share_code.lock().unwrap() = Some(valid_code);
-        *self.local_endpoint.lock().unwrap() = primary_ep;
-        *self.game_port.lock().unwrap() = secondary_port;
-        *self.game_endpoint.lock().unwrap() = secondary_ep;
+        st.active_child = Some(child);
+        st.active_mode = Some("connect".to_string());
+        st.share_code = Some(valid_code);
+        st.local_endpoint = primary_ep;
+        st.game_port = secondary_port;
+        st.game_endpoint = secondary_ep;
 
-        Ok(self.status())
+        Ok(Self::build_status(&st))
     }
 
     pub fn run_selftest(&self) -> Result<String, String> {
-        let exe = self
-            .find_porthole_exe()
-            .ok_or_else(|| "porthole.exe не найден".to_string())?;
+        let exe = {
+            let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            Self::find_porthole_exe_with_custom(st.custom_exe.as_deref())
+        }
+        .ok_or_else(|| "porthole.exe не найден".to_string())?;
         let cfg_path = ensure_isolated_config_file()?;
         let mut cmd = Command::new(&exe);
         if let Some(dir) = exe.parent() {
@@ -247,64 +282,89 @@ impl PortholeManager {
         let mut child = cmd
             .spawn()
             .map_err(|e| format!("Не удалось запустить selftest Porthole: {e}"))?;
+        self.job.assign_child(&child);
+
+        let (tx, rx) = mpsc::channel();
+        spawn_pipe_collector(child.stdout.take(), tx.clone(), false);
+        spawn_pipe_collector(child.stderr.take(), tx, true);
+
         let deadline = std::time::Instant::now() + Duration::from_secs(6);
-        loop {
-            match child.try_wait() {
-                Ok(Some(status)) => {
-                    let out = child
-                        .wait_with_output()
-                        .map_err(|e| format!("Ошибка чтения вывода Porthole: {e}"))?;
-                    let stdout_s = String::from_utf8_lossy(&out.stdout).trim().to_string();
-                    let stderr_s = String::from_utf8_lossy(&out.stderr).trim().to_string();
-                    if status.success() {
-                        return Ok(if !stdout_s.is_empty() {
-                            stdout_s
-                        } else {
-                            "Porthole selftest пройден".to_string()
-                        });
+        let mut stdout_lines = Vec::new();
+        let mut stderr_lines = Vec::new();
+
+        let exit_status = loop {
+            while let Ok(item) = rx.try_recv() {
+                match item {
+                    PipeLine::Stdout(s) if !s.is_empty() && stdout_lines.len() < 16 => {
+                        stdout_lines.push(s);
                     }
-                    let msg = if !stderr_s.is_empty() {
-                        stderr_s
-                    } else {
-                        stdout_s
-                    };
-                    return Err(format_porthole_error(
-                        "Porthole selftest завершился с ошибкой",
-                        &[msg],
-                    ));
+                    PipeLine::Stderr(s) if !s.is_empty() && stderr_lines.len() < 16 => {
+                        stderr_lines.push(s);
+                    }
+                    _ => {}
                 }
+            }
+
+            match child.try_wait() {
+                Ok(Some(status)) => break status,
                 Ok(None) => {
                     if std::time::Instant::now() >= deadline {
                         let _ = child.kill();
                         let _ = child.wait();
                         return Err("Таймаут selftest Porthole (6 сек)".to_string());
                     }
-                    std::thread::sleep(Duration::from_millis(80));
+                    std::thread::sleep(Duration::from_millis(50));
                 }
                 Err(e) => {
                     let _ = child.kill();
+                    let _ = child.wait();
                     return Err(format!("Ошибка ожидания Porthole selftest: {e}"));
                 }
             }
+        };
+
+        while let Ok(item) = rx.recv_timeout(Duration::from_millis(60)) {
+            match item {
+                PipeLine::Stdout(s) if !s.is_empty() && stdout_lines.len() < 16 => {
+                    stdout_lines.push(s);
+                }
+                PipeLine::Stderr(s) if !s.is_empty() && stderr_lines.len() < 16 => {
+                    stderr_lines.push(s);
+                }
+                _ => {}
+            }
+        }
+
+        let stdout_s = stdout_lines.join(" | ");
+        let stderr_s = stderr_lines.join(" | ");
+        if exit_status.success() {
+            Ok(if !stdout_s.is_empty() {
+                stdout_s
+            } else {
+                "Porthole selftest пройден".to_string()
+            })
+        } else {
+            let msg = if !stderr_s.is_empty() {
+                stderr_s
+            } else {
+                stdout_s
+            };
+            Err(format_porthole_error(
+                "Porthole selftest завершился с ошибкой",
+                &[msg],
+            ))
         }
     }
 
     pub fn stop(&self) {
-        if let Some(mut child) = self.active_child.lock().unwrap().take() {
-            let _ = child.kill();
-            let _ = child.wait();
-        }
-        *self.active_mode.lock().unwrap() = None;
-        *self.share_code.lock().unwrap() = None;
-        *self.local_endpoint.lock().unwrap() = None;
-        *self.game_port.lock().unwrap() = None;
-        *self.game_endpoint.lock().unwrap() = None;
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.clear_active();
     }
 
-    fn find_porthole_exe(&self) -> Option<PathBuf> {
-        if let Some(custom) = self.custom_exe.lock().unwrap().as_ref() {
+    fn find_porthole_exe_with_custom(custom: Option<&Path>) -> Option<PathBuf> {
+        if let Some(custom) = custom {
             if custom.is_file() {
-                return Some(custom.clone());
+                return Some(custom.to_path_buf());
             }
         }
 

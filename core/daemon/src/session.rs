@@ -16,7 +16,7 @@ use localmulti_protocol::{
     PROTOCOL_VERSION,
 };
 use localmulti_transport::lan::LanTransport;
-use localmulti_transport::Transport;
+use localmulti_transport::{Transport, TransportError};
 use rand::RngCore;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -32,6 +32,8 @@ const JOIN_TIMEOUT: Duration = Duration::from_secs(6);
 const RECONNECT_INTERVAL: Duration = Duration::from_secs(3);
 const MAX_RECONNECT_ATTEMPTS: u8 = 10;
 const MAX_SHARED_SAVE_BYTES: u64 = 100 * 1024 * 1024;
+const MAX_PACKETS_PER_TICK: usize = 64;
+const MAX_DISCOVERED_ROOMS: usize = 64;
 
 #[derive(Debug, Clone)]
 struct RemotePeer {
@@ -135,7 +137,7 @@ enum ActiveSession {
         shared_save: Option<SharedSaveOffer>,
         shared_bridges: SharedBridgeSlots,
         remote_peers: Vec<RemotePeer>,
-        last_beacon_at: Instant,
+        last_beacon_at: Option<Instant>,
     },
     Joining {
         host_addr: SocketAddr,
@@ -212,6 +214,7 @@ impl SessionManager {
         .map_err(|e| format!("Ошибка инициализации LAN-транспорта: {e}"))?;
 
         let actual_discovery_port = transport.local_discovery_port();
+        let effective_bind_ip = transport.effective_bind_ip();
 
         let mut games = Vec::new();
         for dir_str in &cfg.game_dirs {
@@ -243,7 +246,7 @@ impl SessionManager {
             transport,
             peer_id,
             player_name,
-            bind_ip,
+            bind_ip: effective_bind_ip,
             broadcast_addrs,
             local_loopback_discovery: cfg.local_loopback_discovery,
             discovery_port: actual_discovery_port,
@@ -635,7 +638,7 @@ impl SessionManager {
             .map_err(|e| format!("Не удалось обновить сетевой интерфейс: {e}"))?;
 
         self.player_name = valid_name;
-        self.bind_ip = parsed_ip;
+        self.bind_ip = self.transport.effective_bind_ip();
         self.broadcast_addrs = parsed_bcast;
         self.local_loopback_discovery = local_loopback_discovery;
         self.save_config()?;
@@ -699,7 +702,7 @@ impl SessionManager {
             shared_save: None,
             shared_bridges: SharedBridgeSlots::default(),
             remote_peers: Vec::new(),
-            last_beacon_at: Instant::now() - BEACON_INTERVAL,
+            last_beacon_at: None,
         };
         self.send_beacon_if_hosting();
         self.dirty = true;
@@ -988,12 +991,22 @@ impl SessionManager {
         let mut logs = Vec::new();
         let now = Instant::now();
 
-        while let Ok(Some(msg)) = self.transport.poll_discovery() {
-            self.handle_discovery_packet(msg.from, msg.packet, now);
+        for _ in 0..MAX_PACKETS_PER_TICK {
+            match self.transport.poll_discovery() {
+                Ok(Some(msg)) => self.handle_discovery_packet(msg.from, msg.packet, now),
+                Ok(None) => break,
+                Err(TransportError::Protocol(_)) => continue,
+                Err(_) => break,
+            }
         }
 
-        while let Ok(Some(msg)) = self.transport.poll_packet() {
-            self.handle_session_packet(msg.from, msg.packet, now, &mut logs);
+        for _ in 0..MAX_PACKETS_PER_TICK {
+            match self.transport.poll_packet() {
+                Ok(Some(msg)) => self.handle_session_packet(msg.from, msg.packet, now, &mut logs),
+                Ok(None) => break,
+                Err(TransportError::Protocol(_)) => continue,
+                Err(_) => break,
+            }
         }
 
         let prev_room_count = self.discovered_rooms.len();
@@ -1012,8 +1025,12 @@ impl SessionManager {
                 room_id,
                 ..
             } => {
-                if now.duration_since(*last_beacon_at) >= BEACON_INTERVAL {
-                    *last_beacon_at = now;
+                let due = match last_beacon_at {
+                    None => true,
+                    Some(prev) => now.duration_since(*prev) >= BEACON_INTERVAL,
+                };
+                if due {
+                    *last_beacon_at = Some(now);
                     self.send_beacon_if_hosting();
                 } else {
                     let before = remote_peers.len();
@@ -1184,6 +1201,19 @@ impl SessionManager {
                 None => true,
             };
 
+            if !self.discovered_rooms.contains_key(&room_id)
+                && self.discovered_rooms.len() >= MAX_DISCOVERED_ROOMS
+            {
+                if let Some(oldest_key) = self
+                    .discovered_rooms
+                    .iter()
+                    .min_by_key(|(_, entry)| entry.last_seen)
+                    .map(|(k, _)| k.clone())
+                {
+                    self.discovered_rooms.remove(&oldest_key);
+                }
+            }
+
             self.discovered_rooms.insert(
                 room_id,
                 DiscoveredRoomEntry {
@@ -1254,6 +1284,16 @@ impl SessionManager {
                     if let Some(existing) =
                         remote_peers.iter_mut().find(|p| p.info.peer_id == peer_id)
                     {
+                        if existing.sock_addr.ip() != from.ip() {
+                            let _ = self.transport.send_packet(
+                                from,
+                                &LanPacket::JoinReject {
+                                    reason: "Конфликт идентификатора участника с другого IP"
+                                        .to_string(),
+                                },
+                            );
+                            return;
+                        }
                         existing.sock_addr = from;
                         existing.last_seen = now;
                         existing.info.player_name = player_name.clone();
@@ -1336,16 +1376,21 @@ impl SessionManager {
                 shared_eos_bridge,
                 shared_bepinex_loader,
             } => {
-                let (expected_host, was_reconnecting) = match &self.active {
-                    ActiveSession::Joining { host_addr, .. } => (Some(*host_addr), false),
-                    ActiveSession::Reconnecting { host_addr, .. } => (Some(*host_addr), true),
-                    _ => (None, false),
+                let (expected_host, local_game_id, was_reconnecting) = match &self.active {
+                    ActiveSession::Joining {
+                        host_addr, game_id, ..
+                    } => (Some(*host_addr), Some(game_id.clone()), false),
+                    ActiveSession::Reconnecting {
+                        host_addr, game_id, ..
+                    } => (Some(*host_addr), Some(game_id.clone()), true),
+                    _ => (None, None, false),
                 };
                 if expected_host == Some(from) {
+                    let effective_game_id = local_game_id.unwrap_or(game_id);
                     self.active = ActiveSession::Joined {
                         room_id,
                         room_name: room_name.clone(),
-                        game_id,
+                        game_id: effective_game_id,
                         game_name,
                         host_addr: from,
                         max_players,
@@ -1452,11 +1497,11 @@ impl SessionManager {
                 } => {
                     if *active_room == room_id {
                         let mut matched = false;
-                        if let Some(p) = remote_peers.iter_mut().find(|p| p.info.peer_id == peer_id)
+                        if let Some(p) = remote_peers
+                            .iter_mut()
+                            .find(|p| p.info.peer_id == peer_id && p.sock_addr == from)
                         {
                             p.last_seen = now;
-                            p.sock_addr = from;
-                            p.info.addr = from.to_string();
                             matched = true;
                         }
                         if matched {
@@ -1506,8 +1551,9 @@ impl SessionManager {
                     } => {
                         if *active_room == room_id {
                             let mut changed = false;
-                            if let Some(p) =
-                                remote_peers.iter_mut().find(|p| p.info.peer_id == peer_id)
+                            if let Some(p) = remote_peers
+                                .iter_mut()
+                                .find(|p| p.info.peer_id == peer_id && p.sock_addr == from)
                             {
                                 p.last_seen = now;
                                 if p.info.ping_ms != Some(rtt_ms) {
@@ -1548,7 +1594,8 @@ impl SessionManager {
                 } => {
                     if *active_room == room_id {
                         let before = remote_peers.len();
-                        remote_peers.retain(|p| p.info.peer_id != peer_id);
+                        remote_peers
+                            .retain(|p| !(p.info.peer_id == peer_id && p.sock_addr == from));
                         if remote_peers.len() != before {
                             let cloned_id = active_room.clone();
                             logs.push("Игрок вышел из комнаты".to_string());
@@ -2120,6 +2167,74 @@ mod tests {
             fs::read(mgr_b.download_shared_bridge("bepinex").unwrap()).unwrap(),
             b"LMSV1\0\0\0bepinex-bundle"
         );
+
+        let _ = fs::remove_dir_all(&root_a);
+        let _ = fs::remove_dir_all(&root_b);
+    }
+
+    #[test]
+    fn sync_mods_from_host_works_across_different_game_install_paths() {
+        let root_a = std::env::temp_dir().join(format!("lm_modsync_host_{}", std::process::id()));
+        let root_b = std::env::temp_dir().join(format!("lm_modsync_cli_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root_a);
+        let _ = fs::remove_dir_all(&root_b);
+
+        let game_a = root_a.join("SteamA").join("MyCoopGame");
+        let plugins_a = game_a.join("BepInEx").join("plugins");
+        let game_b = root_b.join("OtherDrive").join("MyCoopGame");
+        fs::create_dir_all(&plugins_a).unwrap();
+        fs::create_dir_all(&game_b).unwrap();
+        fs::write(game_a.join("Game.exe"), b"MZ").unwrap();
+        fs::write(game_b.join("Game.exe"), b"MZ").unwrap();
+        fs::write(plugins_a.join("CoopPatch.dll"), b"mod-payload-123").unwrap();
+
+        let storage_a = ConfigStorage::new(root_a.join("data")).unwrap();
+        let storage_b = ConfigStorage::new(root_b.join("data")).unwrap();
+
+        let mut mgr_a = SessionManager::new(storage_a, 48010, 48011).unwrap();
+        let mut mgr_b = SessionManager::new(storage_b, 48010, 48012).unwrap();
+        mgr_a
+            .set_profile("HostMods".into(), "127.0.0.1".into(), vec![], true)
+            .unwrap();
+        mgr_b
+            .set_profile("ClientMods".into(), "127.0.0.1".into(), vec![], true)
+            .unwrap();
+        let prof_a = mgr_a.add_game(game_a.to_str().unwrap()).unwrap();
+        let prof_b = mgr_b.add_game(game_b.to_str().unwrap()).unwrap();
+        assert_ne!(prof_a.id, prof_b.id);
+
+        mgr_a
+            .host_room(&prof_a.id, "ModRoom".into(), 4, 48011)
+            .unwrap();
+        let host_port = mgr_a
+            .snapshot()
+            .session
+            .session_port
+            .expect("host session port");
+        mgr_b.join_room("127.0.0.1", host_port, &prof_b.id).unwrap();
+
+        for _ in 0..20 {
+            mgr_a.tick();
+            mgr_b.tick();
+            if mgr_b.snapshot().session.status == "joined" {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(mgr_b.snapshot().session.status, "joined");
+        assert_eq!(
+            mgr_b.snapshot().session.game_id.as_deref(),
+            Some(prof_b.id.as_str())
+        );
+
+        let synced = mgr_b.sync_mods_from_host().unwrap();
+        assert_eq!(synced, vec!["CoopPatch.dll".to_string()]);
+        let client_mod_file = root_b
+            .join("data")
+            .join("mods")
+            .join(&prof_b.id)
+            .join("CoopPatch.dll");
+        assert_eq!(fs::read(&client_mod_file).unwrap(), b"mod-payload-123");
 
         let _ = fs::remove_dir_all(&root_a);
         let _ = fs::remove_dir_all(&root_b);

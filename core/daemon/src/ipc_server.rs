@@ -5,23 +5,37 @@ use localmulti_protocol::ipc::{
 };
 use localmulti_protocol::PROTOCOL_VERSION;
 use rand::RngCore;
-use std::io::{BufRead, BufReader, ErrorKind, Write};
-use std::net::{TcpListener, TcpStream};
-use std::sync::mpsc::{self, Receiver, Sender};
-use std::time::Duration;
+use std::collections::HashMap;
+use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
+use std::net::{Shutdown, TcpListener, TcpStream};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender, SyncSender, TrySendError};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 const MAX_IPC_LINE_BYTES: usize = 128 * 1024;
+const CLIENT_OUT_QUEUE_CAP: usize = 64;
+const NO_CLIENT_GRACE: Duration = Duration::from_secs(1);
 
 struct ConnectedClient {
-    tx: Sender<String>,
+    tx: SyncSender<String>,
+    authenticated: bool,
 }
 
-struct ClientInbound {
-    line: String,
-    reply_tx: Sender<String>,
+enum ClientMessage {
+    Inbound { client_id: u64, line: String },
+    TooLong { client_id: u64 },
+    Disconnected { client_id: u64 },
 }
 
-pub fn run_daemon_loop(mut manager: SessionManager) -> Result<(), String> {
+pub fn run_daemon_loop(manager: SessionManager) -> Result<(), String> {
+    run_daemon_loop_with_stdin_watch(manager, false)
+}
+
+pub fn run_daemon_loop_with_stdin_watch(
+    mut manager: SessionManager,
+    watch_stdin: bool,
+) -> Result<(), String> {
     let mut token_bytes = [0u8; 32];
     rand::thread_rng().fill_bytes(&mut token_bytes);
     let token = hex_encode(&token_bytes);
@@ -49,18 +63,49 @@ pub fn run_daemon_loop(mut manager: SessionManager) -> Result<(), String> {
         let _ = stdout.flush();
     }
 
-    let (cmd_tx, cmd_rx) = mpsc::channel::<ClientInbound>();
-    let mut clients: Vec<ConnectedClient> = Vec::new();
+    let parent_gone = Arc::new(AtomicBool::new(false));
+    if watch_stdin {
+        let gone_flag = Arc::clone(&parent_gone);
+        std::thread::spawn(move || {
+            let mut stdin = std::io::stdin();
+            let mut buf = [0u8; 64];
+            loop {
+                match stdin.read(&mut buf) {
+                    Ok(0) | Err(_) => {
+                        gone_flag.store(true, Ordering::Relaxed);
+                        break;
+                    }
+                    Ok(_) => {}
+                }
+            }
+        });
+    }
+
+    let (cmd_tx, cmd_rx) = mpsc::channel::<ClientMessage>();
+    let mut clients: HashMap<u64, ConnectedClient> = HashMap::new();
+    let mut next_client_id: u64 = 1;
+    let mut had_authenticated_client = false;
+    let mut all_disconnected_since: Option<Instant> = None;
     let mut shutdown_requested = false;
 
-    while !shutdown_requested {
-        // 1. Accept any incoming local IPC connections
-        loop {
+    while !shutdown_requested && !parent_gone.load(Ordering::Relaxed) {
+        // 1. Accept any incoming local IPC connections (capped per tick)
+        for _ in 0..16 {
             match listener.accept() {
                 Ok((stream, _)) => {
-                    let (out_tx, out_rx) = mpsc::channel::<String>();
-                    clients.push(ConnectedClient { tx: out_tx.clone() });
-                    spawn_client_threads(stream, cmd_tx.clone(), out_tx, out_rx);
+                    let client_id = next_client_id;
+                    next_client_id = next_client_id.wrapping_add(1);
+                    let (out_tx, out_rx) = mpsc::sync_channel::<String>(CLIENT_OUT_QUEUE_CAP);
+                    if spawn_client_threads(client_id, stream, cmd_tx.clone(), out_rx) {
+                        clients.insert(
+                            client_id,
+                            ConnectedClient {
+                                tx: out_tx,
+                                authenticated: false,
+                            },
+                        );
+                        all_disconnected_since = None;
+                    }
                 }
                 Err(e) if e.kind() == ErrorKind::WouldBlock => break,
                 Err(_) => break,
@@ -68,52 +113,74 @@ pub fn run_daemon_loop(mut manager: SessionManager) -> Result<(), String> {
         }
 
         // 2. Process all queued IPC commands
-        while let Ok(inbound) = cmd_rx.try_recv() {
-            if inbound.line.len() > MAX_IPC_LINE_BYTES {
-                let err = IpcWireMessage::Response(Box::new(IpcResponse::failure(
-                    0,
-                    "Команда слишком длинная",
-                )));
-                if let Ok(s) = serde_json::to_string(&err) {
-                    let _ = inbound.reply_tx.send(s);
+        while let Ok(msg) = cmd_rx.try_recv() {
+            match msg {
+                ClientMessage::Disconnected { client_id } => {
+                    clients.remove(&client_id);
                 }
-                continue;
-            }
-
-            let envelope: IpcEnvelope = match serde_json::from_str(&inbound.line) {
-                Ok(env) => env,
-                Err(e) => {
+                ClientMessage::TooLong { client_id } => {
                     let err = IpcWireMessage::Response(Box::new(IpcResponse::failure(
                         0,
-                        format!("Невалидный JSON: {e}"),
+                        "Команда слишком длинная",
                     )));
-                    if let Ok(s) = serde_json::to_string(&err) {
-                        let _ = inbound.reply_tx.send(s);
+                    send_to_client(&mut clients, client_id, &err);
+                }
+                ClientMessage::Inbound { client_id, line } => {
+                    if line.len() > MAX_IPC_LINE_BYTES {
+                        let err = IpcWireMessage::Response(Box::new(IpcResponse::failure(
+                            0,
+                            "Команда слишком длинная",
+                        )));
+                        send_to_client(&mut clients, client_id, &err);
+                        continue;
                     }
-                    continue;
-                }
-            };
 
-            if !constant_time_eq(envelope.token.as_bytes(), token.as_bytes()) {
-                let err = IpcWireMessage::Response(Box::new(IpcResponse::failure(
-                    envelope.id,
-                    "Неверный токен авторизации IPC",
-                )));
-                if let Ok(s) = serde_json::to_string(&err) {
-                    let _ = inbound.reply_tx.send(s);
-                }
-                continue;
-            }
+                    let envelope: IpcEnvelope = match serde_json::from_str(&line) {
+                        Ok(env) => env,
+                        Err(e) => {
+                            let err = IpcWireMessage::Response(Box::new(IpcResponse::failure(
+                                0,
+                                format!("Невалидный JSON: {e}"),
+                            )));
+                            send_to_client(&mut clients, client_id, &err);
+                            continue;
+                        }
+                    };
 
-            let (resp, should_stop) = handle_command(&mut manager, envelope.id, envelope.command);
-            let wire = IpcWireMessage::Response(Box::new(resp));
-            if let Ok(s) = serde_json::to_string(&wire) {
-                let _ = inbound.reply_tx.send(s);
+                    if !constant_time_eq(envelope.token.as_bytes(), token.as_bytes()) {
+                        let err = IpcWireMessage::Response(Box::new(IpcResponse::failure(
+                            envelope.id,
+                            "Неверный токен авторизации IPC",
+                        )));
+                        send_to_client(&mut clients, client_id, &err);
+                        continue;
+                    }
+
+                    if let Some(client) = clients.get_mut(&client_id) {
+                        client.authenticated = true;
+                        had_authenticated_client = true;
+                        all_disconnected_since = None;
+                    }
+
+                    let (resp, should_stop) =
+                        handle_command(&mut manager, envelope.id, envelope.command);
+                    let wire = IpcWireMessage::Response(Box::new(resp));
+                    send_to_client(&mut clients, client_id, &wire);
+                    if should_stop {
+                        shutdown_requested = true;
+                        break;
+                    }
+                }
             }
-            if should_stop {
-                shutdown_requested = true;
+        }
+
+        if watch_stdin && had_authenticated_client && clients.is_empty() {
+            let since = *all_disconnected_since.get_or_insert_with(Instant::now);
+            if since.elapsed() >= NO_CLIENT_GRACE {
                 break;
             }
+        } else {
+            all_disconnected_since = None;
         }
 
         // 3. Tick LAN discovery & session state machine
@@ -393,23 +460,50 @@ fn handle_command(
     }
 }
 
-fn broadcast_event(clients: &mut Vec<ConnectedClient>, event: &IpcEvent) {
+fn send_to_client(
+    clients: &mut HashMap<u64, ConnectedClient>,
+    client_id: u64,
+    wire: &IpcWireMessage,
+) {
+    let Ok(line) = serde_json::to_string(wire) else {
+        return;
+    };
+    let should_remove = if let Some(client) = clients.get(&client_id) {
+        match client.tx.try_send(line) {
+            Ok(()) => false,
+            Err(TrySendError::Full(_)) | Err(TrySendError::Disconnected(_)) => true,
+        }
+    } else {
+        false
+    };
+    if should_remove {
+        clients.remove(&client_id);
+    }
+}
+
+fn broadcast_event(clients: &mut HashMap<u64, ConnectedClient>, event: &IpcEvent) {
     let wire = IpcWireMessage::Event(event.clone());
     let Ok(line) = serde_json::to_string(&wire) else {
         return;
     };
-    clients.retain(|c| c.tx.send(line.clone()).is_ok());
+    clients.retain(|_, c| {
+        if !c.authenticated {
+            return true;
+        }
+        matches!(c.tx.try_send(line.clone()), Ok(()))
+    });
 }
 
 fn spawn_client_threads(
+    client_id: u64,
     stream: TcpStream,
-    cmd_tx: Sender<ClientInbound>,
-    out_tx: Sender<String>,
+    cmd_tx: Sender<ClientMessage>,
     out_rx: Receiver<String>,
-) {
+) -> bool {
     let _ = stream.set_nonblocking(false);
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
     let Ok(write_stream) = stream.try_clone() else {
-        return;
+        return false;
     };
 
     std::thread::spawn(move || {
@@ -419,6 +513,7 @@ fn spawn_client_threads(
                 break;
             }
         }
+        let _ = writer.shutdown(Shutdown::Both);
     });
 
     std::thread::spawn(move || {
@@ -426,17 +521,42 @@ fn spawn_client_threads(
         let mut line = String::new();
         loop {
             line.clear();
-            match reader.read_line(&mut line) {
+            let read_res = (&mut reader)
+                .take((MAX_IPC_LINE_BYTES + 1) as u64)
+                .read_line(&mut line);
+            match read_res {
                 Ok(0) => break,
-                Ok(_) => {
+                Ok(n) => {
+                    if n > MAX_IPC_LINE_BYTES && !line.ends_with('\n') {
+                        // Drain remaining bytes of oversized line until newline or EOF before reporting
+                        let mut discard = [0u8; 4096];
+                        let mut hit_newline = false;
+                        loop {
+                            match reader.read(&mut discard) {
+                                Ok(0) | Err(_) => break,
+                                Ok(m) => {
+                                    if discard[..m].contains(&b'\n') {
+                                        hit_newline = true;
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        if cmd_tx.send(ClientMessage::TooLong { client_id }).is_err()
+                            || !hit_newline
+                        {
+                            break;
+                        }
+                        continue;
+                    }
                     let trimmed = line.trim();
                     if trimmed.is_empty() {
                         continue;
                     }
                     if cmd_tx
-                        .send(ClientInbound {
+                        .send(ClientMessage::Inbound {
+                            client_id,
                             line: trimmed.to_string(),
-                            reply_tx: out_tx.clone(),
                         })
                         .is_err()
                     {
@@ -446,7 +566,10 @@ fn spawn_client_threads(
                 Err(_) => break,
             }
         }
+        let _ = cmd_tx.send(ClientMessage::Disconnected { client_id });
     });
+
+    true
 }
 
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
@@ -458,4 +581,41 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
         diff |= x ^ y;
     }
     diff == 0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unauthenticated_clients_do_not_receive_broadcast_events() {
+        let (unauth_tx, unauth_rx) = mpsc::sync_channel(8);
+        let (auth_tx, auth_rx) = mpsc::sync_channel(8);
+        let mut clients = HashMap::new();
+        clients.insert(
+            1,
+            ConnectedClient {
+                tx: unauth_tx,
+                authenticated: false,
+            },
+        );
+        clients.insert(
+            2,
+            ConnectedClient {
+                tx: auth_tx,
+                authenticated: true,
+            },
+        );
+
+        broadcast_event(
+            &mut clients,
+            &IpcEvent::Log {
+                level: "info".to_string(),
+                message: "secret".to_string(),
+            },
+        );
+
+        assert!(unauth_rx.try_recv().is_err());
+        assert!(auth_rx.try_recv().is_ok());
+    }
 }

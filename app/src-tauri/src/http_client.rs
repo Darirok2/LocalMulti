@@ -1,6 +1,6 @@
 use std::ffi::c_void;
 use std::fs::File;
-use std::io::Write;
+use std::io::{Seek, SeekFrom, Write};
 use std::path::Path;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -58,8 +58,9 @@ mod win {
         WinHttpReceiveResponse, WinHttpSendRequest, WinHttpSetOption, WinHttpSetTimeouts,
         WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_ACCESS_TYPE_NAMED_PROXY,
         WINHTTP_ACCESS_TYPE_NO_PROXY, WINHTTP_ADDREQ_FLAG_ADD, WINHTTP_ADDREQ_FLAG_REPLACE,
-        WINHTTP_FLAG_SECURE, WINHTTP_OPTION_REDIRECT_POLICY, WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS,
-        WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_STATUS_CODE,
+        WINHTTP_FLAG_SECURE, WINHTTP_OPTION_REDIRECT_POLICY,
+        WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP, WINHTTP_QUERY_FLAG_NUMBER,
+        WINHTTP_QUERY_STATUS_CODE,
     };
 
     struct WinHttpGuard(*mut c_void);
@@ -123,7 +124,7 @@ mod win {
             let _g_session = WinHttpGuard(h_session);
 
             let _ = WinHttpSetTimeouts(h_session, 15_000, 20_000, 25_000, 90_000);
-            let mut redir_policy = WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS;
+            let mut redir_policy = WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP;
             let _ = WinHttpSetOption(
                 h_session,
                 WINHTTP_OPTION_REDIRECT_POLICY,
@@ -250,11 +251,12 @@ mod win {
         }
     }
 
-    pub fn stream_https_get(
+    pub fn stream_https_get<S: Write, R: FnMut(&mut S) -> Result<(), String>>(
         url: &str,
         accept: Option<&str>,
         max_bytes: usize,
-        sink: &mut impl Write,
+        sink: &mut S,
+        mut reset_sink: R,
     ) -> Result<u64, String> {
         let parsed = parse_https_url(url)?;
         let proxy_cfg = detect_env_proxy();
@@ -268,6 +270,7 @@ mod win {
         ) {
             Ok(n) => Ok(n),
             Err(first_err) if proxy_cfg.is_none() => {
+                reset_sink(sink)?;
                 stream_https_get_once(&parsed, accept, max_bytes, None, true, sink)
                     .map_err(|_| first_err)
             }
@@ -285,7 +288,10 @@ pub fn https_get_bytes(
     #[cfg(windows)]
     {
         let mut out = Vec::new();
-        win::stream_https_get(url, accept, max_bytes, &mut out)?;
+        win::stream_https_get(url, accept, max_bytes, &mut out, |buf| {
+            buf.clear();
+            Ok(())
+        })?;
         Ok(out)
     }
     #[cfg(not(windows))]
@@ -301,7 +307,17 @@ pub fn https_download_to_file(url: &str, dst: &Path, max_bytes: usize) -> Result
     {
         let mut file = File::create(dst)
             .map_err(|e| format!("Не удалось создать файл {}: {e}", dst.display()))?;
-        win::stream_https_get(url, None, max_bytes, &mut file)
+        let res = win::stream_https_get(url, None, max_bytes, &mut file, |f| {
+            f.set_len(0)
+                .and_then(|_| f.seek(SeekFrom::Start(0)))
+                .map_err(|e| format!("Ошибка сброса файла загрузки: {e}"))?;
+            Ok(())
+        });
+        if res.is_err() {
+            drop(file);
+            let _ = std::fs::remove_file(dst);
+        }
+        res
     }
     #[cfg(not(windows))]
     {

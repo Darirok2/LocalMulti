@@ -229,12 +229,13 @@ pub fn install_latest_bepinex_loader(data_root: &Path) -> Result<BepInExInstallR
     fs::create_dir_all(&tmp_root)
         .map_err(|e| format!("Не удалось создать временную папку BepInEx: {e}"))?;
 
-    let archive_path = tmp_root.join(&asset_name);
+    let safe_asset_name = crate::steam_bridge::sanitize_archive_name(&asset_name);
+    let archive_path = tmp_root.join(&safe_asset_name);
     let extract_dir = tmp_root.join("extracted");
 
     let res = (|| {
         download_release_archive_with_mirrors(&download_url, &archive_path)?;
-        extract_archive_to_dir(&archive_path, &asset_name, &extract_dir)?;
+        extract_archive_to_dir(&archive_path, &safe_asset_name, &extract_dir)?;
         let mut installed = install_bepinex_from_extracted(data_root, &extract_dir)?;
         installed.variant = format!("{} ({})", installed.variant, tag_name);
         Ok(installed)

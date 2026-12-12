@@ -15,6 +15,7 @@ pub struct LanTransport {
     session_socket: UdpSocket,
     discovery_port: u16,
     session_port: u16,
+    effective_bind_ip: Ipv4Addr,
     broadcast_addrs: Vec<Ipv4Addr>,
     local_loopback_discovery: bool,
 }
@@ -27,12 +28,38 @@ impl LanTransport {
         broadcast_addrs: Vec<Ipv4Addr>,
         local_loopback_discovery: bool,
     ) -> Result<Self, TransportError> {
-        let discovery_socket = bind_reusable_udp(Ipv4Addr::UNSPECIFIED, discovery_port, true)?;
+        let discovery_socket = match bind_reusable_udp(Ipv4Addr::UNSPECIFIED, discovery_port, true)
+        {
+            Ok(sock) => sock,
+            Err(e) => {
+                eprintln!(
+                    "localmulti-transport warning: порт discovery {} недоступен ({e}), используется динамический порт",
+                    discovery_port
+                );
+                bind_reusable_udp(Ipv4Addr::UNSPECIFIED, 0, true)?
+            }
+        };
         let actual_discovery_port = discovery_socket.local_addr()?.port();
 
         let (loopback_socket, loopback_port) = bind_loopback_slot(actual_discovery_port);
 
-        let session_socket = bind_session_with_fallback(bind_ip, preferred_session_port)?;
+        let (session_socket, effective_bind_ip) = match bind_session_with_fallback(
+            bind_ip,
+            preferred_session_port,
+        ) {
+            Ok(sock) => (sock, bind_ip),
+            Err(e) if bind_ip != Ipv4Addr::UNSPECIFIED => {
+                eprintln!(
+                        "localmulti-transport warning: сохранённый IP интерфейса {} недоступен ({e}), откат к 0.0.0.0",
+                        bind_ip
+                    );
+                (
+                    bind_session_with_fallback(Ipv4Addr::UNSPECIFIED, preferred_session_port)?,
+                    Ipv4Addr::UNSPECIFIED,
+                )
+            }
+            Err(e) => return Err(e),
+        };
         let actual_session_port = session_socket.local_addr()?.port();
 
         Ok(Self {
@@ -42,9 +69,14 @@ impl LanTransport {
             session_socket,
             discovery_port: actual_discovery_port,
             session_port: actual_session_port,
+            effective_bind_ip,
             broadcast_addrs,
             local_loopback_discovery,
         })
+    }
+
+    pub fn effective_bind_ip(&self) -> Ipv4Addr {
+        self.effective_bind_ip
     }
 
     pub fn update_network(
@@ -59,9 +91,26 @@ impl LanTransport {
             IpAddr::V6(_) => Ipv4Addr::UNSPECIFIED,
         };
         if current_ip != bind_ip || preferred_session_port != self.session_port {
-            let new_session = bind_session_with_fallback(bind_ip, preferred_session_port)?;
+            let (new_session, effective_ip) = match bind_session_with_fallback(
+                bind_ip,
+                preferred_session_port,
+            ) {
+                Ok(sock) => (sock, bind_ip),
+                Err(e) if bind_ip != Ipv4Addr::UNSPECIFIED => {
+                    eprintln!(
+                            "localmulti-transport warning: интерфейс {} недоступен ({e}), откат к 0.0.0.0",
+                            bind_ip
+                        );
+                    (
+                        bind_session_with_fallback(Ipv4Addr::UNSPECIFIED, preferred_session_port)?,
+                        Ipv4Addr::UNSPECIFIED,
+                    )
+                }
+                Err(e) => return Err(e),
+            };
             self.session_port = new_session.local_addr()?.port();
             self.session_socket = new_session;
+            self.effective_bind_ip = effective_ip;
         }
         self.broadcast_addrs = broadcast_addrs;
         self.local_loopback_discovery = local_loopback_discovery;
@@ -293,5 +342,12 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
         assert!(session_pkt.is_some());
+    }
+
+    #[test]
+    fn unavailable_bind_ip_falls_back_to_unspecified() {
+        // 192.0.2.1 (TEST-NET-1) is never a local interface IP on test hosts.
+        let tr = LanTransport::new(Ipv4Addr::new(192, 0, 2, 1), 0, 0, vec![], true).unwrap();
+        assert_eq!(tr.effective_bind_ip(), Ipv4Addr::UNSPECIFIED);
     }
 }

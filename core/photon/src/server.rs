@@ -1,10 +1,10 @@
 //! Local multi-port Photon UDP server implementing NameServer, MasterServer, and GameServer.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::io::ErrorKind;
 use std::net::{IpAddr, SocketAddr, UdpSocket};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -23,6 +23,12 @@ pub const DEFAULT_NAMESERVER_PORT: u16 = 5058;
 pub const DEFAULT_MASTER_PORT: u16 = 5055;
 pub const DEFAULT_GAME_PORT: u16 = 5056;
 const MAX_CHUNK_BYTES: usize = 960;
+const MAX_PHOTON_PEERS: usize = 128;
+const MAX_PHOTON_ROOMS: usize = 64;
+const MAX_ROOM_CACHED_EVENTS: usize = 2048;
+const MAX_PROP_ENTRIES: usize = 256;
+const EMPTY_ROOM_TTL: Duration = Duration::from_secs(30);
+const SEEN_SEQ_WINDOW: usize = 64;
 
 #[derive(Debug, Clone)]
 pub struct PhotonServerConfig {
@@ -85,7 +91,7 @@ struct ActorState {
 fn upsert_prop(list: &mut Vec<(PhotonValue, PhotonValue)>, key: PhotonValue, val: PhotonValue) {
     if let Some((_, existing)) = list.iter_mut().find(|(k, _)| k == &key) {
         *existing = val;
-    } else {
+    } else if list.len() < MAX_PROP_ENTRIES {
         list.push((key, val));
     }
 }
@@ -113,6 +119,7 @@ struct RoomState {
     properties: Vec<(PhotonValue, PhotonValue)>,
     actors: BTreeMap<i32, ActorState>,
     cached_events: Vec<CachedEvent>,
+    created_at: Instant,
 }
 
 impl RoomState {
@@ -128,6 +135,7 @@ impl RoomState {
             properties: Vec::new(),
             actors: BTreeMap::new(),
             cached_events: Vec::new(),
+            created_at: Instant::now(),
         }
     }
 
@@ -293,8 +301,23 @@ struct PeerSession {
     actor_nr: Option<i32>,
     next_reliable_seq: i32,
     next_unreliable_seq: i32,
+    seen_reliable_seqs: HashMap<u8, VecDeque<i32>>,
     fragments: FragmentAssembler,
     last_seen: Instant,
+}
+
+impl PeerSession {
+    fn mark_reliable_seen(&mut self, channel_id: u8, seq: i32) -> bool {
+        let queue = self.seen_reliable_seqs.entry(channel_id).or_default();
+        if queue.contains(&seq) {
+            return true;
+        }
+        if queue.len() >= SEEN_SEQ_WINDOW {
+            queue.pop_front();
+        }
+        queue.push_back(seq);
+        false
+    }
 }
 
 #[derive(Debug, Default)]
@@ -302,17 +325,31 @@ struct ServerState {
     started_at: Option<Instant>,
     ports: Option<PhotonServerPorts>,
     lan_advertise_ip: Option<String>,
+    cached_best_lan_ip: Option<String>,
     next_peer_id: u16,
     peers: HashMap<(ServerRole, SocketAddr), PeerSession>,
     rooms: HashMap<String, RoomState>,
 }
 
 impl ServerState {
-    fn new(ports: PhotonServerPorts, lan_advertise_ip: Option<String>) -> Self {
+    fn new(ports: PhotonServerPorts, lan_advertise_ip: Option<String>, bind_ip: IpAddr) -> Self {
+        let cached_best_lan_ip = lan_advertise_ip
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .or_else(|| {
+                if !bind_ip.is_unspecified() && !bind_ip.is_loopback() {
+                    Some(bind_ip.to_string())
+                } else {
+                    detect_best_lan_ip()
+                }
+            });
         Self {
             started_at: Some(Instant::now()),
             ports: Some(ports),
             lan_advertise_ip,
+            cached_best_lan_ip,
             next_peer_id: 1,
             peers: HashMap::new(),
             rooms: HashMap::new(),
@@ -343,7 +380,9 @@ impl ServerState {
                 return ip.trim().to_string();
             }
         }
-        detect_best_lan_ip().unwrap_or_else(|| "127.0.0.1".to_string())
+        self.cached_best_lan_ip
+            .clone()
+            .unwrap_or_else(|| "127.0.0.1".to_string())
     }
 }
 
@@ -418,15 +457,34 @@ fn send_deliveries(
         let Some(sock) = sockets.get(&d.role) else {
             continue;
         };
-        let pkt = EnetPacket {
-            peer_id: d.peer_id,
-            flags: if d.use_crc { FLAG_CRC } else { FLAG_PLAIN },
-            server_time,
-            challenge: d.challenge,
-            commands: d.commands,
-        };
-        let raw = encode_packet(&pkt);
-        let _ = sock.send_to(&raw, d.addr);
+        let flags = if d.use_crc { FLAG_CRC } else { FLAG_PLAIN };
+        let has_fragments = d
+            .commands
+            .iter()
+            .any(|c| matches!(c, EnetCommand::SendFragment { .. }));
+        if has_fragments || d.commands.len() > usize::from(u8::MAX) {
+            for cmd in d.commands {
+                let pkt = EnetPacket {
+                    peer_id: d.peer_id,
+                    flags,
+                    server_time,
+                    challenge: d.challenge,
+                    commands: vec![cmd],
+                };
+                let raw = encode_packet(&pkt);
+                let _ = sock.send_to(&raw, d.addr);
+            }
+        } else {
+            let pkt = EnetPacket {
+                peer_id: d.peer_id,
+                flags,
+                server_time,
+                challenge: d.challenge,
+                commands: d.commands,
+            };
+            let raw = encode_packet(&pkt);
+            let _ = sock.send_to(&raw, d.addr);
+        }
     }
 }
 
@@ -571,6 +629,14 @@ fn ensure_or_join_room_on_gameserver(
     is_create: bool,
     out: &mut Vec<OutboundDelivery>,
 ) {
+    let already_in_room = state
+        .peers
+        .get(&(ServerRole::GameServer, addr))
+        .is_some_and(|p| p.actor_nr.is_some());
+    if already_in_room {
+        handle_leave_game(state, ServerRole::GameServer, addr, out);
+    }
+
     let peer_snapshot = match state.peers.get(&(ServerRole::GameServer, addr)) {
         Some(p) => (p.peer_id, p.user_id.clone(), p.protocol),
         None => return,
@@ -596,6 +662,11 @@ fn ensure_or_join_room_on_gameserver(
         .and_then(PhotonValue::as_i32)
         .unwrap_or(0);
     let room_exists = state.rooms.contains_key(&room_name);
+    if !room_exists && state.rooms.len() >= MAX_PHOTON_ROOMS {
+        let resp = err_response(req.op_code, return_code::GAME_FULL, "Room limit reached");
+        push_msg_to_peer(state, ServerRole::GameServer, addr, 0, &resp, true, out);
+        return;
+    }
 
     if !is_create && !room_exists && join_mode == 0 {
         // Still allow creating on demand if room only lived on MasterServer or was pre-created in Master.
@@ -637,7 +708,7 @@ fn ensure_or_join_room_on_gameserver(
         }
 
         let actor_nr = room.next_actor_nr;
-        room.next_actor_nr += 1;
+        room.next_actor_nr = room.next_actor_nr.checked_add(1).unwrap_or(1);
 
         let mut actor_props = req
             .params
@@ -803,32 +874,38 @@ fn handle_raise_event(
         master_id = room.master_client_id;
         match caching {
             EventCaching::AddToRoomCache => {
-                room.cached_events.push(CachedEvent {
-                    sender_actor,
-                    code,
-                    data: data.clone(),
-                    slice_index,
-                });
+                if room.cached_events.len() < MAX_ROOM_CACHED_EVENTS {
+                    room.cached_events.push(CachedEvent {
+                        sender_actor,
+                        code,
+                        data: data.clone(),
+                        slice_index,
+                    });
+                }
             }
             EventCaching::AddToRoomCacheGlobal => {
-                room.cached_events.push(CachedEvent {
-                    sender_actor: 0,
-                    code,
-                    data: data.clone(),
-                    slice_index,
-                });
+                if room.cached_events.len() < MAX_ROOM_CACHED_EVENTS {
+                    room.cached_events.push(CachedEvent {
+                        sender_actor: 0,
+                        code,
+                        data: data.clone(),
+                        slice_index,
+                    });
+                }
             }
             EventCaching::MergeCache | EventCaching::ReplaceCache => {
                 if caching == EventCaching::ReplaceCache {
                     room.cached_events
                         .retain(|ev| !(ev.sender_actor == sender_actor && ev.code == code));
                 }
-                room.cached_events.push(CachedEvent {
-                    sender_actor,
-                    code,
-                    data: data.clone(),
-                    slice_index,
-                });
+                if room.cached_events.len() < MAX_ROOM_CACHED_EVENTS {
+                    room.cached_events.push(CachedEvent {
+                        sender_actor,
+                        code,
+                        data: data.clone(),
+                        slice_index,
+                    });
+                }
             }
             EventCaching::RemoveCache | EventCaching::RemoveFromRoomCache => {
                 let target_actor_list = req
@@ -1065,6 +1142,14 @@ fn handle_operation(
                         push_msg_to_peer(state, role, addr, channel_id, &resp, true, out);
                         return;
                     }
+                    if !state.rooms.contains_key(&room_name)
+                        && state.rooms.len() >= MAX_PHOTON_ROOMS
+                    {
+                        let resp =
+                            err_response(req.op_code, return_code::GAME_FULL, "Room limit reached");
+                        push_msg_to_peer(state, role, addr, channel_id, &resp, true, out);
+                        return;
+                    }
                     let room = state
                         .rooms
                         .entry(room_name.clone())
@@ -1095,6 +1180,15 @@ fn handle_operation(
                         }
                         Some(_) => {}
                         None if join_mode != 0 => {
+                            if state.rooms.len() >= MAX_PHOTON_ROOMS {
+                                let resp = err_response(
+                                    req.op_code,
+                                    return_code::GAME_FULL,
+                                    "Room limit reached",
+                                );
+                                push_msg_to_peer(state, role, addr, channel_id, &resp, true, out);
+                                return;
+                            }
                             state
                                 .rooms
                                 .entry(room_name.clone())
@@ -1407,10 +1501,7 @@ fn handle_datagram(
 
     let mut out = Vec::new();
     let server_time = {
-        let mut guard = match state.lock() {
-            Ok(g) => g,
-            Err(_) => return,
-        };
+        let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
         let now_ms = guard.server_time_ms();
         let use_crc = (pkt.flags & FLAG_CRC) != 0;
 
@@ -1423,6 +1514,11 @@ fn handle_datagram(
                     channel_count,
                     ..
                 } => {
+                    if !guard.peers.contains_key(&(role, addr))
+                        && guard.peers.len() >= MAX_PHOTON_PEERS
+                    {
+                        continue;
+                    }
                     let assigned_peer_id = if let Some(existing) = guard.peers.get(&(role, addr)) {
                         existing.peer_id
                     } else {
@@ -1444,6 +1540,7 @@ fn handle_datagram(
                             actor_nr: None,
                             next_reliable_seq: 1,
                             next_unreliable_seq: 0,
+                            seen_reliable_seqs: HashMap::new(),
                             fragments: FragmentAssembler::default(),
                             last_seen: Instant::now(),
                         });
@@ -1476,7 +1573,9 @@ fn handle_datagram(
                 }
                 EnetCommand::Ack { .. } => {
                     if let Some(peer) = guard.peers.get_mut(&(role, addr)) {
-                        peer.last_seen = Instant::now();
+                        if pkt.peer_id == peer.peer_id && pkt.challenge == peer.challenge {
+                            peer.last_seen = Instant::now();
+                        }
                     }
                 }
                 EnetCommand::Ping {
@@ -1484,6 +1583,9 @@ fn handle_datagram(
                     reliable_seq,
                 } => {
                     if let Some(peer) = guard.peers.get_mut(&(role, addr)) {
+                        if pkt.peer_id != peer.peer_id || pkt.challenge != peer.challenge {
+                            continue;
+                        }
                         peer.last_seen = Instant::now();
                         out.push(OutboundDelivery {
                             role,
@@ -1501,8 +1603,14 @@ fn handle_datagram(
                     }
                 }
                 EnetCommand::Disconnect { .. } => {
-                    handle_leave_game(&mut guard, role, addr, &mut out);
-                    guard.peers.remove(&(role, addr));
+                    let valid = guard
+                        .peers
+                        .get(&(role, addr))
+                        .is_some_and(|p| pkt.peer_id == p.peer_id && pkt.challenge == p.challenge);
+                    if valid {
+                        handle_leave_game(&mut guard, role, addr, &mut out);
+                        guard.peers.remove(&(role, addr));
+                    }
                 }
                 EnetCommand::SendReliable {
                     channel_id,
@@ -1510,37 +1618,55 @@ fn handle_datagram(
                     payload,
                     ..
                 } => {
-                    if let Some(peer) = guard.peers.get_mut(&(role, addr)) {
-                        peer.last_seen = Instant::now();
-                        out.push(OutboundDelivery {
-                            role,
-                            addr,
-                            peer_id: peer.peer_id,
-                            use_crc: peer.use_crc,
-                            challenge: peer.challenge,
-                            commands: vec![EnetCommand::Ack {
-                                channel_id,
-                                reliable_seq: 0,
-                                ack_reliable_seq: reliable_seq,
-                                ack_sent_time: pkt.server_time as i32,
-                            }],
-                        });
+                    let should_process = if let Some(peer) = guard.peers.get_mut(&(role, addr)) {
+                        if pkt.peer_id != peer.peer_id || pkt.challenge != peer.challenge {
+                            false
+                        } else {
+                            peer.last_seen = Instant::now();
+                            out.push(OutboundDelivery {
+                                role,
+                                addr,
+                                peer_id: peer.peer_id,
+                                use_crc: peer.use_crc,
+                                challenge: peer.challenge,
+                                commands: vec![EnetCommand::Ack {
+                                    channel_id,
+                                    reliable_seq: 0,
+                                    ack_reliable_seq: reliable_seq,
+                                    ack_sent_time: pkt.server_time as i32,
+                                }],
+                            });
+                            !peer.mark_reliable_seen(channel_id, reliable_seq)
+                        }
+                    } else {
+                        false
+                    };
+                    if should_process {
+                        process_photon_payload(
+                            &mut guard, role, addr, channel_id, true, &payload, &mut out,
+                        );
                     }
-                    process_photon_payload(
-                        &mut guard, role, addr, channel_id, true, &payload, &mut out,
-                    );
                 }
                 EnetCommand::SendUnreliable {
                     channel_id,
                     payload,
                     ..
                 } => {
-                    if let Some(peer) = guard.peers.get_mut(&(role, addr)) {
-                        peer.last_seen = Instant::now();
+                    let valid = if let Some(peer) = guard.peers.get_mut(&(role, addr)) {
+                        if pkt.peer_id == peer.peer_id && pkt.challenge == peer.challenge {
+                            peer.last_seen = Instant::now();
+                            true
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    };
+                    if valid {
+                        process_photon_payload(
+                            &mut guard, role, addr, channel_id, false, &payload, &mut out,
+                        );
                     }
-                    process_photon_payload(
-                        &mut guard, role, addr, channel_id, false, &payload, &mut out,
-                    );
                 }
                 EnetCommand::SendFragment {
                     channel_id,
@@ -1555,6 +1681,9 @@ fn handle_datagram(
                 } => {
                     let mut completed = None;
                     if let Some(peer) = guard.peers.get_mut(&(role, addr)) {
+                        if pkt.peer_id != peer.peer_id || pkt.challenge != peer.challenge {
+                            continue;
+                        }
                         peer.last_seen = Instant::now();
                         out.push(OutboundDelivery {
                             role,
@@ -1569,6 +1698,9 @@ fn handle_datagram(
                                 ack_sent_time: pkt.server_time as i32,
                             }],
                         });
+                        if peer.mark_reliable_seen(channel_id, reliable_seq) {
+                            continue;
+                        }
                         if let Ok(Some(full)) = peer.fragments.push_fragment(FragmentPiece {
                             channel_id,
                             start_seq,
@@ -1600,6 +1732,7 @@ fn handle_datagram(
 pub struct LocalPhotonServer {
     ports: PhotonServerPorts,
     running: Arc<AtomicBool>,
+    stop_cv: Arc<(Mutex<()>, Condvar)>,
     state: Arc<Mutex<ServerState>>,
     threads: Vec<JoinHandle<()>>,
 }
@@ -1634,9 +1767,11 @@ impl LocalPhotonServer {
         };
 
         let running = Arc::new(AtomicBool::new(true));
+        let stop_cv = Arc::new((Mutex::new(()), Condvar::new()));
         let state = Arc::new(Mutex::new(ServerState::new(
             ports.clone(),
             config.lan_advertise_ip,
+            config.bind_ip,
         )));
 
         let mut sockets_map = HashMap::new();
@@ -1688,22 +1823,23 @@ impl LocalPhotonServer {
             }));
         }
 
-        // Background stale-peer reaper (removes disconnected peers after 30s of inactivity).
+        // Background stale-peer and empty-room reaper.
         {
             let run_flag = Arc::clone(&running);
+            let cv_pair = Arc::clone(&stop_cv);
             let st = Arc::clone(&state);
             let send_socks = sockets_map;
             threads.push(thread::spawn(move || {
+                let (lock, cv) = &*cv_pair;
                 while run_flag.load(Ordering::Relaxed) {
-                    thread::sleep(Duration::from_secs(2));
+                    let guard_cv = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    let _ = cv.wait_timeout(guard_cv, Duration::from_secs(2));
                     if !run_flag.load(Ordering::Relaxed) {
                         break;
                     }
                     let mut out = Vec::new();
                     let now_ms = {
-                        let Ok(mut guard) = st.lock() else {
-                            continue;
-                        };
+                        let mut guard = st.lock().unwrap_or_else(|e| e.into_inner());
                         let stale: Vec<(ServerRole, SocketAddr)> = guard
                             .peers
                             .iter()
@@ -1714,6 +1850,9 @@ impl LocalPhotonServer {
                             handle_leave_game(&mut guard, role, addr, &mut out);
                             guard.peers.remove(&(role, addr));
                         }
+                        guard.rooms.retain(|_, room| {
+                            !room.actors.is_empty() || room.created_at.elapsed() <= EMPTY_ROOM_TTL
+                        });
                         guard.server_time_ms()
                     };
                     send_deliveries(&send_socks, now_ms, out);
@@ -1724,6 +1863,7 @@ impl LocalPhotonServer {
         Ok(Self {
             ports,
             running,
+            stop_cv,
             state,
             threads,
         })
@@ -1734,11 +1874,8 @@ impl LocalPhotonServer {
     }
 
     pub fn stats(&self) -> PhotonServerStats {
-        let (active_peers, active_rooms) = self
-            .state
-            .lock()
-            .map(|s| (s.peers.len(), s.rooms.len()))
-            .unwrap_or((0, 0));
+        let s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let (active_peers, active_rooms) = (s.peers.len(), s.rooms.len());
         PhotonServerStats {
             ports: self.ports.clone(),
             active_peers,
@@ -1749,6 +1886,10 @@ impl LocalPhotonServer {
 
     pub fn stop(&mut self) {
         self.running.store(false, Ordering::Relaxed);
+        let (lock, cv) = &*self.stop_cv;
+        let _g = lock.lock().unwrap_or_else(|e| e.into_inner());
+        cv.notify_all();
+        drop(_g);
         while let Some(handle) = self.threads.pop() {
             let _ = handle.join();
         }

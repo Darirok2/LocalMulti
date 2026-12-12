@@ -42,6 +42,51 @@ fn sanitize_id_component(raw: &str) -> String {
     }
 }
 
+fn strip_win_extended_prefix(path: &Path) -> PathBuf {
+    let raw = path.to_string_lossy();
+    if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {
+        PathBuf::from(format!(r"\\{rest}"))
+    } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        PathBuf::from(rest)
+    } else {
+        path.to_path_buf()
+    }
+}
+
+fn is_single_normal_segment(raw: &str) -> bool {
+    !raw.is_empty()
+        && raw != "."
+        && raw != ".."
+        && !raw.contains('/')
+        && !raw.contains('\\')
+        && !raw.contains(':')
+        && !raw.chars().any(|c| c.is_control())
+}
+
+fn ensure_dir_no_symlink(root: &Path, dir: &Path) -> Result<(), String> {
+    let mut cur = root.to_path_buf();
+    if let Ok(rel) = dir.strip_prefix(root) {
+        for comp in rel.components() {
+            if let std::path::Component::Normal(part) = comp {
+                cur.push(part);
+                if let Ok(meta) = fs::symlink_metadata(&cur) {
+                    if meta.file_type().is_symlink() || !meta.is_dir() {
+                        return Err(format!(
+                            "Целевой каталог {} содержит симлинк или недопустимый объект",
+                            cur.display()
+                        ));
+                    }
+                } else {
+                    fs::create_dir(&cur)
+                        .map_err(|e| format!("Не удалось создать папку {}: {e}", cur.display()))?;
+                }
+            }
+        }
+        return Ok(());
+    }
+    fs::create_dir_all(dir).map_err(|e| format!("Не удалось создать папку {}: {e}", dir.display()))
+}
+
 /// Validates that a candidate save folder is a real directory outside the game directory and Windows root.
 pub fn validate_save_dir_safe(save_dir: &Path, game_dir: &Path) -> Result<PathBuf, String> {
     let meta =
@@ -51,14 +96,21 @@ pub fn validate_save_dir_safe(save_dir: &Path, game_dir: &Path) -> Result<PathBu
     }
     let canon_save = fs::canonicalize(save_dir)
         .map_err(|e| format!("Не удалось разрешить путь сохранений: {e}"))?;
-    let save_low = canon_save.to_string_lossy().to_ascii_lowercase();
-    if save_low.len() <= 6 || save_low.contains(r"\windows\") || save_low.ends_with(r"\windows") {
+    let stripped_save = strip_win_extended_prefix(&canon_save);
+    let has_normal_segment = stripped_save
+        .components()
+        .any(|c| matches!(c, std::path::Component::Normal(_)));
+    if stripped_save.parent().is_none() || !has_normal_segment {
+        return Err("Нельзя использовать корень диска для сохранений".to_string());
+    }
+    let save_low = stripped_save.to_string_lossy().to_ascii_lowercase();
+    if save_low.contains(r"\windows\") || save_low.ends_with(r"\windows") {
         return Err("Нельзя использовать системный каталог для сохранений".to_string());
     }
-    if let Ok(canon_game) = fs::canonicalize(game_dir) {
-        if canon_save == canon_game || canon_save.starts_with(&canon_game) {
-            return Err("Zero-Overwrite: нельзя выбирать папку внутри директории игры".to_string());
-        }
+    let canon_game =
+        fs::canonicalize(game_dir).map_err(|e| format!("Не удалось проверить путь игры: {e}"))?;
+    if canon_save == canon_game || canon_save.starts_with(&canon_game) {
+        return Err("Zero-Overwrite: нельзя выбирать папку внутри директории игры".to_string());
     }
     Ok(canon_save)
 }
@@ -114,7 +166,9 @@ pub fn read_unity_app_info(game_dir: &Path) -> Option<(String, String)> {
         if let Ok(content) = fs::read_to_string(&app_info) {
             let mut lines = content.lines().map(str::trim).filter(|s| !s.is_empty());
             if let (Some(company), Some(product)) = (lines.next(), lines.next()) {
-                return Some((company.to_string(), product.to_string()));
+                if is_single_normal_segment(company) && is_single_normal_segment(product) {
+                    return Some((company.to_string(), product.to_string()));
+                }
             }
         }
     }
@@ -263,8 +317,14 @@ fn copy_dir_recursive(
         let sp = entry.path();
         let dp = dst.join(entry.file_name());
         if ft.is_dir() {
+            if fs::symlink_metadata(&dp).is_ok_and(|m| m.file_type().is_symlink() || !m.is_dir()) {
+                return Err(format!("Целевой путь {} является симлинком", dp.display()));
+            }
             copy_dir_recursive(&sp, &dp, running_bytes, file_count)?;
         } else if ft.is_file() {
+            if fs::symlink_metadata(&dp).is_ok_and(|m| m.file_type().is_symlink()) {
+                return Err(format!("Целевой файл {} является симлинком", dp.display()));
+            }
             let lower_name = entry
                 .file_name()
                 .to_str()
@@ -525,6 +585,15 @@ fn validate_safe_rel_path(rel: &str) -> Result<PathBuf, String> {
 
 /// Unpacks a verified `LMSV1` bundle directly into an isolated staging directory.
 pub fn unpack_bundle_to_dir(bundle_path: &Path, target_dir: &Path) -> Result<usize, String> {
+    let meta = fs::symlink_metadata(bundle_path)
+        .map_err(|e| format!("Не удалось прочитать свойства пакета LMSV1: {e}"))?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err("Пакет сохранения должен быть обычным файлом".to_string());
+    }
+    if meta.len() > MAX_SNAPSHOT_BYTES + 2 * 1024 * 1024 {
+        return Err("Размер пакета LMSV1 превышает лимит 100 MiB".to_string());
+    }
+
     let raw =
         fs::read(bundle_path).map_err(|e| format!("Не удалось прочитать пакет LMSV1: {e}"))?;
     if raw.len() < 12 || &raw[0..8] != SAVE_BUNDLE_MAGIC {
@@ -564,11 +633,15 @@ pub fn unpack_bundle_to_dir(bundle_path: &Path, target_dir: &Path) -> Result<usi
         staged.push((clean_rel, data));
     }
 
+    fs::create_dir_all(target_dir)
+        .map_err(|e| format!("Не удалось создать папку {}: {e}", target_dir.display()))?;
     for (rel, data) in &staged {
         let dst = target_dir.join(rel);
         if let Some(parent) = dst.parent() {
-            fs::create_dir_all(parent)
-                .map_err(|e| format!("Не удалось создать папку {}: {e}", parent.display()))?;
+            ensure_dir_no_symlink(target_dir, parent)?;
+        }
+        if fs::symlink_metadata(&dst).is_ok_and(|m| m.file_type().is_symlink()) {
+            return Err(format!("Целевой файл {} является симлинком", dst.display()));
         }
         fs::write(&dst, data)
             .map_err(|e| format!("Не удалось записать файл {}: {e}", dst.display()))?;
@@ -730,5 +803,26 @@ mod tests {
                 Some(("semiwork".to_string(), "REPO".to_string()))
             );
         }
+    }
+
+    #[test]
+    fn rejects_drive_root_and_traversal_in_save_paths() {
+        let root = temp_root("save_safety");
+        let game_dir = root.join("Game");
+        fs::create_dir_all(&game_dir).unwrap();
+
+        assert!(validate_save_dir_safe(Path::new(r"C:\"), &game_dir).is_err());
+        assert!(validate_save_dir_safe(Path::new(r"\\?\C:\"), &game_dir).is_err());
+        assert!(!is_single_normal_segment(".."));
+        assert!(!is_single_normal_segment("foo/bar"));
+        assert!(!is_single_normal_segment(r"C:foo"));
+        assert!(is_single_normal_segment("Indie Studio"));
+
+        let evil_data = root.join("Bad_Data");
+        fs::create_dir_all(&evil_data).unwrap();
+        fs::write(evil_data.join("app.info"), "..\nGameName\n").unwrap();
+        assert_eq!(read_unity_app_info(&root), None);
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

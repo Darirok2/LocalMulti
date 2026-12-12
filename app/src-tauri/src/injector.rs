@@ -55,20 +55,75 @@ fn to_utf16_nul(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
+fn format_quoted_command_line(exe_path: &Path) -> Vec<u16> {
+    to_utf16_nul(&format!("\"{}\"", exe_path.display()))
+}
+
 fn build_unicode_env_block(extra_vars: &[(String, String)]) -> Vec<u16> {
-    let mut env_map: std::collections::BTreeMap<String, String> = std::env::vars().collect();
+    // Win32 CREATE_UNICODE_ENVIRONMENT requires case-insensitive deduplication and
+    // alphabetical ordering by uppercase UTF-16 code units.
+    let mut env_entries: Vec<(Vec<u16>, String, String)> = Vec::new();
+    let mut insert_or_replace = |key: String, val: String| {
+        let upper_utf16: Vec<u16> = key.to_uppercase().encode_utf16().collect();
+        if let Some(existing) = env_entries
+            .iter_mut()
+            .find(|(existing_upper, _, _)| *existing_upper == upper_utf16)
+        {
+            existing.1 = key;
+            existing.2 = val;
+        } else {
+            env_entries.push((upper_utf16, key, val));
+        }
+    };
+
+    for (k, v) in std::env::vars() {
+        insert_or_replace(k, v);
+    }
     for (k, v) in extra_vars {
-        env_map.insert(k.clone(), v.clone());
+        insert_or_replace(k.clone(), v.clone());
     }
 
+    env_entries.sort_by(|a, b| a.0.cmp(&b.0));
+
     let mut block = Vec::new();
-    for (k, v) in env_map {
+    for (_, k, v) in env_entries {
         let entry = format!("{k}={v}");
         block.extend(entry.encode_utf16());
         block.push(0);
     }
     block.push(0);
     block
+}
+
+fn validate_pe64_executable(exe_path: &Path) -> Result<(), String> {
+    use std::io::Read;
+    let mut f = std::fs::File::open(exe_path)
+        .map_err(|e| format!("Не удалось открыть {}: {e}", exe_path.display()))?;
+    let mut hdr = vec![0u8; 4096];
+    let n = f
+        .read(&mut hdr)
+        .map_err(|e| format!("Не удалось прочитать заголовок {}: {e}", exe_path.display()))?;
+    let buf = &hdr[..n];
+    if buf.len() < 0x40 || &buf[0..2] != b"MZ" {
+        return Ok(());
+    }
+    let e_lfanew = u32::from_le_bytes([buf[0x3C], buf[0x3D], buf[0x3E], buf[0x3F]]) as usize;
+    if e_lfanew.saturating_add(6) > buf.len() || &buf[e_lfanew..e_lfanew + 4] != b"PE\0\0" {
+        return Ok(());
+    }
+    let machine = u16::from_le_bytes([buf[e_lfanew + 4], buf[e_lfanew + 5]]);
+    if machine == 0x014C {
+        return Err(
+            "Выбрана 32-битная (x86) игра: 64-битный мост LocalMulti не может внедряться в 32-битный процесс. Запустите её в режиме «Прямой запуск»."
+                .to_string(),
+        );
+    }
+    if machine != 0x8664 {
+        return Err(format!(
+            "Неподдерживаемая архитектура PE (0x{machine:04X}) для внедрения 64-битного моста"
+        ));
+    }
+    Ok(())
 }
 
 /// Launches `exe_path` suspended, injects `bridge_dll` via LoadLibraryW, synchronously invokes
@@ -89,8 +144,10 @@ pub fn launch_game_with_bridge(
     if !bridge_dll.is_file() {
         return Err(format!("Не найден модуль моста: {}", bridge_dll.display()));
     }
+    validate_pe64_executable(exe_path)?;
 
-    let mut exe_w = to_utf16_nul(&exe_path.to_string_lossy());
+    let exe_w = to_utf16_nul(&exe_path.to_string_lossy());
+    let mut cmdline_w = format_quoted_command_line(exe_path);
     let dir_w = to_utf16_nul(&game_dir.to_string_lossy());
     let env_block = build_unicode_env_block(extra_env);
     let dll_w = to_utf16_nul(&bridge_dll.to_string_lossy());
@@ -104,7 +161,7 @@ pub fn launch_game_with_bridge(
 
         let created = CreateProcessW(
             exe_w.as_ptr(),
-            exe_w.as_mut_ptr(),
+            cmdline_w.as_mut_ptr(),
             std::ptr::null(),
             std::ptr::null(),
             FALSE,
@@ -291,4 +348,93 @@ unsafe fn invoke_bridge_init_synchronously(
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn formats_quoted_command_line_with_spaces_and_nul() {
+        let w = format_quoted_command_line(Path::new(r"C:\Program Files\My Game\game.exe"));
+        assert_eq!(w.last(), Some(&0));
+        let decoded = String::from_utf16_lossy(&w[..w.len() - 1]);
+        assert_eq!(decoded, "\"C:\\Program Files\\My Game\\game.exe\"");
+    }
+
+    #[test]
+    fn builds_case_insensitive_sorted_unicode_env_block() {
+        let block = build_unicode_env_block(&[
+            ("zzz_custom".to_string(), "1".to_string()),
+            ("Path".to_string(), "override".to_string()),
+            ("AAA_FIRST".to_string(), "top".to_string()),
+        ]);
+        assert!(block.ends_with(&[0, 0]));
+        let mut entries = Vec::new();
+        let mut start = 0usize;
+        for (idx, &ch) in block.iter().enumerate() {
+            if ch == 0 {
+                if idx == start {
+                    break;
+                }
+                entries.push(String::from_utf16_lossy(&block[start..idx]));
+                start = idx + 1;
+            }
+        }
+        assert!(entries.iter().any(|e| e == "AAA_FIRST=top"));
+        assert_eq!(
+            entries
+                .iter()
+                .filter(|e| e
+                    .split('=')
+                    .next()
+                    .is_some_and(|k| k.eq_ignore_ascii_case("PATH")))
+                .count(),
+            1
+        );
+        for pair in entries.windows(2) {
+            let k1: Vec<u16> = pair[0]
+                .split('=')
+                .next()
+                .unwrap()
+                .to_uppercase()
+                .encode_utf16()
+                .collect();
+            let k2: Vec<u16> = pair[1]
+                .split('=')
+                .next()
+                .unwrap()
+                .to_uppercase()
+                .encode_utf16()
+                .collect();
+            assert!(k1 <= k2);
+        }
+    }
+
+    #[test]
+    fn validates_pe64_and_rejects_pe32_executable() {
+        let dir = std::env::temp_dir().join(format!("localmulti_pe_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let make_pe = |machine: u16| -> Vec<u8> {
+            let mut buf = vec![0u8; 0x100];
+            buf[0] = b'M';
+            buf[1] = b'Z';
+            buf[0x3C..0x40].copy_from_slice(&(0x80u32).to_le_bytes());
+            buf[0x80..0x84].copy_from_slice(b"PE\0\0");
+            buf[0x84..0x86].copy_from_slice(&machine.to_le_bytes());
+            buf
+        };
+
+        let pe32 = dir.join("game32.exe");
+        std::fs::write(&pe32, make_pe(0x014C)).unwrap();
+        assert!(validate_pe64_executable(&pe32).is_err());
+
+        let pe64 = dir.join("game64.exe");
+        std::fs::write(&pe64, make_pe(0x8664)).unwrap();
+        assert!(validate_pe64_executable(&pe64).is_ok());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

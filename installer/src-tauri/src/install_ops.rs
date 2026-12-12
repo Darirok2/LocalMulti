@@ -55,16 +55,51 @@ pub fn default_install_dir() -> PathBuf {
 
 pub fn validate_install_dir(dir: &Path) -> Result<PathBuf, String> {
     let raw = dir.to_string_lossy().trim().to_string();
-    if raw.is_empty() {
-        return Err("Путь установки не может быть пустым".to_string());
+    if raw.is_empty() || raw.chars().any(char::is_control) {
+        return Err(
+            "Путь установки не может быть пустым или содержать управляющие символы".to_string(),
+        );
     }
-    let normalized = raw.replace('/', r"\").to_ascii_lowercase();
-    if normalized.len() <= 3
-        || normalized == r"c:\windows"
-        || normalized.starts_with(r"c:\windows\")
-    {
-        return Err("Нельзя устанавливать приложение в корень диска или папку Windows".to_string());
+    if raw.starts_with(r"\\") {
+        return Err("Сетевые UNC-пути не поддерживаются для установки".to_string());
     }
+
+    let cleaned_path = Path::new(&raw);
+    let mut normal_segments: Vec<String> = Vec::new();
+    for comp in cleaned_path.components() {
+        match comp {
+            std::path::Component::ParentDir => {
+                return Err("Нельзя использовать '..' в пути установки".to_string());
+            }
+            std::path::Component::Normal(seg) => {
+                normal_segments.push(seg.to_string_lossy().to_ascii_lowercase());
+            }
+            _ => {}
+        }
+    }
+
+    if normal_segments.is_empty() {
+        return Err("Нельзя устанавливать приложение в корень диска".to_string());
+    }
+
+    let sys_root_name = std::env::var("SystemRoot")
+        .ok()
+        .and_then(|r| {
+            PathBuf::from(r)
+                .file_name()
+                .map(|n| n.to_string_lossy().to_ascii_lowercase())
+        })
+        .unwrap_or_else(|| "windows".to_string());
+    if normal_segments[0] == "windows" || normal_segments[0] == sys_root_name {
+        return Err("Нельзя устанавливать приложение в папку Windows".to_string());
+    }
+
+    if let Ok(meta) = fs::symlink_metadata(cleaned_path) {
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return Err("Целевая папка установки не должна быть файлом или симлинком".to_string());
+        }
+    }
+
     Ok(PathBuf::from(raw))
 }
 
@@ -182,19 +217,95 @@ pub fn silent_install(dest_dir: &Path) -> Result<InstallResult, String> {
 }
 
 pub fn perform_uninstall() -> Result<(), String> {
+    perform_uninstall_with_options(false, None).map(|_| ())
+}
+
+pub fn perform_uninstall_with_options(
+    interactive: bool,
+    explicit_dir: Option<&Path>,
+) -> Result<bool, String> {
+    let result = perform_uninstall_inner(interactive, explicit_dir);
+    #[cfg(windows)]
+    if interactive {
+        if let Err(ref err) = result {
+            show_message_box("Удаление LocalMulti", err, MB_OK | MB_ICONERROR);
+        }
+    }
+    result
+}
+
+fn perform_uninstall_inner(interactive: bool, explicit_dir: Option<&Path>) -> Result<bool, String> {
     #[cfg(windows)]
     {
+        use std::time::Duration;
         use winreg::enums::HKEY_CURRENT_USER;
         use winreg::RegKey;
 
         let hkcu = RegKey::predef(HKEY_CURRENT_USER);
-        let install_loc: Option<String> = hkcu
+        let reg_install_loc: Option<PathBuf> = hkcu
             .open_subkey(UNINSTALL_REG_SUBKEY)
             .ok()
-            .and_then(|k| k.get_value::<String, _>("InstallLocation").ok());
+            .and_then(|k| k.get_value::<String, _>("InstallLocation").ok())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from);
 
-        if let Some(loc) = install_loc {
-            let dir = PathBuf::from(loc);
+        let uninstaller_exe_dir: Option<PathBuf> = std::env::current_exe()
+            .ok()
+            .filter(|exe| {
+                exe.file_stem()
+                    .and_then(|s| s.to_str())
+                    .is_some_and(|stem| stem.to_ascii_lowercase().contains("uninstall"))
+            })
+            .and_then(|exe| exe.parent().map(Path::to_path_buf))
+            .filter(|dir| {
+                [
+                    "LocalMulti.exe",
+                    "localmulti-daemon.exe",
+                    "localmulti_bridge.dll",
+                    "LocalMulti-Uninstall.exe",
+                ]
+                .iter()
+                .any(|name| dir.join(name).is_file())
+            });
+
+        let install_loc: Option<PathBuf> = explicit_dir
+            .map(PathBuf::from)
+            .or(uninstaller_exe_dir)
+            .or_else(|| reg_install_loc.clone());
+
+        let target_dir = match install_loc {
+            Some(dir) => match validate_install_dir(&dir) {
+                Ok(valid) => Some(valid),
+                Err(_) if explicit_dir.is_none() => None,
+                Err(err) => return Err(err),
+            },
+            None => None,
+        };
+
+        let matches_registered = match (&target_dir, &reg_install_loc) {
+            (Some(t), Some(r)) => same_windows_path(t, r),
+            (None, Some(_)) => true,
+            (_, None) => true,
+        };
+
+        if interactive {
+            let prompt = match &target_dir {
+                Some(dir) => format!(
+                    "Вы действительно хотите полностью удалить LocalMulti из папки:\n{}\n\nБудут удалены программа, модули и ярлыки.",
+                    dir.display()
+                ),
+                None => "Удалить ярлыки и запись LocalMulti из списка установленных программ?".to_string(),
+            };
+            if show_message_box("Удаление LocalMulti", &prompt, MB_YESNO | MB_ICONQUESTION) != IDYES
+            {
+                return Ok(false);
+            }
+        }
+
+        if let Some(ref dir) = target_dir {
+            let mut stopped_processes = false;
+
             for file in [
                 "LocalMulti.exe",
                 "localmulti-daemon.exe",
@@ -202,17 +313,152 @@ pub fn perform_uninstall() -> Result<(), String> {
                 "КАК_ЗАПУСТИТЬ.txt",
             ] {
                 let p = dir.join(file);
-                if p.is_file() {
-                    let _ = fs::remove_file(p);
+                if !p.is_file() {
+                    continue;
+                }
+                let mut last_err = None;
+                for attempt in 0..4 {
+                    match fs::remove_file(&p) {
+                        Ok(()) => {
+                            last_err = None;
+                            break;
+                        }
+                        Err(e) if attempt < 3 => {
+                            last_err = Some(e);
+                            if !stopped_processes {
+                                stop_running_processes();
+                                stopped_processes = true;
+                            } else {
+                                std::thread::sleep(Duration::from_millis(150));
+                            }
+                        }
+                        Err(e) => {
+                            last_err = Some(e);
+                            break;
+                        }
+                    }
+                }
+                if let Some(e) = last_err {
+                    return Err(format!(
+                        "Не удалось удалить {} (закройте LocalMulti и повторите): {e}",
+                        p.display()
+                    ));
                 }
             }
         }
 
-        let _ = fs::remove_file(desktop_shortcut_path());
-        let _ = fs::remove_file(start_menu_shortcut_path());
-        let _ = hkcu.delete_subkey_all(UNINSTALL_REG_SUBKEY);
+        if matches_registered {
+            let _ = fs::remove_file(desktop_shortcut_path());
+            let start_lnk = start_menu_shortcut_path();
+            let _ = fs::remove_file(&start_lnk);
+            if let Some(start_dir) = start_lnk.parent() {
+                let _ = fs::remove_dir(start_dir);
+            }
+            let _ = hkcu.delete_subkey_all(UNINSTALL_REG_SUBKEY);
+        }
+
+        if interactive {
+            show_message_box(
+                "Удаление LocalMulti",
+                "LocalMulti успешно удалён с компьютера.",
+                MB_OK | MB_ICONINFORMATION,
+            );
+        }
+
+        if let Some(ref dir) = target_dir {
+            let self_uninstaller = dir.join("LocalMulti-Uninstall.exe");
+            let current_exe = std::env::current_exe().ok();
+            let running_self = current_exe
+                .as_ref()
+                .is_some_and(|cur| same_windows_path(cur, &self_uninstaller));
+            if self_uninstaller.is_file() {
+                if running_self {
+                    schedule_self_cleanup(&self_uninstaller, dir);
+                } else {
+                    let _ = fs::remove_file(&self_uninstaller);
+                    let _ = fs::remove_dir(dir);
+                }
+            } else {
+                let _ = fs::remove_dir(dir);
+            }
+        }
+        Ok(true)
     }
-    Ok(())
+    #[cfg(not(windows))]
+    {
+        let _ = (interactive, explicit_dir);
+        Ok(true)
+    }
+}
+
+#[cfg(windows)]
+const MB_OK: u32 = 0x0000_0000;
+#[cfg(windows)]
+const MB_YESNO: u32 = 0x0000_0004;
+#[cfg(windows)]
+const MB_ICONERROR: u32 = 0x0000_0010;
+#[cfg(windows)]
+const MB_ICONQUESTION: u32 = 0x0000_0020;
+#[cfg(windows)]
+const MB_ICONINFORMATION: u32 = 0x0000_0040;
+#[cfg(windows)]
+const IDYES: i32 = 6;
+
+#[cfg(windows)]
+fn show_message_box(title: &str, text: &str, flags: u32) -> i32 {
+    unsafe extern "system" {
+        fn MessageBoxW(hwnd: isize, text: *const u16, caption: *const u16, utype: u32) -> i32;
+    }
+    let w_title: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
+    let w_text: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+    unsafe { MessageBoxW(0, w_text.as_ptr(), w_title.as_ptr(), flags) }
+}
+
+#[cfg(windows)]
+fn system32_tool(name: &str) -> String {
+    if let Ok(root) = std::env::var("SystemRoot") {
+        if !root.trim().is_empty() {
+            return format!(r"{root}\System32\{name}");
+        }
+    }
+    format!(r"C:\Windows\System32\{name}")
+}
+
+#[cfg(windows)]
+fn stop_running_processes() {
+    let _ = Command::new(system32_tool("taskkill.exe"))
+        .args([
+            "/F",
+            "/T",
+            "/IM",
+            "LocalMulti.exe",
+            "/IM",
+            "localmulti-daemon.exe",
+        ])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output();
+    std::thread::sleep(std::time::Duration::from_millis(150));
+}
+
+#[cfg(windows)]
+fn same_windows_path(a: &Path, b: &Path) -> bool {
+    let canon_a = fs::canonicalize(a).unwrap_or_else(|_| a.to_path_buf());
+    let canon_b = fs::canonicalize(b).unwrap_or_else(|_| b.to_path_buf());
+    canon_a
+        .to_string_lossy()
+        .eq_ignore_ascii_case(&canon_b.to_string_lossy())
+}
+
+#[cfg(windows)]
+fn schedule_self_cleanup(self_exe: &Path, install_dir: &Path) {
+    let _ = Command::new(system32_tool("cmd.exe"))
+        .current_dir(std::env::temp_dir())
+        .env("LM_SELF", self_exe.to_string_lossy().as_ref())
+        .env("LM_DIR", install_dir.to_string_lossy().as_ref())
+        .arg("/C")
+        .raw_arg(r#"ping 127.0.0.1 -n 2 > nul & del /F /Q "%LM_SELF%" > nul 2>&1 & rmdir "%LM_DIR%" > nul 2>&1"#)
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn();
 }
 
 fn register_in_windows_uninstall(install_dir: &Path, app_exe: &Path) -> Result<(), String> {
@@ -282,14 +528,12 @@ fn create_windows_shortcut(
 ) -> Result<(), String> {
     #[cfg(windows)]
     {
-        let lnk = lnk_path.to_string_lossy().replace('\'', "''");
-        let tgt = target_exe.to_string_lossy().replace('\'', "''");
-        let wd = working_dir.to_string_lossy().replace('\'', "''");
-        let script = format!(
-            "$ws = New-Object -ComObject WScript.Shell; $s = $ws.CreateShortcut('{lnk}'); $s.TargetPath = '{tgt}'; $s.WorkingDirectory = '{wd}'; $s.IconLocation = '{tgt},0'; $s.Save()"
-        );
+        let script = "$ws = New-Object -ComObject WScript.Shell; $s = $ws.CreateShortcut($env:LM_LNK); $s.TargetPath = $env:LM_TGT; $s.WorkingDirectory = $env:LM_WD; $s.IconLocation = \"$env:LM_TGT,0\"; $s.Save()";
         let out = Command::new(powershell_path())
-            .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+            .env("LM_LNK", lnk_path.to_string_lossy().as_ref())
+            .env("LM_TGT", target_exe.to_string_lossy().as_ref())
+            .env("LM_WD", working_dir.to_string_lossy().as_ref())
+            .args(["-NoProfile", "-NonInteractive", "-Command", script])
             .creation_flags(CREATE_NO_WINDOW)
             .output()
             .map_err(|e| format!("Ошибка создания ярлыка: {e}"))?;
@@ -312,8 +556,34 @@ mod tests {
     fn rejects_unsafe_install_dirs() {
         assert!(validate_install_dir(Path::new("")).is_err());
         assert!(validate_install_dir(Path::new(r"C:\")).is_err());
+        assert!(validate_install_dir(Path::new(r"D:\")).is_err());
         assert!(validate_install_dir(Path::new(r"C:\Windows")).is_err());
+        assert!(validate_install_dir(Path::new(r"D:\Windows")).is_err());
         assert!(validate_install_dir(Path::new(r"C:\Windows\System32")).is_err());
+        assert!(validate_install_dir(Path::new(r"D:\Apps\..\LocalMulti")).is_err());
+        assert!(validate_install_dir(Path::new(r"\\server\share\LocalMulti")).is_err());
         assert!(validate_install_dir(Path::new(r"D:\Apps\LocalMulti")).is_ok());
+    }
+
+    #[test]
+    fn silent_uninstall_removes_installed_files_in_explicit_dir() {
+        let tmp =
+            std::env::temp_dir().join(format!("localmulti_uninst_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        for name in [
+            "LocalMulti.exe",
+            "localmulti-daemon.exe",
+            "localmulti_bridge.dll",
+        ] {
+            fs::write(tmp.join(name), b"MZ_TEST").unwrap();
+        }
+
+        let removed = perform_uninstall_with_options(false, Some(&tmp)).unwrap();
+        assert!(removed);
+        assert!(
+            !tmp.exists(),
+            "expected explicit install directory to be removed"
+        );
     }
 }

@@ -9,15 +9,51 @@ use crate::protocol::{
 
 const MAGIC: u8 = 0xF3;
 const RAW_PING_MAGIC: u8 = 0xF0;
+const MAX_DECODE_DEPTH: u8 = 32;
+const MAX_DECODE_ELEMENTS: usize = 8192;
+const MAX_CONTAINER_LEN: usize = 4096;
 
 struct Cursor<'a> {
     buf: &'a [u8],
     pos: usize,
+    depth: u8,
+    elements_left: usize,
 }
 
 impl<'a> Cursor<'a> {
     fn new(buf: &'a [u8]) -> Self {
-        Self { buf, pos: 0 }
+        Self {
+            buf,
+            pos: 0,
+            depth: 0,
+            elements_left: MAX_DECODE_ELEMENTS,
+        }
+    }
+
+    fn enter_depth(&mut self) -> Result<(), String> {
+        if self.depth >= MAX_DECODE_DEPTH {
+            return Err("max nesting depth exceeded".to_string());
+        }
+        self.depth += 1;
+        Ok(())
+    }
+
+    fn leave_depth(&mut self) {
+        self.depth = self.depth.saturating_sub(1);
+    }
+
+    fn reserve_elements(&mut self, count: usize, min_bytes_per_item: usize) -> Result<(), String> {
+        if count > MAX_CONTAINER_LEN || count > self.elements_left {
+            return Err(format!("container element count {count} exceeds limit"));
+        }
+        let remaining_bytes = self.buf.len().saturating_sub(self.pos);
+        if min_bytes_per_item > 0 && count.saturating_mul(min_bytes_per_item) > remaining_bytes {
+            return Err(format!(
+                "container length {count} exceeds remaining packet bytes ({remaining_bytes})"
+            ));
+        }
+        self.elements_left -= count;
+        Ok(())
     }
 
     fn read_u8(&mut self) -> Result<u8, String> {
@@ -174,6 +210,7 @@ mod v16 {
 
 fn read_v16_param_map(c: &mut Cursor<'_>) -> Result<ParamMap, String> {
     let count = c.read_be_u16()? as usize;
+    c.reserve_elements(count, 2)?;
     let mut map = BTreeMap::new();
     for _ in 0..count {
         let key = c.read_u8()?;
@@ -184,31 +221,46 @@ fn read_v16_param_map(c: &mut Cursor<'_>) -> Result<ParamMap, String> {
 }
 
 fn read_v16_op_req(c: &mut Cursor<'_>) -> Result<OperationRequest, String> {
-    let op_code = c.read_u8()?;
-    let params = read_v16_param_map(c)?;
-    Ok(OperationRequest { op_code, params })
+    c.enter_depth()?;
+    let res = (|| {
+        let op_code = c.read_u8()?;
+        let params = read_v16_param_map(c)?;
+        Ok(OperationRequest { op_code, params })
+    })();
+    c.leave_depth();
+    res
 }
 
 fn read_v16_op_resp(c: &mut Cursor<'_>) -> Result<OperationResponse, String> {
-    let op_code = c.read_u8()?;
-    let return_code = c.read_be_i16()?;
-    let debug_message = match read_v16_typed(c)? {
-        PhotonValue::String(s) => Some(s),
-        _ => None,
-    };
-    let params = read_v16_param_map(c)?;
-    Ok(OperationResponse {
-        op_code,
-        return_code,
-        debug_message,
-        params,
-    })
+    c.enter_depth()?;
+    let res = (|| {
+        let op_code = c.read_u8()?;
+        let return_code = c.read_be_i16()?;
+        let debug_message = match read_v16_typed(c)? {
+            PhotonValue::String(s) => Some(s),
+            _ => None,
+        };
+        let params = read_v16_param_map(c)?;
+        Ok(OperationResponse {
+            op_code,
+            return_code,
+            debug_message,
+            params,
+        })
+    })();
+    c.leave_depth();
+    res
 }
 
 fn read_v16_event(c: &mut Cursor<'_>) -> Result<EventData, String> {
-    let code = c.read_u8()?;
-    let params = read_v16_param_map(c)?;
-    Ok(EventData { code, params })
+    c.enter_depth()?;
+    let res = (|| {
+        let code = c.read_u8()?;
+        let params = read_v16_param_map(c)?;
+        Ok(EventData { code, params })
+    })();
+    c.leave_depth();
+    res
 }
 
 fn read_v16_typed(c: &mut Cursor<'_>) -> Result<PhotonValue, String> {
@@ -216,7 +268,18 @@ fn read_v16_typed(c: &mut Cursor<'_>) -> Result<PhotonValue, String> {
     read_v16_value(c, tag)
 }
 
+fn v16_tag_consumes_zero_bytes(tag: u8) -> bool {
+    matches!(tag, v16::NULL | v16::ZERO)
+}
+
 fn read_v16_value(c: &mut Cursor<'_>, tag: u8) -> Result<PhotonValue, String> {
+    c.enter_depth()?;
+    let res = read_v16_value_inner(c, tag);
+    c.leave_depth();
+    res
+}
+
+fn read_v16_value_inner(c: &mut Cursor<'_>, tag: u8) -> Result<PhotonValue, String> {
     match tag {
         v16::NULL | v16::ZERO => Ok(PhotonValue::Null),
         v16::BOOLEAN => Ok(PhotonValue::Bool(c.read_u8()? != 0)),
@@ -239,7 +302,8 @@ fn read_v16_value(c: &mut Cursor<'_>, tag: u8) -> Result<PhotonValue, String> {
         }
         v16::INT_ARRAY => {
             let len = c.read_be_i32()?.max(0) as usize;
-            let mut items = Vec::with_capacity(len.min(4096));
+            c.reserve_elements(len, 4)?;
+            let mut items = Vec::with_capacity(len);
             for _ in 0..len {
                 items.push(c.read_be_i32()?);
             }
@@ -247,7 +311,8 @@ fn read_v16_value(c: &mut Cursor<'_>, tag: u8) -> Result<PhotonValue, String> {
         }
         v16::STRING_ARRAY => {
             let len = c.read_be_u16()? as usize;
-            let mut items = Vec::with_capacity(len.min(1024));
+            c.reserve_elements(len, 2)?;
+            let mut items = Vec::with_capacity(len);
             for _ in 0..len {
                 let slen = c.read_be_u16()? as usize;
                 let sbytes = c.read_bytes(slen)?;
@@ -257,7 +322,8 @@ fn read_v16_value(c: &mut Cursor<'_>, tag: u8) -> Result<PhotonValue, String> {
         }
         v16::OBJECT_ARRAY => {
             let len = c.read_be_u16()? as usize;
-            let mut items = Vec::with_capacity(len.min(1024));
+            c.reserve_elements(len, 1)?;
+            let mut items = Vec::with_capacity(len);
             for _ in 0..len {
                 items.push(read_v16_typed(c)?);
             }
@@ -266,7 +332,9 @@ fn read_v16_value(c: &mut Cursor<'_>, tag: u8) -> Result<PhotonValue, String> {
         v16::ARRAY => {
             let len = c.read_be_u16()? as usize;
             let elem_tag = c.read_u8()?;
-            let mut items = Vec::with_capacity(len.min(1024));
+            let min_b = usize::from(!v16_tag_consumes_zero_bytes(elem_tag));
+            c.reserve_elements(len, min_b)?;
+            let mut items = Vec::with_capacity(len);
             for _ in 0..len {
                 items.push(read_v16_value(c, elem_tag)?);
             }
@@ -274,7 +342,8 @@ fn read_v16_value(c: &mut Cursor<'_>, tag: u8) -> Result<PhotonValue, String> {
         }
         v16::HASHTABLE => {
             let count = c.read_be_u16()? as usize;
-            let mut entries = Vec::with_capacity(count.min(1024));
+            c.reserve_elements(count, 2)?;
+            let mut entries = Vec::with_capacity(count);
             for _ in 0..count {
                 let k = read_v16_typed(c)?;
                 let v = read_v16_typed(c)?;
@@ -286,7 +355,18 @@ fn read_v16_value(c: &mut Cursor<'_>, tag: u8) -> Result<PhotonValue, String> {
             let key_tag = c.read_u8()?;
             let val_tag = c.read_u8()?;
             let count = c.read_be_u16()? as usize;
-            let mut entries = Vec::with_capacity(count.min(1024));
+            let key_min = if key_tag == 0 || key_tag == v16::NULL {
+                1
+            } else {
+                usize::from(!v16_tag_consumes_zero_bytes(key_tag))
+            };
+            let val_min = if val_tag == 0 || val_tag == v16::NULL {
+                1
+            } else {
+                usize::from(!v16_tag_consumes_zero_bytes(val_tag))
+            };
+            c.reserve_elements(count, key_min + val_min)?;
+            let mut entries = Vec::with_capacity(count);
             for _ in 0..count {
                 let k = if key_tag == 0 || key_tag == v16::NULL {
                     read_v16_typed(c)?
@@ -542,6 +622,7 @@ mod v18 {
 
 fn read_v18_param_map(c: &mut Cursor<'_>) -> Result<ParamMap, String> {
     let count = c.read_u8()? as usize;
+    c.reserve_elements(count, 2)?;
     let mut map = BTreeMap::new();
     for _ in 0..count {
         let key = c.read_u8()?;
@@ -552,31 +633,61 @@ fn read_v18_param_map(c: &mut Cursor<'_>) -> Result<ParamMap, String> {
 }
 
 fn read_v18_op_req(c: &mut Cursor<'_>) -> Result<OperationRequest, String> {
-    let op_code = c.read_u8()?;
-    let params = read_v18_param_map(c)?;
-    Ok(OperationRequest { op_code, params })
+    c.enter_depth()?;
+    let res = (|| {
+        let op_code = c.read_u8()?;
+        let params = read_v18_param_map(c)?;
+        Ok(OperationRequest { op_code, params })
+    })();
+    c.leave_depth();
+    res
 }
 
 fn read_v18_op_resp(c: &mut Cursor<'_>) -> Result<OperationResponse, String> {
-    let op_code = c.read_u8()?;
-    let return_code = c.read_le_i16()?;
-    let debug_message = match read_v18_typed(c)? {
-        PhotonValue::String(s) => Some(s),
-        _ => None,
-    };
-    let params = read_v18_param_map(c)?;
-    Ok(OperationResponse {
-        op_code,
-        return_code,
-        debug_message,
-        params,
-    })
+    c.enter_depth()?;
+    let res = (|| {
+        let op_code = c.read_u8()?;
+        let return_code = c.read_le_i16()?;
+        let debug_message = match read_v18_typed(c)? {
+            PhotonValue::String(s) => Some(s),
+            _ => None,
+        };
+        let params = read_v18_param_map(c)?;
+        Ok(OperationResponse {
+            op_code,
+            return_code,
+            debug_message,
+            params,
+        })
+    })();
+    c.leave_depth();
+    res
 }
 
 fn read_v18_event(c: &mut Cursor<'_>) -> Result<EventData, String> {
-    let code = c.read_u8()?;
-    let params = read_v18_param_map(c)?;
-    Ok(EventData { code, params })
+    c.enter_depth()?;
+    let res = (|| {
+        let code = c.read_u8()?;
+        let params = read_v18_param_map(c)?;
+        Ok(EventData { code, params })
+    })();
+    c.leave_depth();
+    res
+}
+
+fn v18_tag_consumes_zero_bytes(tag: u8) -> bool {
+    matches!(
+        tag,
+        v18::UNKNOWN
+            | v18::BOOLEAN_FALSE
+            | v18::BOOLEAN_TRUE
+            | v18::BYTE_ZERO
+            | v18::SHORT_ZERO
+            | v18::FLOAT_ZERO
+            | v18::DOUBLE_ZERO
+            | v18::INT_ZERO
+            | v18::LONG_ZERO
+    )
 }
 
 fn read_v18_typed(c: &mut Cursor<'_>) -> Result<PhotonValue, String> {
@@ -585,6 +696,13 @@ fn read_v18_typed(c: &mut Cursor<'_>) -> Result<PhotonValue, String> {
 }
 
 fn read_v18_value(c: &mut Cursor<'_>, tag: u8) -> Result<PhotonValue, String> {
+    c.enter_depth()?;
+    let res = read_v18_value_inner(c, tag);
+    c.leave_depth();
+    res
+}
+
+fn read_v18_value_inner(c: &mut Cursor<'_>, tag: u8) -> Result<PhotonValue, String> {
     if tag >= v18::CUSTOM_SLIM_BASE {
         let code = tag - v18::CUSTOM_SLIM_BASE;
         let len = c.read_uvarint()? as usize;
@@ -597,35 +715,40 @@ fn read_v18_value(c: &mut Cursor<'_>, tag: u8) -> Result<PhotonValue, String> {
         return match elem_tag {
             v18::BYTE => Ok(PhotonValue::ByteArray(c.read_bytes(len)?.to_vec())),
             v18::BOOLEAN => {
-                let mut items = Vec::with_capacity(len.min(1024));
+                c.reserve_elements(len, 1)?;
+                let mut items = Vec::with_capacity(len);
                 for _ in 0..len {
                     items.push(c.read_u8()? != 0);
                 }
                 Ok(PhotonValue::BoolArray(items))
             }
             v18::SHORT => {
-                let mut items = Vec::with_capacity(len.min(1024));
+                c.reserve_elements(len, 2)?;
+                let mut items = Vec::with_capacity(len);
                 for _ in 0..len {
                     items.push(c.read_le_i16()?);
                 }
                 Ok(PhotonValue::ShortArray(items))
             }
             v18::FLOAT => {
-                let mut items = Vec::with_capacity(len.min(1024));
+                c.reserve_elements(len, 4)?;
+                let mut items = Vec::with_capacity(len);
                 for _ in 0..len {
                     items.push(c.read_le_f32()?);
                 }
                 Ok(PhotonValue::FloatArray(items))
             }
             v18::DOUBLE => {
-                let mut items = Vec::with_capacity(len.min(1024));
+                c.reserve_elements(len, 8)?;
+                let mut items = Vec::with_capacity(len);
                 for _ in 0..len {
                     items.push(c.read_le_f64()?);
                 }
                 Ok(PhotonValue::DoubleArray(items))
             }
             v18::STRING => {
-                let mut items = Vec::with_capacity(len.min(1024));
+                c.reserve_elements(len, 1)?;
+                let mut items = Vec::with_capacity(len);
                 for _ in 0..len {
                     let slen = c.read_uvarint()? as usize;
                     let sbytes = c.read_bytes(slen)?;
@@ -634,21 +757,25 @@ fn read_v18_value(c: &mut Cursor<'_>, tag: u8) -> Result<PhotonValue, String> {
                 Ok(PhotonValue::StringArray(items))
             }
             v18::COMPRESSED_INT | v18::INT1 | v18::INT2 | v18::INT_ZERO => {
-                let mut items = Vec::with_capacity(len.min(4096));
+                c.reserve_elements(len, 1)?;
+                let mut items = Vec::with_capacity(len);
                 for _ in 0..len {
                     items.push(c.read_zigzag_i32()?);
                 }
                 Ok(PhotonValue::IntArray(items))
             }
             v18::COMPRESSED_LONG | v18::L1 | v18::L2 | v18::LONG_ZERO => {
-                let mut items = Vec::with_capacity(len.min(4096));
+                c.reserve_elements(len, 1)?;
+                let mut items = Vec::with_capacity(len);
                 for _ in 0..len {
                     items.push(c.read_zigzag_i64()?);
                 }
                 Ok(PhotonValue::LongArray(items))
             }
             other => {
-                let mut items = Vec::with_capacity(len.min(1024));
+                let min_b = usize::from(!v18_tag_consumes_zero_bytes(other));
+                c.reserve_elements(len, min_b)?;
+                let mut items = Vec::with_capacity(len);
                 for _ in 0..len {
                     items.push(read_v18_value(c, other)?);
                 }
@@ -697,7 +824,8 @@ fn read_v18_value(c: &mut Cursor<'_>, tag: u8) -> Result<PhotonValue, String> {
         }
         v18::HASHTABLE => {
             let count = c.read_uvarint()? as usize;
-            let mut entries = Vec::with_capacity(count.min(1024));
+            c.reserve_elements(count, 2)?;
+            let mut entries = Vec::with_capacity(count);
             for _ in 0..count {
                 let k = read_v18_typed(c)?;
                 let v = read_v18_typed(c)?;
@@ -709,7 +837,18 @@ fn read_v18_value(c: &mut Cursor<'_>, tag: u8) -> Result<PhotonValue, String> {
             let key_tag = c.read_u8()?;
             let val_tag = c.read_u8()?;
             let count = c.read_uvarint()? as usize;
-            let mut entries = Vec::with_capacity(count.min(1024));
+            let key_min = if key_tag == v18::UNKNOWN {
+                1
+            } else {
+                usize::from(!v18_tag_consumes_zero_bytes(key_tag))
+            };
+            let val_min = if val_tag == v18::UNKNOWN {
+                1
+            } else {
+                usize::from(!v18_tag_consumes_zero_bytes(val_tag))
+            };
+            c.reserve_elements(count, key_min + val_min)?;
+            let mut entries = Vec::with_capacity(count);
             for _ in 0..count {
                 let k = if key_tag == v18::UNKNOWN {
                     read_v18_typed(c)?
@@ -727,7 +866,8 @@ fn read_v18_value(c: &mut Cursor<'_>, tag: u8) -> Result<PhotonValue, String> {
         }
         v18::OBJECT_ARRAY => {
             let len = c.read_uvarint()? as usize;
-            let mut items = Vec::with_capacity(len.min(1024));
+            c.reserve_elements(len, 1)?;
+            let mut items = Vec::with_capacity(len);
             for _ in 0..len {
                 items.push(read_v18_typed(c)?);
             }
@@ -1113,5 +1253,43 @@ mod tests {
             let dec = decode_message(&enc, proto).expect("decode response");
             assert_eq!(dec, resp);
         }
+    }
+
+    #[test]
+    fn rejects_zero_byte_array_oom_and_deep_recursion() {
+        // V16 OperationRequest with 1 param whose value is an ObjectArray (0x7A) of 5000 Nulls (0x2A), truncated after 1st element:
+        // Actually craft V16 Byte array of length > remaining buffer or V18 array of UNKNOWN/NULL (0x00 | 0x40) with huge uvarint count.
+        let v16_oom = [
+            MAGIC,
+            MessageType::OperationRequest as u8,
+            227,  // op_code
+            0x01, // param_count = 1
+            0x01, // param key = 1
+            v16::ARRAY,
+            0xFF,
+            0xFF, // len = 65535
+            v16::NULL,
+        ];
+        assert!(decode_message(&v16_oom, WireProtocol::GpBinaryV16).is_err());
+
+        let v18_oom = [
+            MAGIC,
+            MessageType::OperationRequest as u8,
+            227,  // op_code
+            0x01, // param_count = 1
+            0x01, // param key = 1
+            v18::ARRAY_BIT | v18::BOOLEAN_TRUE,
+            0x81,
+            0x20, // uvarint len = 4097 (> MAX_CONTAINER_LEN = 4096)
+        ];
+        assert!(decode_message(&v18_oom, WireProtocol::GpBinaryV18).is_err());
+
+        // Deeply nested V18 Dictionaries exceeding MAX_DECODE_DEPTH = 32
+        let mut deep = vec![MAGIC, MessageType::OperationRequest as u8, 227, 0x01, 0x01];
+        for _ in 0..40 {
+            deep.extend_from_slice(&[v18::DICTIONARY, v18::BYTE, v18::DICTIONARY, 0x01, 0x01]);
+        }
+        deep.push(v18::UNKNOWN);
+        assert!(decode_message(&deep, WireProtocol::GpBinaryV18).is_err());
     }
 }

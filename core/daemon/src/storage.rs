@@ -73,12 +73,24 @@ impl ConfigStorage {
 
     pub fn load_or_init(&self) -> Result<PersistedConfig, String> {
         if self.config_path.is_file() {
-            let content = fs::read_to_string(&self.config_path).map_err(|e| {
-                format!("Ошибка чтения конфига {}: {e}", self.config_path.display())
-            })?;
-            let cfg: PersistedConfig = serde_json::from_str(&content)
-                .map_err(|e| format!("Повреждённый конфиг {}: {e}", self.config_path.display()))?;
-            return Ok(cfg);
+            match fs::read_to_string(&self.config_path) {
+                Ok(content) => match serde_json::from_str::<PersistedConfig>(&content) {
+                    Ok(cfg) => return Ok(cfg),
+                    Err(e) => {
+                        eprintln!(
+                            "localmulti-daemon warning: повреждённый конфиг {}: {e}; создаётся резервная копия и сброс к настройкам по умолчанию",
+                            self.config_path.display()
+                        );
+                        self.backup_corrupt_config();
+                    }
+                },
+                Err(e) => {
+                    eprintln!(
+                        "localmulti-daemon warning: ошибка чтения конфига {}: {e}; сброс к настройкам по умолчанию",
+                        self.config_path.display()
+                    );
+                }
+            }
         }
 
         let mut cfg = PersistedConfig {
@@ -93,6 +105,17 @@ impl ConfigStorage {
 
         self.save(&cfg)?;
         Ok(cfg)
+    }
+
+    fn backup_corrupt_config(&self) {
+        let epoch = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let backup_name = format!("config.json.corrupt.{epoch}");
+        if let Ok(backup_path) = resolve_safe_child(&self.data_dir, &backup_name) {
+            let _ = fs::rename(&self.config_path, &backup_path);
+        }
     }
 
     pub fn save(&self, cfg: &PersistedConfig) -> Result<(), String> {
@@ -137,12 +160,28 @@ pub fn atomic_write_file(root: &Path, file_name: &str, bytes: &[u8]) -> Result<(
             .map_err(|e| format!("Ошибка sync_all временного файла: {e}"))?;
     }
 
-    fs::rename(&tmp_path, &target).map_err(|e| {
-        let _ = fs::remove_file(&tmp_path);
-        format!("Ошибка атомарной замены {}: {e}", target.display())
-    })?;
-
-    Ok(())
+    let mut last_err = None;
+    for attempt in 0..5 {
+        match fs::rename(&tmp_path, &target) {
+            Ok(()) => return Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied && attempt < 4 => {
+                last_err = Some(e);
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+            Err(e) => {
+                last_err = Some(e);
+                break;
+            }
+        }
+    }
+    let _ = fs::remove_file(&tmp_path);
+    let err_msg = last_err
+        .map(|e| e.to_string())
+        .unwrap_or_else(|| "неизвестная ошибка переименования".to_string());
+    Err(format!(
+        "Ошибка атомарной замены {}: {err_msg}",
+        target.display()
+    ))
 }
 
 #[cfg(test)]
@@ -186,6 +225,27 @@ mod tests {
         let storage2 = ConfigStorage::new(root.clone()).unwrap();
         let loaded = storage2.load_or_init().unwrap();
         assert_eq!(loaded, cfg);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn corrupt_config_is_backed_up_and_reset_to_default() {
+        let root = temp_data_dir("corrupt_cfg");
+        let storage = ConfigStorage::new(root.clone()).unwrap();
+        fs::write(root.join("config.json"), b"{not valid json!!!").unwrap();
+
+        let loaded = storage.load_or_init().unwrap();
+        assert!(loaded.initialized);
+        assert_eq!(loaded.bind_ip, "0.0.0.0");
+        assert!(!loaded.local_loopback_discovery);
+
+        let has_backup = fs::read_dir(&root).unwrap().flatten().any(|e| {
+            e.file_name()
+                .to_string_lossy()
+                .starts_with("config.json.corrupt.")
+        });
+        assert!(has_backup, "expected corrupt config backup file");
 
         let _ = fs::remove_dir_all(&root);
     }

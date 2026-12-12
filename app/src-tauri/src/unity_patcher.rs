@@ -237,21 +237,30 @@ fn table_offsets(meta: &ParsedCliMeta) -> Option<[usize; 12]> {
     for (tid, sz) in row_sizes.iter().enumerate() {
         offs[tid] = cur;
         if (m & (1 << tid)) != 0 {
-            cur = cur.checked_add((r[tid] as usize).checked_mul(*sz)?)?;
+            let bytes = (r[tid] as usize).checked_mul(*sz)?;
+            cur = cur.checked_add(bytes)?;
         }
     }
     offs[11] = cur;
     Some(offs)
 }
 
+fn valid_table_len(meta: &ParsedCliMeta, pe_len: usize, tid: usize, offs: &[usize; 12]) -> bool {
+    if (meta.valid_mask & (1 << tid)) == 0 {
+        return false;
+    }
+    let end = if tid + 1 < 12 { offs[tid + 1] } else { pe_len };
+    offs[tid] <= end && end <= pe_len
+}
+
 /// Parses ECMA-335 PE/CLI metadata in memory and resolves the `FieldDef` metadata token
 /// (`0x0400_0000 | rid`) matching `field_name`.
 pub fn find_cli_field_token(pe: &[u8], field_name: &str) -> Option<u32> {
     let meta = parse_cli_meta(pe)?;
-    if (meta.valid_mask & (1 << 4)) == 0 {
+    let offs = table_offsets(&meta)?;
+    if !valid_table_len(&meta, pe.len(), 4, &offs) {
         return None;
     }
-    let offs = table_offsets(&meta)?;
     let field_row_sz = 2 + meta.str_idx + meta.blob_idx;
     for i in 0..meta.rows[4] as usize {
         let row_off = offs[4].checked_add(i * field_row_sz)?;
@@ -259,6 +268,57 @@ pub fn find_cli_field_token(pe: &[u8], field_name: &str) -> Option<u32> {
         if let Some(name) = read_cstr(pe, meta.strings_off.checked_add(str_rel)?, 256) {
             if name == field_name {
                 return Some(0x0400_0000u32 | ((i + 1) as u32));
+            }
+        }
+    }
+    None
+}
+
+fn find_cli_method_token(pe: &[u8], type_name: &str, method_name: &str) -> Option<u32> {
+    let meta = parse_cli_meta(pe)?;
+    let offs = table_offsets(&meta)?;
+    if !valid_table_len(&meta, pe.len(), 2, &offs) || !valid_table_len(&meta, pe.len(), 6, &offs) {
+        return None;
+    }
+    let s = meta.str_idx;
+    let b = meta.blob_idx;
+    let td_or_ref = coded_idx_size(&meta.rows, 2, &[0x02, 0x01, 0x1B]);
+    let fld_idx_sz = table_idx_size(&meta.rows, 4);
+    let mth_idx_sz = table_idx_size(&meta.rows, 6);
+    let td_row_sz = 4 + 2 * s + td_or_ref + fld_idx_sz + mth_idx_sz;
+    let mth_list_off = 4 + 2 * s + td_or_ref + fld_idx_sz;
+
+    let mut range: Option<(usize, usize)> = None;
+    for i in 0..meta.rows[2] as usize {
+        let row_off = offs[2].checked_add(i * td_row_sz)?;
+        let name_rel = read_idx(pe, row_off + 4, s)?;
+        if let Some(tname) = read_cstr(pe, meta.strings_off.checked_add(name_rel)?, 128) {
+            if tname == type_name {
+                let start_rid = read_idx(pe, row_off + mth_list_off, mth_idx_sz).unwrap_or(1);
+                let end_rid = if i + 1 < meta.rows[2] as usize {
+                    let next_off = offs[2].checked_add((i + 1) * td_row_sz)?;
+                    read_idx(pe, next_off + mth_list_off, mth_idx_sz)
+                        .unwrap_or(meta.rows[6] as usize + 1)
+                } else {
+                    meta.rows[6] as usize + 1
+                };
+                range = Some((start_rid, end_rid));
+                break;
+            }
+        }
+    }
+    let (m_start, m_end) = range?;
+    let param_idx_sz = table_idx_size(&meta.rows, 8);
+    let mdef_row_sz = 4 + 2 + 2 + s + b + param_idx_sz;
+    for rid in m_start..m_end.min(meta.rows[6] as usize + 1) {
+        if rid == 0 {
+            continue;
+        }
+        let row_off = offs[6].checked_add((rid - 1) * mdef_row_sz)?;
+        let name_rel = read_idx(pe, row_off + 8, s)?;
+        if let Some(mname) = read_cstr(pe, meta.strings_off.checked_add(name_rel)?, 128) {
+            if mname == method_name {
+                return Some(0x0600_0000u32 | (rid as u32));
             }
         }
     }
@@ -329,17 +389,31 @@ pub fn patch_unity_services_auth_in_memory(pe_bytes: &mut [u8]) -> Result<usize,
     let s = meta.str_idx;
     let b = meta.blob_idx;
 
+    if !valid_table_len(&meta, pe_bytes.len(), 2, &offs)
+        || !valid_table_len(&meta, pe_bytes.len(), 6, &offs)
+        || !valid_table_len(&meta, pe_bytes.len(), 10, &offs)
+    {
+        return Ok(0);
+    }
+
     // Collect TypeRef names to match `Task.get_CompletedTask` cleanly.
     let res_scope = coded_idx_size(&meta.rows, 2, &[0x00, 0x1A, 0x23, 0x01]);
     let tr_row_sz = res_scope + 2 * s;
-    let mut type_ref_names = Vec::with_capacity(meta.rows[1] as usize);
-    if (meta.valid_mask & (1 << 1)) != 0 {
-        for i in 0..meta.rows[1] as usize {
-            let row_off = offs[1] + i * tr_row_sz;
-            let str_rel = read_idx(pe_bytes, row_off + res_scope, s).unwrap_or(0);
-            let name = read_cstr(pe_bytes, meta.strings_off + str_rel, 128).unwrap_or("");
-            type_ref_names.push(name.to_string());
-        }
+    let tr_rows = if valid_table_len(&meta, pe_bytes.len(), 1, &offs) && tr_row_sz > 0 {
+        (meta.rows[1] as usize).min((offs[2].saturating_sub(offs[1])) / tr_row_sz)
+    } else {
+        0
+    };
+    let mut type_ref_names = Vec::with_capacity(tr_rows);
+    for i in 0..tr_rows {
+        let row_off = offs[1] + i * tr_row_sz;
+        let str_rel = read_idx(pe_bytes, row_off + res_scope, s).unwrap_or(0);
+        let name = meta
+            .strings_off
+            .checked_add(str_rel)
+            .and_then(|off| read_cstr(pe_bytes, off, 128))
+            .unwrap_or("");
+        type_ref_names.push(name.to_string());
     }
 
     // Find MemberRef token for `Task.get_CompletedTask`.
@@ -426,7 +500,10 @@ pub fn patch_unity_services_auth_in_memory(pe_bytes: &mut [u8]) -> Result<usize,
                 "get_IsSignedIn" | "get_IsAuthorized" => {
                     plan.push((rva, return_true_stub.to_vec()));
                 }
-                "HandleSignInRequestAsync" | "SignInAnonymouslyAsync" | "UpdatePlayerNameAsync" => {
+                // Only stub non-generic `Task`-returning methods with `Task.get_CompletedTask`.
+                // `UpdatePlayerNameAsync` returns `Task<string>`, so stubbing it with non-generic `Task`
+                // causes CLR type/memory corruption on await.
+                "HandleSignInRequestAsync" | "SignInAnonymouslyAsync" => {
                     plan.push((rva, completed_task_stub.to_vec()));
                 }
                 _ => {}
@@ -463,6 +540,7 @@ pub fn patch_unity_is_local_save_in_memory(pe_bytes: &mut [u8]) -> Result<usize,
     let Some(token) = find_cli_field_token(pe_bytes, "IsLocalSave") else {
         return Ok(0);
     };
+    let get_instance_token = find_cli_method_token(pe_bytes, "LoveLocksSettings", "get_Instance");
     let tok_le = token.to_le_bytes();
     let pat = [0x7Bu8, tok_le[0], tok_le[1], tok_le[2], tok_le[3]];
 
@@ -489,11 +567,19 @@ pub fn patch_unity_is_local_save_in_memory(pe_bytes: &mut [u8]) -> Result<usize,
     let mut pos = scan_start.max(5);
     while pos + pat.len() <= scan_end {
         if pe_bytes[pos..pos + 5] == pat && pe_bytes[pos - 5] == 0x28 {
-            offsets.push(pos);
-            pos += 5;
-        } else {
-            pos += 1;
+            let call_tok = u32::from_le_bytes([
+                pe_bytes[pos - 4],
+                pe_bytes[pos - 3],
+                pe_bytes[pos - 2],
+                pe_bytes[pos - 1],
+            ]);
+            if get_instance_token.is_none_or(|expected| expected == call_tok) {
+                offsets.push(pos);
+                pos += 5;
+                continue;
+            }
         }
+        pos += 1;
     }
 
     for off in &offsets {
@@ -851,8 +937,8 @@ mod tests {
             let count = patch_unity_services_auth_in_memory(&mut patched).unwrap();
             assert_eq!(
                 count,
-                5,
-                "Expected 5 stubbed auth methods in {}",
+                4,
+                "Expected 4 stubbed auth methods (excluding UpdatePlayerNameAsync) in {}",
                 path.display()
             );
             assert_eq!(patched.len(), orig.len());

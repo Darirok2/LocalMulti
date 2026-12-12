@@ -5,9 +5,15 @@ use install_ops::{
     default_install_dir, perform_install, powershell_path, InstallOptions, InstallResult,
 };
 use serde::Serialize;
-use std::path::Path;
+use std::path::PathBuf;
 use std::process::Command;
-use tauri::{AppHandle, Emitter, Window};
+use std::sync::{Arc, Mutex};
+use tauri::{AppHandle, Emitter, State, Window};
+
+#[derive(Default)]
+struct InstallerState {
+    installed_exe: Arc<Mutex<Option<PathBuf>>>,
+}
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -25,30 +31,33 @@ fn get_installer_info() -> InstallerInfo {
 }
 
 #[tauri::command]
-fn pick_install_dir(current_dir: String) -> Option<String> {
+async fn pick_install_dir(current_dir: String) -> Option<String> {
     #[cfg(windows)]
     {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        let ps = powershell_path();
-        let escaped = current_dir.replace('\'', "''");
-        let script = format!(
-            "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; Add-Type -AssemblyName System.Windows.Forms; $d = New-Object System.Windows.Forms.FolderBrowserDialog; $d.Description = 'Выберите папку установки LocalMulti'; $d.UseDescriptionForTitle = $true; if (Test-Path '{escaped}') {{ $d.SelectedPath = '{escaped}' }}; if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {{ Write-Output $d.SelectedPath }}"
-        );
-        let out = Command::new(ps)
-            .args(["-NoProfile", "-STA", "-Command", &script])
-            .creation_flags(CREATE_NO_WINDOW)
-            .output()
-            .ok()?;
-        if !out.status.success() {
-            return None;
-        }
-        let path = String::from_utf8_lossy(&out.stdout).trim().to_string();
-        if path.is_empty() {
-            None
-        } else {
-            Some(path)
-        }
+        tauri::async_runtime::spawn_blocking(move || {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            let ps = powershell_path();
+            let script = "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; Add-Type -AssemblyName System.Windows.Forms; $d = New-Object System.Windows.Forms.FolderBrowserDialog; $d.Description = 'Выберите папку установки LocalMulti'; $d.UseDescriptionForTitle = $true; if ($env:LM_DIR -and (Test-Path -LiteralPath $env:LM_DIR)) { $d.SelectedPath = $env:LM_DIR }; if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { Write-Output $d.SelectedPath }";
+            let out = Command::new(ps)
+                .env("LM_DIR", current_dir)
+                .args(["-NoProfile", "-STA", "-Command", script])
+                .creation_flags(CREATE_NO_WINDOW)
+                .output()
+                .ok()?;
+            if !out.status.success() {
+                return None;
+            }
+            let path = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if path.is_empty() {
+                None
+            } else {
+                Some(path)
+            }
+        })
+        .await
+        .ok()
+        .flatten()
     }
     #[cfg(not(windows))]
     {
@@ -58,24 +67,47 @@ fn pick_install_dir(current_dir: String) -> Option<String> {
 }
 
 #[tauri::command]
-async fn start_install(app: AppHandle, options: InstallOptions) -> Result<InstallResult, String> {
-    tauri::async_runtime::spawn_blocking(move || {
+async fn start_install(
+    app: AppHandle,
+    state: State<'_, InstallerState>,
+    options: InstallOptions,
+) -> Result<InstallResult, String> {
+    let res = tauri::async_runtime::spawn_blocking(move || {
         perform_install(&options, |progress| {
             let _ = app.emit("install-progress", progress);
         })
     })
     .await
-    .map_err(|e| format!("Ошибка фонового потока установки: {e}"))?
+    .map_err(|e| format!("Ошибка фонового потока установки: {e}"))??;
+
+    if let Ok(mut guard) = state.installed_exe.lock() {
+        *guard = Some(PathBuf::from(&res.executable_path));
+    }
+    Ok(res)
 }
 
 #[tauri::command]
-fn launch_installed_app(executable_path: String) -> Result<(), String> {
-    let exe = Path::new(&executable_path);
-    if !exe.is_file() {
-        return Err(format!("Исполняемый файл не найден: {}", exe.display()));
+fn launch_installed_app(
+    state: State<'_, InstallerState>,
+    executable_path: String,
+) -> Result<(), String> {
+    let recorded = state
+        .installed_exe
+        .lock()
+        .ok()
+        .and_then(|g| g.clone())
+        .ok_or_else(|| "Сначала завершите установку приложения".to_string())?;
+
+    let canon_recorded = std::fs::canonicalize(&recorded)
+        .map_err(|e| format!("Установленный файл недоступен: {e}"))?;
+    let canon_requested = std::fs::canonicalize(&executable_path)
+        .map_err(|e| format!("Исполняемый файл не найден: {e}"))?;
+    if canon_requested != canon_recorded || !canon_recorded.is_file() {
+        return Err("Разрешён запуск только установленного LocalMulti.exe".to_string());
     }
-    let mut cmd = Command::new(exe);
-    if let Some(parent) = exe.parent() {
+
+    let mut cmd = Command::new(&canon_recorded);
+    if let Some(parent) = canon_recorded.parent() {
         cmd.current_dir(parent);
     }
     cmd.spawn()
@@ -101,6 +133,7 @@ fn window_start_drag(window: Window) -> Result<(), String> {
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
+        .manage(InstallerState::default())
         .invoke_handler(tauri::generate_handler![
             get_installer_info,
             pick_install_dir,

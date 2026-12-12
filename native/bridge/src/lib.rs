@@ -2,9 +2,8 @@
 
 pub mod iat;
 
-use crate::iat::find_iat_slot_rva_matching;
 use std::collections::HashSet;
-use std::ffi::c_void;
+use std::ffi::{c_void, CStr};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::net::Ipv4Addr;
@@ -12,17 +11,24 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 use windows_sys::Win32::Foundation::{
-    CloseHandle, BOOL, HANDLE, HINSTANCE, HMODULE, INVALID_HANDLE_VALUE, TRUE,
+    CloseHandle, FreeLibrary, BOOL, HANDLE, HINSTANCE, HMODULE, INVALID_HANDLE_VALUE, TRUE,
 };
-use windows_sys::Win32::Networking::WinSock::{AF_INET, SOCKADDR, SOCKADDR_IN};
+use windows_sys::Win32::Networking::WinSock::{
+    WSAGetLastError, WSASetLastError, AF_INET, SOCKADDR, SOCKADDR_IN,
+};
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, Module32FirstW, Module32NextW, MODULEENTRY32W, TH32CS_SNAPMODULE,
 };
 use windows_sys::Win32::System::LibraryLoader::{
-    GetModuleFileNameW, GetModuleHandleW, GetProcAddress, LoadLibraryA, LoadLibraryExA,
-    LoadLibraryExW, LoadLibraryW, LOAD_LIBRARY_FLAGS, LOAD_WITH_ALTERED_SEARCH_PATH,
+    GetModuleFileNameW, GetModuleHandleExW, GetModuleHandleW, GetProcAddress, LoadLibraryA,
+    LoadLibraryExA, LoadLibraryExW, LoadLibraryW, GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
+    LOAD_LIBRARY_AS_DATAFILE, LOAD_LIBRARY_AS_DATAFILE_EXCLUSIVE, LOAD_LIBRARY_AS_IMAGE_RESOURCE,
+    LOAD_LIBRARY_FLAGS, LOAD_WITH_ALTERED_SEARCH_PATH,
 };
-use windows_sys::Win32::System::Memory::{VirtualProtect, PAGE_PROTECTION_FLAGS, PAGE_READWRITE};
+use windows_sys::Win32::System::Memory::{
+    VirtualProtect, VirtualQuery, MEMORY_BASIC_INFORMATION, MEM_COMMIT, PAGE_GUARD, PAGE_NOACCESS,
+    PAGE_PROTECTION_FLAGS, PAGE_READWRITE,
+};
 use windows_sys::Win32::System::SystemServices::DLL_PROCESS_ATTACH;
 use windows_sys::Win32::System::Threading::GetCurrentProcessId;
 
@@ -36,9 +42,10 @@ static ORIG_WSASENDTO: AtomicUsize = AtomicUsize::new(0);
 static ORIG_CREATE_FILE_W: AtomicUsize = AtomicUsize::new(0);
 static ORIG_CREATE_FILE_A: AtomicUsize = AtomicUsize::new(0);
 
-type FileRedirectEntry = (String, Vec<u16>, Vec<u8>);
+type FileRedirectEntry = (String, Vec<u16>);
 
 static PATCHED_MODULES: OnceLock<Mutex<HashSet<usize>>> = OnceLock::new();
+static IAT_PROTECT_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 static STEAM_BRIDGE_PATH_UTF16: OnceLock<Vec<u16>> = OnceLock::new();
 static EOS_BRIDGE_PATH_UTF16: OnceLock<Vec<u16>> = OnceLock::new();
 static FILE_REDIRECTS: OnceLock<Vec<FileRedirectEntry>> = OnceLock::new();
@@ -186,12 +193,6 @@ pub fn match_file_redirect_name(path_str: &str, target_filename_lower: &str) -> 
     file_name.to_ascii_lowercase() == target_filename_lower
 }
 
-fn to_ansi_nul(s: &str) -> Vec<u8> {
-    let mut bytes = s.as_bytes().to_vec();
-    bytes.push(0);
-    bytes
-}
-
 pub fn parse_broadcast_targets(raw: &str) -> Vec<u32> {
     let mut targets = Vec::new();
     for part in raw.split(',') {
@@ -259,7 +260,7 @@ unsafe fn load_steam_bridge_redirect(requested_path: &str, via: &str) -> Option<
 
 unsafe fn find_file_redirect_w(requested_path: &str) -> Option<(&'static str, *const u16)> {
     let redirects = FILE_REDIRECTS.get()?;
-    for (target_name, redir_w, _) in redirects {
+    for (target_name, redir_w) in redirects {
         if match_file_redirect_name(requested_path, target_name) {
             return Some((target_name.as_str(), redir_w.as_ptr()));
         }
@@ -267,18 +268,8 @@ unsafe fn find_file_redirect_w(requested_path: &str) -> Option<(&'static str, *c
     None
 }
 
-unsafe fn find_file_redirect_a(requested_path: &str) -> Option<(&'static str, *const u8)> {
-    let redirects = FILE_REDIRECTS.get()?;
-    for (target_name, _, redir_a) in redirects {
-        if match_file_redirect_name(requested_path, target_name) {
-            return Some((target_name.as_str(), redir_a.as_ptr()));
-        }
-    }
-    None
-}
-
 unsafe fn patch_newly_loaded_module(hmod: HMODULE) {
-    if hmod == 0 {
+    if hmod == 0 || ((hmod as usize) & 3) != 0 {
         return;
     }
     let mut buf = [0u16; 512];
@@ -293,32 +284,41 @@ unsafe fn patch_newly_loaded_module(hmod: HMODULE) {
     patch_module_if_needed(hmod as usize, &mod_path);
 }
 
+unsafe fn is_datafile_flags(dw_flags: LOAD_LIBRARY_FLAGS) -> bool {
+    (dw_flags
+        & (LOAD_LIBRARY_AS_DATAFILE
+            | LOAD_LIBRARY_AS_DATAFILE_EXCLUSIVE
+            | LOAD_LIBRARY_AS_IMAGE_RESOURCE))
+        != 0
+}
+
 unsafe extern "system" fn hooked_load_library_a(lp_lib_file_name: *const u8) -> HMODULE {
-    let mut active_ptr = lp_lib_file_name;
-    let mut redirected_file = false;
     if let Some(path) = ansi_ptr_to_string(lp_lib_file_name) {
         if let Some(hmod) = load_steam_bridge_redirect(&path, "LoadLibraryA") {
             return hmod;
         }
-        if let Some((target_name, redir_a)) = find_file_redirect_a(&path) {
+        if let Some((target_name, redir_w)) = find_file_redirect_w(&path) {
             log_bridge(&format!(
                 "Redirecting LoadLibraryA({path}) -> Zero-Overwrite runtime file ({target_name})"
             ));
-            active_ptr = redir_a;
-            redirected_file = true;
+            let orig_w = ORIG_LOAD_LIBRARY_W.load(Ordering::Acquire);
+            if orig_w != 0 {
+                // SAFETY: `ORIG_LOAD_LIBRARY_W` holds kernel32!LoadLibraryW.
+                let f: FnLoadLibraryW = std::mem::transmute(orig_w);
+                return f(redir_w);
+            }
+            return LoadLibraryW(redir_w);
         }
     }
     let orig = ORIG_LOAD_LIBRARY_A.load(Ordering::Acquire);
     let hmod = if orig != 0 {
         // SAFETY: `ORIG_LOAD_LIBRARY_A` holds kernel32!LoadLibraryA.
         let f: FnLoadLibraryA = std::mem::transmute(orig);
-        f(active_ptr)
+        f(lp_lib_file_name)
     } else {
-        LoadLibraryA(active_ptr)
+        LoadLibraryA(lp_lib_file_name)
     };
-    if !redirected_file {
-        patch_newly_loaded_module(hmod);
-    }
+    patch_newly_loaded_module(hmod);
     hmod
 }
 
@@ -356,29 +356,34 @@ unsafe extern "system" fn hooked_load_library_ex_a(
     h_file: HANDLE,
     dw_flags: LOAD_LIBRARY_FLAGS,
 ) -> HMODULE {
-    let mut active_ptr = lp_lib_file_name;
-    let mut redirected_file = false;
-    if let Some(path) = ansi_ptr_to_string(lp_lib_file_name) {
-        if let Some(hmod) = load_steam_bridge_redirect(&path, "LoadLibraryExA") {
-            return hmod;
-        }
-        if let Some((target_name, redir_a)) = find_file_redirect_a(&path) {
-            log_bridge(&format!(
-                "Redirecting LoadLibraryExA({path}) -> Zero-Overwrite runtime file ({target_name})"
-            ));
-            active_ptr = redir_a;
-            redirected_file = true;
+    if !is_datafile_flags(dw_flags) {
+        if let Some(path) = ansi_ptr_to_string(lp_lib_file_name) {
+            if let Some(hmod) = load_steam_bridge_redirect(&path, "LoadLibraryExA") {
+                return hmod;
+            }
+            if let Some((target_name, redir_w)) = find_file_redirect_w(&path) {
+                log_bridge(&format!(
+                    "Redirecting LoadLibraryExA({path}) -> Zero-Overwrite runtime file ({target_name})"
+                ));
+                let orig_ex_w = ORIG_LOAD_LIBRARY_EX_W.load(Ordering::Acquire);
+                if orig_ex_w != 0 {
+                    // SAFETY: `ORIG_LOAD_LIBRARY_EX_W` holds kernel32!LoadLibraryExW.
+                    let f: FnLoadLibraryExW = std::mem::transmute(orig_ex_w);
+                    return f(redir_w, h_file, dw_flags);
+                }
+                return LoadLibraryExW(redir_w, h_file, dw_flags);
+            }
         }
     }
     let orig = ORIG_LOAD_LIBRARY_EX_A.load(Ordering::Acquire);
     let hmod = if orig != 0 {
         // SAFETY: `ORIG_LOAD_LIBRARY_EX_A` holds kernel32!LoadLibraryExA.
         let f: FnLoadLibraryExA = std::mem::transmute(orig);
-        f(active_ptr, h_file, dw_flags)
+        f(lp_lib_file_name, h_file, dw_flags)
     } else {
-        LoadLibraryExA(active_ptr, h_file, dw_flags)
+        LoadLibraryExA(lp_lib_file_name, h_file, dw_flags)
     };
-    if !redirected_file {
+    if !is_datafile_flags(dw_flags) {
         patch_newly_loaded_module(hmod);
     }
     hmod
@@ -391,16 +396,18 @@ unsafe extern "system" fn hooked_load_library_ex_w(
 ) -> HMODULE {
     let mut active_ptr = lp_lib_file_name;
     let mut redirected_file = false;
-    if let Some(path) = utf16_ptr_to_string(lp_lib_file_name) {
-        if let Some(hmod) = load_steam_bridge_redirect(&path, "LoadLibraryExW") {
-            return hmod;
-        }
-        if let Some((target_name, redir_w)) = find_file_redirect_w(&path) {
-            log_bridge(&format!(
-                "Redirecting LoadLibraryExW({path}) -> Zero-Overwrite runtime file ({target_name})"
-            ));
-            active_ptr = redir_w;
-            redirected_file = true;
+    if !is_datafile_flags(dw_flags) {
+        if let Some(path) = utf16_ptr_to_string(lp_lib_file_name) {
+            if let Some(hmod) = load_steam_bridge_redirect(&path, "LoadLibraryExW") {
+                return hmod;
+            }
+            if let Some((target_name, redir_w)) = find_file_redirect_w(&path) {
+                log_bridge(&format!(
+                    "Redirecting LoadLibraryExW({path}) -> Zero-Overwrite runtime file ({target_name})"
+                ));
+                active_ptr = redir_w;
+                redirected_file = true;
+            }
         }
     }
     let orig = ORIG_LOAD_LIBRARY_EX_W.load(Ordering::Acquire);
@@ -411,7 +418,7 @@ unsafe extern "system" fn hooked_load_library_ex_w(
     } else {
         LoadLibraryExW(active_ptr, h_file, dw_flags)
     };
-    if !redirected_file {
+    if !redirected_file && !is_datafile_flags(dw_flags) {
         patch_newly_loaded_module(hmod);
     }
     hmod
@@ -432,8 +439,10 @@ unsafe extern "system" fn hooked_sendto(
     // SAFETY: `ORIG_SENDTO` holds ws2_32!sendto.
     let orig_fn: FnSendTo = std::mem::transmute(orig);
     let res = orig_fn(s, buf, len, flags, to, tolen);
+    let orig_err = WSAGetLastError();
 
-    if !to.is_null() && tolen >= std::mem::size_of::<SOCKADDR_IN>() as i32 {
+    let sockaddr_in_len = std::mem::size_of::<SOCKADDR_IN>() as i32;
+    if !to.is_null() && tolen >= sockaddr_in_len {
         // SAFETY: `tolen` guarantees readable `SOCKADDR_IN`.
         let sin = std::ptr::read_unaligned(to as *const SOCKADDR_IN);
         if sin.sin_family == AF_INET {
@@ -449,9 +458,10 @@ unsafe extern "system" fn hooked_sendto(
                             len,
                             flags,
                             (&cloned as *const SOCKADDR_IN) as *const SOCKADDR,
-                            tolen,
+                            sockaddr_in_len,
                         );
                     }
+                    WSASetLastError(orig_err);
                 }
             }
         }
@@ -488,8 +498,10 @@ unsafe extern "system" fn hooked_wsasendto(
         lp_overlapped,
         lp_completion_routine,
     );
+    let orig_err = WSAGetLastError();
 
-    if !lp_to.is_null() && i_tolen >= std::mem::size_of::<SOCKADDR_IN>() as i32 {
+    let sockaddr_in_len = std::mem::size_of::<SOCKADDR_IN>() as i32;
+    if lp_overlapped.is_null() && !lp_to.is_null() && i_tolen >= sockaddr_in_len {
         // SAFETY: `i_tolen` guarantees readable `SOCKADDR_IN`.
         let sin = std::ptr::read_unaligned(lp_to as *const SOCKADDR_IN);
         if sin.sin_family == AF_INET {
@@ -507,11 +519,12 @@ unsafe extern "system" fn hooked_wsasendto(
                             &mut sent,
                             dw_flags,
                             (&cloned as *const SOCKADDR_IN) as *const SOCKADDR,
-                            i_tolen,
+                            sockaddr_in_len,
                             std::ptr::null_mut(),
                             std::ptr::null(),
                         );
                     }
+                    WSASetLastError(orig_err);
                 }
             }
         }
@@ -543,7 +556,7 @@ unsafe extern "system" fn hooked_create_file_w(
     {
         if let Some(redirects) = FILE_REDIRECTS.get() {
             if let Some(req_path) = utf16_ptr_to_string(lp_file_name) {
-                for (target_name, redir_w, _) in redirects {
+                for (target_name, redir_w) in redirects {
                     if match_file_redirect_name(&req_path, target_name) {
                         log_bridge(&format!(
                             "Redirecting CreateFileW({req_path}) -> Zero-Overwrite runtime file ({target_name})"
@@ -597,20 +610,25 @@ unsafe extern "system" fn hooked_create_file_a(
     {
         if let Some(redirects) = FILE_REDIRECTS.get() {
             if let Some(req_path) = ansi_ptr_to_string(lp_file_name) {
-                for (target_name, _, redir_a) in redirects {
+                for (target_name, redir_w) in redirects {
                     if match_file_redirect_name(&req_path, target_name) {
                         log_bridge(&format!(
                             "Redirecting CreateFileA({req_path}) -> Zero-Overwrite runtime file ({target_name})"
                         ));
-                        return orig_fn(
-                            redir_a.as_ptr(),
-                            dw_desired_access,
-                            dw_share_mode,
-                            lp_security_attributes,
-                            dw_creation_disposition,
-                            dw_flags_and_attributes,
-                            h_template_file,
-                        );
+                        let orig_w = ORIG_CREATE_FILE_W.load(Ordering::Acquire);
+                        if orig_w != 0 {
+                            // SAFETY: `ORIG_CREATE_FILE_W` holds kernel32!CreateFileW.
+                            let f_w: FnCreateFileW = std::mem::transmute(orig_w);
+                            return f_w(
+                                redir_w.as_ptr(),
+                                dw_desired_access,
+                                dw_share_mode,
+                                lp_security_attributes,
+                                dw_creation_disposition,
+                                dw_flags_and_attributes,
+                                h_template_file,
+                            );
+                        }
                     }
                 }
             }
@@ -628,34 +646,198 @@ unsafe extern "system" fn hooked_create_file_a(
     )
 }
 
-/// # Safety
-/// `module_base` must be the base address of a currently loaded PE32+ module in this process.
-unsafe fn mapped_pe64_image_len(module_base: usize) -> Option<usize> {
-    if module_base == 0 {
-        return None;
+unsafe fn is_readable_range(addr: usize, len: usize) -> bool {
+    if addr == 0 || len == 0 {
+        return false;
     }
-    let dos_sig = std::ptr::read_unaligned(module_base as *const u16);
-    if dos_sig != 0x5A4D {
-        return None;
+    let Some(end) = addr.checked_add(len) else {
+        return false;
+    };
+    let mut cur = addr;
+    while cur < end {
+        let mut mbi: MEMORY_BASIC_INFORMATION = std::mem::zeroed();
+        let queried = VirtualQuery(
+            cur as *const c_void,
+            &mut mbi,
+            std::mem::size_of::<MEMORY_BASIC_INFORMATION>(),
+        );
+        if queried == 0 || mbi.State != MEM_COMMIT {
+            return false;
+        }
+        if (mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD)) != 0 {
+            return false;
+        }
+        let region_end = (mbi.BaseAddress as usize).saturating_add(mbi.RegionSize);
+        if region_end <= cur {
+            return false;
+        }
+        cur = region_end;
     }
-    let e_lfanew = std::ptr::read_unaligned((module_base + 0x3C) as *const u32) as usize;
+    true
+}
+
+unsafe fn read_mapped_u16(addr: usize) -> Option<u16> {
+    is_readable_range(addr, 2).then(|| std::ptr::read_unaligned(addr as *const u16))
+}
+
+unsafe fn read_mapped_u32(addr: usize) -> Option<u32> {
+    is_readable_range(addr, 4).then(|| std::ptr::read_unaligned(addr as *const u32))
+}
+
+unsafe fn read_mapped_u64(addr: usize) -> Option<u64> {
+    is_readable_range(addr, 8).then(|| std::ptr::read_unaligned(addr as *const u64))
+}
+
+unsafe fn read_mapped_cstr(addr: usize, max_len: usize) -> Option<String> {
+    let mut bytes = Vec::with_capacity(64);
+    for i in 0..max_len {
+        let ptr = addr.checked_add(i)?;
+        if !is_readable_range(ptr, 1) {
+            return None;
+        }
+        let b = std::ptr::read(ptr as *const u8);
+        if b == 0 {
+            bytes.push(0);
+            return CStr::from_bytes_with_nul(&bytes)
+                .ok()
+                .and_then(|c| c.to_str().ok())
+                .map(|s| s.to_string());
+        }
+        bytes.push(b);
+    }
+    None
+}
+
+unsafe fn find_mapped_pe64_iat_slots<F: Fn(&str) -> bool>(
+    module_base: usize,
+    dll_matcher: F,
+    target_func: &str,
+) -> Vec<usize> {
+    let mut slots = Vec::new();
+    if module_base == 0 || (module_base & 3) != 0 {
+        return slots;
+    }
+    if read_mapped_u16(module_base) != Some(0x5A4D) {
+        return slots;
+    }
+    let Some(e_lfanew_u32) = module_base
+        .checked_add(0x3C)
+        .and_then(|a| read_mapped_u32(a))
+    else {
+        return slots;
+    };
+    let e_lfanew = e_lfanew_u32 as usize;
     if !(0x40..=0x1000).contains(&e_lfanew) {
-        return None;
+        return slots;
     }
-    let nt_sig = std::ptr::read_unaligned((module_base + e_lfanew) as *const u32);
-    if nt_sig != 0x0000_4550 {
-        return None;
+    let Some(nt_addr) = module_base.checked_add(e_lfanew) else {
+        return slots;
+    };
+    if read_mapped_u32(nt_addr) != Some(0x0000_4550) {
+        return slots;
     }
-    let opt = module_base + e_lfanew + 24;
-    let opt_magic = std::ptr::read_unaligned(opt as *const u16);
-    if opt_magic != 0x020B {
-        return None;
+    let Some(opt) = nt_addr.checked_add(24) else {
+        return slots;
+    };
+    if read_mapped_u16(opt) != Some(0x020B) {
+        return slots;
     }
-    let size_of_image = std::ptr::read_unaligned((opt + 56) as *const u32) as usize;
-    if size_of_image < 0x1000 {
-        return None;
+    let Some(num_rva_and_sizes) = opt.checked_add(108).and_then(|a| read_mapped_u32(a)) else {
+        return slots;
+    };
+    if num_rva_and_sizes <= 1 {
+        return slots;
     }
-    Some(size_of_image.min(64 * 1024 * 1024))
+    let Some(import_dir_addr) = opt.checked_add(120) else {
+        return slots;
+    };
+    let (Some(import_rva), Some(import_size)) = (
+        read_mapped_u32(import_dir_addr).map(|v| v as usize),
+        read_mapped_u32(import_dir_addr + 4).map(|v| v as usize),
+    ) else {
+        return slots;
+    };
+    if import_rva == 0 || import_size < 20 {
+        return slots;
+    }
+
+    for idx_desc in 0..256usize {
+        let Some(desc_addr) = module_base
+            .checked_add(import_rva)
+            .and_then(|base| base.checked_add(idx_desc * 20))
+        else {
+            break;
+        };
+        let (Some(orig_first_thunk), Some(name_rva), Some(first_thunk)) = (
+            read_mapped_u32(desc_addr).map(|v| v as usize),
+            desc_addr
+                .checked_add(12)
+                .and_then(|a| read_mapped_u32(a))
+                .map(|v| v as usize),
+            desc_addr
+                .checked_add(16)
+                .and_then(|a| read_mapped_u32(a))
+                .map(|v| v as usize),
+        ) else {
+            break;
+        };
+        if name_rva == 0 || first_thunk == 0 {
+            break;
+        }
+        // In mapped runtime images, `FirstThunk` holds resolved 64-bit pointers, so skip
+        // descriptors lacking an OriginalFirstThunk INT instead of treating pointers as RVAs.
+        if orig_first_thunk == 0 {
+            continue;
+        }
+        let Some(dll_name_addr) = module_base.checked_add(name_rva) else {
+            continue;
+        };
+        let Some(dll_name) = read_mapped_cstr(dll_name_addr, 256) else {
+            continue;
+        };
+        if !dll_matcher(&dll_name) {
+            continue;
+        }
+
+        for idx in 0..4096usize {
+            let Some(thunk_addr) = module_base
+                .checked_add(orig_first_thunk)
+                .and_then(|base| base.checked_add(idx * 8))
+            else {
+                break;
+            };
+            let Some(thunk_val) = read_mapped_u64(thunk_addr) else {
+                break;
+            };
+            if thunk_val == 0 {
+                break;
+            }
+            if (thunk_val & 0x8000_0000_0000_0000) != 0 {
+                continue;
+            }
+            let hint_name_rva = (thunk_val & 0x7FFF_FFFF) as usize;
+            let Some(func_name_addr) = module_base
+                .checked_add(hint_name_rva)
+                .and_then(|a| a.checked_add(2))
+            else {
+                continue;
+            };
+            if let Some(func_name) = read_mapped_cstr(func_name_addr, 256) {
+                if func_name == target_func {
+                    if let Some(slot_addr) = module_base
+                        .checked_add(first_thunk)
+                        .and_then(|a| a.checked_add(idx * 8))
+                    {
+                        if is_readable_range(slot_addr, std::mem::size_of::<usize>()) {
+                            slots.push(slot_addr);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    slots
 }
 
 unsafe fn patch_iat_slot<F: Fn(&str) -> bool>(
@@ -664,41 +846,71 @@ unsafe fn patch_iat_slot<F: Fn(&str) -> bool>(
     target_func: &str,
     hook_fn: usize,
 ) -> bool {
-    let Some(image_len) = mapped_pe64_image_len(module_base) else {
-        return false;
-    };
-    let image = std::slice::from_raw_parts(module_base as *const u8, image_len);
-    let Some(hit) = find_iat_slot_rva_matching(image, dll_matcher, target_func) else {
-        return false;
-    };
-
-    let slot_ptr = (module_base + hit.iat_entry_rva) as *mut usize;
-    let mut old_prot: PAGE_PROTECTION_FLAGS = 0;
-    if VirtualProtect(
-        slot_ptr as *const c_void,
-        std::mem::size_of::<usize>(),
-        PAGE_READWRITE,
-        &mut old_prot,
-    ) == 0
-    {
+    let slot_addrs = find_mapped_pe64_iat_slots(module_base, dll_matcher, target_func);
+    if slot_addrs.is_empty() {
         return false;
     }
 
-    if *slot_ptr != hook_fn {
-        *slot_ptr = hook_fn;
-    }
+    let lock = IAT_PROTECT_LOCK.get_or_init(|| Mutex::new(()));
+    let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+    let mut patched_any = false;
+    for slot_addr in slot_addrs {
+        let mut old_prot: PAGE_PROTECTION_FLAGS = 0;
+        if VirtualProtect(
+            slot_addr as *const c_void,
+            std::mem::size_of::<usize>(),
+            PAGE_READWRITE,
+            &mut old_prot,
+        ) == 0
+        {
+            continue;
+        }
 
-    let mut tmp_prot: PAGE_PROTECTION_FLAGS = 0;
-    let _ = VirtualProtect(
-        slot_ptr as *const c_void,
-        std::mem::size_of::<usize>(),
-        old_prot,
-        &mut tmp_prot,
-    );
-    true
+        let atomic_slot = &*(slot_addr as *const AtomicUsize);
+        if atomic_slot.load(Ordering::Acquire) != hook_fn {
+            atomic_slot.store(hook_fn, Ordering::Release);
+        }
+
+        let mut tmp_prot: PAGE_PROTECTION_FLAGS = 0;
+        let _ = VirtualProtect(
+            slot_addr as *const c_void,
+            std::mem::size_of::<usize>(),
+            old_prot,
+            &mut tmp_prot,
+        );
+        patched_any = true;
+    }
+    patched_any
 }
 
 unsafe fn patch_module_if_needed(module_base: usize, label: &str) {
+    if module_base == 0 || (module_base & 3) != 0 {
+        return;
+    }
+    let mut pinned: HMODULE = 0;
+    if GetModuleHandleExW(
+        GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
+        module_base as *const u16,
+        &mut pinned,
+    ) == 0
+        || pinned == 0
+    {
+        return;
+    }
+
+    struct ModulePinGuard(HMODULE);
+    impl Drop for ModulePinGuard {
+        fn drop(&mut self) {
+            if self.0 != 0 {
+                // SAFETY: `self.0` was incremented by `GetModuleHandleExW`.
+                unsafe {
+                    let _ = FreeLibrary(self.0);
+                }
+            }
+        }
+    }
+    let _pin_guard = ModulePinGuard(pinned);
+
     let lock = PATCHED_MODULES.get_or_init(|| Mutex::new(HashSet::new()));
     if let Ok(mut set) = lock.lock() {
         if !set.insert(module_base) {
@@ -947,11 +1159,7 @@ pub unsafe extern "system" fn localmulti_bridge_init(_param: *mut c_void) -> u32
                 log_bridge(&format!(
                     "Configured file redirect: {name_lower} -> {target_path}"
                 ));
-                validated.push((
-                    name_lower,
-                    to_utf16_nul(&target_path),
-                    to_ansi_nul(&target_path),
-                ));
+                validated.push((name_lower, to_utf16_nul(&target_path)));
             }
         }
         if !validated.is_empty() {

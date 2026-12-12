@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-use localmulti_daemon::ipc_server::run_daemon_loop;
+use localmulti_daemon::ipc_server::run_daemon_loop_with_stdin_watch;
 use localmulti_daemon::session::SessionManager;
 use localmulti_daemon::storage::ConfigStorage;
 use localmulti_protocol::{DEFAULT_DISCOVERY_PORT, DEFAULT_SESSION_PORT};
@@ -56,7 +56,7 @@ fn run() -> Result<(), String> {
 
     let storage = ConfigStorage::new(resolved_data_dir)?;
     let manager = SessionManager::new(storage, discovery_port, session_port)?;
-    run_daemon_loop(manager)
+    run_daemon_loop_with_stdin_watch(manager, true)
 }
 
 fn default_data_dir() -> PathBuf {

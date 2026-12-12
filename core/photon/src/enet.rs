@@ -1,6 +1,7 @@
 //! Photon UDP ENet framing: packet headers, commands, CRC32 validation, and fragment reassembly.
 
 use std::collections::{BTreeMap, HashMap};
+use std::time::{Duration, Instant};
 
 pub const ENET_HEADER_SIZE: usize = 12;
 pub const COMMAND_HEADER_SIZE: usize = 12;
@@ -486,10 +487,17 @@ pub fn encode_packet(packet: &EnetPacket) -> Vec<u8> {
     out
 }
 
-#[derive(Debug, Default)]
+const MAX_PENDING_FRAGMENTS: usize = 16;
+const MAX_PENDING_FRAGMENT_BYTES: usize = 2 * 1024 * 1024;
+const MAX_FRAGMENT_COUNT: usize = 2048;
+const FRAGMENT_TTL: Duration = Duration::from_secs(10);
+
+#[derive(Debug)]
 struct PendingFragment {
     frag_count: usize,
     total_len: usize,
+    buffered_bytes: usize,
+    created_at: Instant,
     chunks: BTreeMap<usize, Vec<u8>>,
 }
 
@@ -508,9 +516,22 @@ pub struct FragmentPiece<'a> {
 #[derive(Debug, Default)]
 pub struct FragmentAssembler {
     pending: HashMap<(u8, i32), PendingFragment>,
+    total_buffered_bytes: usize,
 }
 
 impl FragmentAssembler {
+    fn evict_expired(&mut self, now: Instant) {
+        let mut removed_bytes = 0usize;
+        self.pending.retain(|_, entry| {
+            let keep = now.duration_since(entry.created_at) <= FRAGMENT_TTL;
+            if !keep {
+                removed_bytes = removed_bytes.saturating_add(entry.buffered_bytes);
+            }
+            keep
+        });
+        self.total_buffered_bytes = self.total_buffered_bytes.saturating_sub(removed_bytes);
+    }
+
     pub fn push_fragment(&mut self, piece: FragmentPiece<'_>) -> Result<Option<Vec<u8>>, String> {
         if piece.frag_count <= 0
             || piece.frag_num < 0
@@ -524,19 +545,76 @@ impl FragmentAssembler {
         let frag_num_u = piece.frag_num as usize;
         let total_len_u = piece.total_len as usize;
         let frag_offset_u = piece.frag_offset as usize;
-        if total_len_u > 8 * 1024 * 1024 || frag_offset_u + piece.payload.len() > total_len_u {
+        if frag_count_u > MAX_FRAGMENT_COUNT {
+            return Err("Photon fragment count exceeds limit".to_string());
+        }
+        if total_len_u > MAX_PENDING_FRAGMENT_BYTES
+            || frag_offset_u.saturating_add(piece.payload.len()) > total_len_u
+        {
             return Err("Photon fragment bounds exceed total length".to_string());
         }
 
-        let key = (piece.channel_id, piece.start_seq);
-        let entry = self.pending.entry(key).or_insert_with(|| PendingFragment {
-            frag_count: frag_count_u,
-            total_len: total_len_u,
-            chunks: BTreeMap::new(),
-        });
-        entry.chunks.insert(frag_num_u, piece.payload.to_vec());
+        let now = Instant::now();
+        self.evict_expired(now);
 
-        if entry.chunks.len() < entry.frag_count {
+        let key = (piece.channel_id, piece.start_seq);
+        if !self.pending.contains_key(&key) {
+            if self.pending.len() >= MAX_PENDING_FRAGMENTS {
+                return Err("Photon pending fragment table full".to_string());
+            }
+            self.pending.insert(
+                key,
+                PendingFragment {
+                    frag_count: frag_count_u,
+                    total_len: total_len_u,
+                    buffered_bytes: 0,
+                    created_at: now,
+                    chunks: BTreeMap::new(),
+                },
+            );
+        }
+
+        let (entry_count, entry_total_len) = {
+            let entry = self
+                .pending
+                .get(&key)
+                .ok_or_else(|| "missing pending fragment entry".to_string())?;
+            (entry.frag_count, entry.total_len)
+        };
+        if entry_count != frag_count_u || entry_total_len != total_len_u {
+            return Err("Photon fragment metadata mismatch".to_string());
+        }
+
+        let already_exists = self
+            .pending
+            .get(&key)
+            .is_some_and(|e| e.chunks.contains_key(&frag_num_u));
+        if already_exists {
+            return Ok(None);
+        }
+
+        if self
+            .total_buffered_bytes
+            .saturating_add(piece.payload.len())
+            > MAX_PENDING_FRAGMENT_BYTES
+        {
+            return Err("Photon fragment memory cap exceeded".to_string());
+        }
+
+        let is_complete = {
+            let entry = self
+                .pending
+                .get_mut(&key)
+                .ok_or_else(|| "missing pending fragment entry".to_string())?;
+            entry.buffered_bytes = entry.buffered_bytes.saturating_add(piece.payload.len());
+            self.total_buffered_bytes = self
+                .total_buffered_bytes
+                .saturating_add(piece.payload.len());
+            entry.chunks.insert(frag_num_u, piece.payload.to_vec());
+            entry.chunks.len() >= entry.frag_count
+        };
+
+        if !is_complete {
             return Ok(None);
         }
 
@@ -544,7 +622,16 @@ impl FragmentAssembler {
             .pending
             .remove(&key)
             .ok_or_else(|| "missing entry".to_string())?;
-        let mut assembled = Vec::with_capacity(completed.total_len);
+        self.total_buffered_bytes = self
+            .total_buffered_bytes
+            .saturating_sub(completed.buffered_bytes);
+
+        let actual_total: usize = completed.chunks.values().map(Vec::len).sum();
+        if actual_total != completed.total_len {
+            return Err("Photon assembled fragment size mismatch".to_string());
+        }
+
+        let mut assembled = Vec::with_capacity(actual_total);
         for idx in 0..completed.frag_count {
             let chunk = completed
                 .chunks
@@ -572,7 +659,7 @@ pub fn chunk_reliable_payload(
             payload,
             unsequenced: false,
         };
-        next_seq += 1;
+        next_seq = next_seq.wrapping_add(1);
         return (vec![cmd], next_seq);
     }
 
@@ -596,7 +683,7 @@ pub fn chunk_reliable_payload(
             frag_offset: offset as i32,
             payload: payload[offset..end].to_vec(),
         });
-        next_seq += 1;
+        next_seq = next_seq.wrapping_add(1);
         frag_num += 1;
         offset = end;
     }
@@ -671,5 +758,56 @@ mod tests {
             }
         }
         assert_eq!(result.expect("reassembled"), data);
+    }
+
+    #[test]
+    fn rejects_fragment_metadata_mismatch_and_cap_exceeded() {
+        let mut assembler = FragmentAssembler::default();
+        let piece1 = FragmentPiece {
+            channel_id: 0,
+            start_seq: 100,
+            frag_count: 2,
+            frag_num: 0,
+            total_len: 1000,
+            frag_offset: 0,
+            payload: &[1u8; 500],
+        };
+        assert_eq!(assembler.push_fragment(piece1).unwrap(), None);
+
+        // Metadata mismatch on second fragment must error cleanly
+        let bad_piece = FragmentPiece {
+            channel_id: 0,
+            start_seq: 100,
+            frag_count: 3,
+            frag_num: 1,
+            total_len: 1000,
+            frag_offset: 500,
+            payload: &[2u8; 500],
+        };
+        assert!(assembler.push_fragment(bad_piece).is_err());
+
+        // Pending groups cap (> 16 groups; piece1 above already holds 1 pending group)
+        for i in 1..=15 {
+            let p = FragmentPiece {
+                channel_id: 0,
+                start_seq: 200 + i,
+                frag_count: 2,
+                frag_num: 0,
+                total_len: 200,
+                frag_offset: 0,
+                payload: &[0u8; 100],
+            };
+            assert!(assembler.push_fragment(p).is_ok());
+        }
+        let overflow = FragmentPiece {
+            channel_id: 0,
+            start_seq: 999,
+            frag_count: 2,
+            frag_num: 0,
+            total_len: 200,
+            frag_offset: 0,
+            payload: &[0u8; 100],
+        };
+        assert!(assembler.push_fragment(overflow).is_err());
     }
 }

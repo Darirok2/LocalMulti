@@ -86,6 +86,10 @@
   async function runInstallation() {
     if (isInstalling) return;
     isInstalling = true;
+    el.closeBtn.disabled = true;
+    el.quickInstallBtn.disabled = true;
+    el.customSetupBtn.disabled = true;
+    el.startInstallBtn.disabled = true;
     showError("");
     goToStep(3);
     updateProgressUI(1, 5, "Инициализация установщика…");
@@ -111,10 +115,18 @@
       goToStep(2);
     } finally {
       isInstalling = false;
+      el.closeBtn.disabled = false;
+      el.quickInstallBtn.disabled = false;
+      el.customSetupBtn.disabled = false;
+      el.startInstallBtn.disabled = false;
     }
   }
 
   async function init() {
+    el.quickInstallBtn.disabled = true;
+    el.customSetupBtn.disabled = true;
+    el.startInstallBtn.disabled = true;
+
     el.titlebar.addEventListener("mousedown", (e) => {
       if (e.target.closest(".window-controls")) return;
       if (e.buttons === 1) {
@@ -123,7 +135,10 @@
     });
 
     el.minBtn.addEventListener("click", () => invoke("window_minimize"));
-    el.closeBtn.addEventListener("click", () => invoke("window_close"));
+    el.closeBtn.addEventListener("click", () => {
+      if (isInstalling) return;
+      invoke("window_close");
+    });
 
     el.customSetupBtn.addEventListener("click", () => {
       showError("");
@@ -144,11 +159,19 @@
     });
 
     el.browseDirBtn.addEventListener("click", async () => {
-      const picked = await invoke("pick_install_dir", {
-        currentDir: el.installDirInput.value.trim(),
-      });
-      if (picked) {
-        el.installDirInput.value = picked;
+      if (el.browseDirBtn.disabled || isInstalling) return;
+      el.browseDirBtn.disabled = true;
+      try {
+        const picked = await invoke("pick_install_dir", {
+          currentDir: el.installDirInput.value.trim(),
+        });
+        if (picked) {
+          el.installDirInput.value = picked;
+        }
+      } catch (err) {
+        showError(`Ошибка выбора папки: ${err}`);
+      } finally {
+        el.browseDirBtn.disabled = false;
       }
     });
 
@@ -177,6 +200,9 @@
       const info = await invoke("get_installer_info");
       el.versionTag.textContent = `v${info.version}`;
       el.installDirInput.value = info.defaultInstallDir;
+      el.quickInstallBtn.disabled = false;
+      el.customSetupBtn.disabled = false;
+      el.startInstallBtn.disabled = false;
     } catch (err) {
       showError(`Ошибка инициализации: ${err}`);
     }

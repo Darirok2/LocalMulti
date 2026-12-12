@@ -555,7 +555,7 @@ fn system32_tool(tool_name: &str) -> PathBuf {
     PathBuf::from(tool_name)
 }
 
-fn sanitize_archive_name(raw: &str) -> String {
+pub(crate) fn sanitize_archive_name(raw: &str) -> String {
     let cleaned: String = raw
         .chars()
         .filter(|c| c.is_ascii_alphanumeric() || *c == '.' || *c == '_' || *c == '-')
@@ -609,6 +609,27 @@ fn read_le_u32(buf: &[u8], off: usize) -> Result<u32, String> {
 
 /// Pure-Rust ZIP extractor supporting Store (0) and Deflate (8) without spawning external executables.
 pub fn extract_zip_pure_rust(archive_path: &Path, extract_dir: &Path) -> Result<usize, String> {
+    extract_zip_pure_rust_with_budget(archive_path, extract_dir, MAX_ZIP_TOTAL_BYTES)
+}
+
+fn extract_zip_pure_rust_with_budget(
+    archive_path: &Path,
+    extract_dir: &Path,
+    max_total_bytes: u64,
+) -> Result<usize, String> {
+    let meta = fs::symlink_metadata(archive_path).map_err(|e| {
+        format!(
+            "Не удалось прочитать свойства ZIP-архива {}: {e}",
+            archive_path.display()
+        )
+    })?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err("ZIP-архив должен быть обычным файлом".to_string());
+    }
+    if meta.len() > MAX_ZIP_TOTAL_BYTES {
+        return Err("Размер ZIP-архива превышает допустимый лимит".to_string());
+    }
+
     let data = fs::read(archive_path).map_err(|e| {
         format!(
             "Не удалось прочитать ZIP-архив {}: {e}",
@@ -653,6 +674,7 @@ pub fn extract_zip_pure_rust(archive_path: &Path, extract_dir: &Path) -> Result<
     let mut pos = cd_offset;
     let mut extracted_count = 0usize;
     let mut total_uncompressed: u64 = 0;
+    let mut total_actual_uncompressed: u64 = 0;
 
     for _ in 0..total_entries {
         if pos + 46 > cd_offset + cd_size || data[pos..pos + 4] != [0x50, 0x4B, 0x01, 0x02] {
@@ -692,19 +714,31 @@ pub fn extract_zip_pure_rust(archive_path: &Path, extract_dir: &Path) -> Result<
         }
 
         total_uncompressed = total_uncompressed.saturating_add(uncomp_size);
-        if total_uncompressed > MAX_ZIP_TOTAL_BYTES {
+        if total_uncompressed > max_total_bytes {
             return Err("Суммарный размер распакованного ZIP превышает лимит".to_string());
         }
 
+        let remaining_budget = max_total_bytes.saturating_sub(total_actual_uncompressed);
         let compressed = &data[data_start..data_end];
         let payload = match method {
-            0 => compressed.to_vec(),
+            0 => {
+                if (compressed.len() as u64) > remaining_budget {
+                    return Err("Суммарный размер файлов в ZIP превышает лимит".to_string());
+                }
+                compressed.to_vec()
+            }
             8 => {
-                let mut decoder = DeflateDecoder::new(Cursor::new(compressed));
+                let decoder = DeflateDecoder::new(Cursor::new(compressed));
+                let mut bounded = decoder.take(remaining_budget + 1);
                 let mut buf = Vec::new();
-                decoder
+                bounded
                     .read_to_end(&mut buf)
                     .map_err(|e| format!("Ошибка распаковки Deflate для {raw_name}: {e}"))?;
+                if (buf.len() as u64) > remaining_budget {
+                    return Err(format!(
+                        "Обнаружена ZIP-бомба: фактический размер {raw_name} превышает лимит"
+                    ));
+                }
                 buf
             }
             other => {
@@ -713,11 +747,18 @@ pub fn extract_zip_pure_rust(archive_path: &Path, extract_dir: &Path) -> Result<
                 ));
             }
         };
+        total_actual_uncompressed = total_actual_uncompressed.saturating_add(payload.len() as u64);
+        if total_actual_uncompressed > max_total_bytes {
+            return Err("Суммарный размер распакованного ZIP превышает лимит".to_string());
+        }
 
         let dst = extract_dir.join(&rel_path);
         if let Some(parent) = dst.parent() {
             fs::create_dir_all(parent)
                 .map_err(|e| format!("Не удалось создать папку {}: {e}", parent.display()))?;
+        }
+        if fs::symlink_metadata(&dst).is_ok_and(|m| m.file_type().is_symlink()) {
+            return Err(format!("Целевой путь {} является симлинком", dst.display()));
         }
         fs::write(&dst, payload)
             .map_err(|e| format!("Не удалось записать {}: {e}", dst.display()))?;
@@ -789,9 +830,9 @@ pub(crate) fn extract_archive_to_dir(
     let is_zip_ext = asset_name.to_ascii_lowercase().ends_with(".zip");
 
     // 1. Pure-Rust ZIP extractor handles all standard .zip files directly.
-    if (is_zip_magic || (is_zip_ext && !is_7z_magic))
-        && extract_zip_pure_rust(archive_path, extract_dir).is_ok()
-    {
+    // Never fall through to external extractors if pure-Rust ZIP validation/extraction fails.
+    if is_zip_magic || (is_zip_ext && !is_7z_magic) {
+        extract_zip_pure_rust(archive_path, extract_dir)?;
         return Ok(());
     }
 
@@ -947,12 +988,22 @@ pub(crate) fn parse_github_expanded_assets(html: &str, owner_repo: &str) -> Vec<
         if name_raw.is_empty() {
             continue;
         }
+        let decoded_name = name_raw.replace("%2B", "+");
+        if decoded_name.is_empty()
+            || decoded_name.contains("..")
+            || decoded_name.contains('/')
+            || decoded_name.contains('\\')
+            || decoded_name.contains(':')
+            || decoded_name.chars().any(|c| c.is_control())
+        {
+            continue;
+        }
         let full_url = format!("https://github.com{path_part}");
         if validate_github_release_url(&full_url).is_err() || !seen_urls.insert(full_url.clone()) {
             continue;
         }
         assets.push(GitHubWebAsset {
-            name: name_raw.replace("%2B", "+"),
+            name: decoded_name,
             download_url: full_url,
         });
     }
@@ -1444,6 +1495,56 @@ mod tests {
         let bad_zip = temp_root.join("evil.zip");
         fs::write(&bad_zip, build_minimal_zip(&[("../evil.dll", b"MZ")])).unwrap();
         assert!(extract_zip_pure_rust(&bad_zip, &out_dir).is_err());
+        assert!(extract_archive_to_dir(&bad_zip, "evil.zip", &out_dir).is_err());
+
+        // Deflate ZIP bomb: header lies uncompressed size is 16 bytes, actual Deflate output is 4096 bytes.
+        let mut encoder =
+            flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::default());
+        std::io::Write::write_all(&mut encoder, &vec![b'A'; 4096]).unwrap();
+        let compressed = encoder.finish().unwrap();
+        let mut bomb = Vec::new();
+        let mut cd = Vec::new();
+        let fname = b"bomb.bin";
+        let comp_sz = compressed.len() as u32;
+        bomb.extend_from_slice(&[0x50, 0x4B, 0x03, 0x04]);
+        bomb.extend_from_slice(&20u16.to_le_bytes());
+        bomb.extend_from_slice(&0u16.to_le_bytes());
+        bomb.extend_from_slice(&8u16.to_le_bytes()); // Deflate
+        bomb.extend_from_slice(&0u32.to_le_bytes());
+        bomb.extend_from_slice(&0u32.to_le_bytes());
+        bomb.extend_from_slice(&comp_sz.to_le_bytes());
+        bomb.extend_from_slice(&16u32.to_le_bytes()); // spoofed small uncomp_size
+        bomb.extend_from_slice(&(fname.len() as u16).to_le_bytes());
+        bomb.extend_from_slice(&0u16.to_le_bytes());
+        bomb.extend_from_slice(fname);
+        bomb.extend_from_slice(&compressed);
+        cd.extend_from_slice(&[0x50, 0x4B, 0x01, 0x02]);
+        cd.extend_from_slice(&20u16.to_le_bytes());
+        cd.extend_from_slice(&20u16.to_le_bytes());
+        cd.extend_from_slice(&0u16.to_le_bytes());
+        cd.extend_from_slice(&8u16.to_le_bytes());
+        cd.extend_from_slice(&0u32.to_le_bytes());
+        cd.extend_from_slice(&0u32.to_le_bytes());
+        cd.extend_from_slice(&comp_sz.to_le_bytes());
+        cd.extend_from_slice(&16u32.to_le_bytes());
+        cd.extend_from_slice(&(fname.len() as u16).to_le_bytes());
+        cd.extend_from_slice(&[0u8; 12]);
+        cd.extend_from_slice(&0u32.to_le_bytes());
+        cd.extend_from_slice(fname);
+        let cd_off = bomb.len() as u32;
+        let cd_sz = cd.len() as u32;
+        bomb.extend_from_slice(&cd);
+        bomb.extend_from_slice(&[0x50, 0x4B, 0x05, 0x06, 0, 0, 0, 0]);
+        bomb.extend_from_slice(&1u16.to_le_bytes());
+        bomb.extend_from_slice(&1u16.to_le_bytes());
+        bomb.extend_from_slice(&cd_sz.to_le_bytes());
+        bomb.extend_from_slice(&cd_off.to_le_bytes());
+        bomb.extend_from_slice(&0u16.to_le_bytes());
+
+        let bomb_zip = temp_root.join("bomb.zip");
+        fs::write(&bomb_zip, bomb).unwrap();
+        let bomb_err = extract_zip_pure_rust_with_budget(&bomb_zip, &out_dir, 1024).unwrap_err();
+        assert!(bomb_err.contains("ZIP-бомба"));
 
         let _ = fs::remove_dir_all(&temp_root);
     }

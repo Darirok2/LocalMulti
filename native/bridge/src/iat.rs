@@ -52,43 +52,85 @@ pub fn find_iat_slot_rva(
     )
 }
 
-/// Safely parses a mapped PE32+ image in memory and finds the RVA of the IAT slot
+/// Safely parses a mapped PE32+ image in memory and finds the RVA of the first IAT slot
 /// matching `dll_matcher` and exact `target_func`.
 pub fn find_iat_slot_rva_matching<F: Fn(&str) -> bool>(
     image: &[u8],
     dll_matcher: F,
     target_func: &str,
 ) -> Option<ImportSlotMatch> {
-    if read_u16_le(image, 0)? != IMAGE_DOS_SIGNATURE {
-        return None;
+    find_all_iat_slot_rvas_matching(image, dll_matcher, target_func, true)
+        .into_iter()
+        .next()
+}
+
+/// Safely parses a PE32+ image in memory and returns ALL IAT slots matching `dll_matcher`
+/// and exact `target_func` (across `kernel32.dll`, `kernelbase.dll`, and API-set descriptors).
+/// When `allow_first_thunk_fallback` is `false` (for live mapped runtime images), descriptors
+/// without an INT (`OriginalFirstThunk == 0`) are skipped so resolved 64-bit pointers are never
+/// misinterpreted as RVAs.
+pub fn find_all_iat_slot_rvas_matching<F: Fn(&str) -> bool>(
+    image: &[u8],
+    dll_matcher: F,
+    target_func: &str,
+    allow_first_thunk_fallback: bool,
+) -> Vec<ImportSlotMatch> {
+    let mut matches = Vec::new();
+    let Some(dos) = read_u16_le(image, 0) else {
+        return matches;
+    };
+    if dos != IMAGE_DOS_SIGNATURE {
+        return matches;
     }
-    let e_lfanew = read_u32_le(image, 0x3C)? as usize;
-    if read_u32_le(image, e_lfanew)? != IMAGE_NT_SIGNATURE {
-        return None;
+    let Some(e_lfanew_u32) = read_u32_le(image, 0x3C) else {
+        return matches;
+    };
+    let e_lfanew = e_lfanew_u32 as usize;
+    if read_u32_le(image, e_lfanew) != Some(IMAGE_NT_SIGNATURE) {
+        return matches;
     }
 
-    let opt_offset = e_lfanew.checked_add(24)?;
-    if read_u16_le(image, opt_offset)? != IMAGE_NT_OPTIONAL_HDR64_MAGIC {
-        return None;
+    let Some(opt_offset) = e_lfanew.checked_add(24) else {
+        return matches;
+    };
+    if read_u16_le(image, opt_offset) != Some(IMAGE_NT_OPTIONAL_HDR64_MAGIC) {
+        return matches;
     }
 
-    let num_rva_and_sizes = read_u32_le(image, opt_offset.checked_add(108)?)? as usize;
+    let Some(num_rva_and_sizes) = opt_offset
+        .checked_add(108)
+        .and_then(|off| read_u32_le(image, off))
+        .map(|v| v as usize)
+    else {
+        return matches;
+    };
     if num_rva_and_sizes <= IMAGE_DIRECTORY_ENTRY_IMPORT {
-        return None;
+        return matches;
     }
 
-    let import_dir_offset = opt_offset.checked_add(112 + IMAGE_DIRECTORY_ENTRY_IMPORT * 8)?;
-    let import_rva = read_u32_le(image, import_dir_offset)? as usize;
-    let import_size = read_u32_le(image, import_dir_offset + 4)? as usize;
+    let Some(import_dir_offset) = opt_offset.checked_add(112 + IMAGE_DIRECTORY_ENTRY_IMPORT * 8)
+    else {
+        return matches;
+    };
+    let (Some(import_rva), Some(import_size)) = (
+        read_u32_le(image, import_dir_offset).map(|v| v as usize),
+        read_u32_le(image, import_dir_offset + 4).map(|v| v as usize),
+    ) else {
+        return matches;
+    };
     if import_rva == 0 || import_size < 20 {
-        return None;
+        return matches;
     }
 
     let mut desc_offset = import_rva;
     for _ in 0..256 {
-        let orig_first_thunk = read_u32_le(image, desc_offset)? as usize;
-        let name_rva = read_u32_le(image, desc_offset + 12)? as usize;
-        let first_thunk = read_u32_le(image, desc_offset + 16)? as usize;
+        let (Some(orig_first_thunk), Some(name_rva), Some(first_thunk)) = (
+            read_u32_le(image, desc_offset).map(|v| v as usize),
+            read_u32_le(image, desc_offset + 12).map(|v| v as usize),
+            read_u32_le(image, desc_offset + 16).map(|v| v as usize),
+        ) else {
+            break;
+        };
         if name_rva == 0 || first_thunk == 0 {
             break;
         }
@@ -97,39 +139,55 @@ pub fn find_iat_slot_rva_matching<F: Fn(&str) -> bool>(
             if dll_matcher(&dll_name) {
                 let lookup_rva = if orig_first_thunk != 0 {
                     orig_first_thunk
-                } else {
+                } else if allow_first_thunk_fallback {
                     first_thunk
+                } else {
+                    0
                 };
-                for idx in 0..4096 {
-                    let thunk_offset = lookup_rva.checked_add(idx * 8)?;
-                    let thunk_val = read_u64_le(image, thunk_offset)?;
-                    if thunk_val == 0 {
-                        break;
-                    }
-                    if (thunk_val & IMAGE_ORDINAL_FLAG64) != 0 {
-                        continue;
-                    }
-                    let hint_name_rva = (thunk_val & 0x7FFF_FFFF) as usize;
-                    let name_offset = hint_name_rva.checked_add(2)?;
-                    if let Some(func_name) = read_cstr(image, name_offset, 256) {
-                        if func_name == target_func {
-                            let iat_entry_rva = first_thunk.checked_add(idx * 8)?;
-                            image.get(iat_entry_rva..iat_entry_rva + 8)?;
-                            return Some(ImportSlotMatch {
-                                dll_name,
-                                func_name,
-                                iat_entry_rva,
-                            });
+                if lookup_rva != 0 {
+                    for idx in 0..4096 {
+                        let Some(thunk_offset) = lookup_rva.checked_add(idx * 8) else {
+                            break;
+                        };
+                        let Some(thunk_val) = read_u64_le(image, thunk_offset) else {
+                            break;
+                        };
+                        if thunk_val == 0 {
+                            break;
+                        }
+                        if (thunk_val & IMAGE_ORDINAL_FLAG64) != 0 {
+                            continue;
+                        }
+                        let hint_name_rva = (thunk_val & 0x7FFF_FFFF) as usize;
+                        let Some(name_offset) = hint_name_rva.checked_add(2) else {
+                            continue;
+                        };
+                        if let Some(func_name) = read_cstr(image, name_offset, 256) {
+                            if func_name == target_func {
+                                if let Some(iat_entry_rva) = first_thunk.checked_add(idx * 8) {
+                                    if image.get(iat_entry_rva..iat_entry_rva + 8).is_some() {
+                                        matches.push(ImportSlotMatch {
+                                            dll_name: dll_name.clone(),
+                                            func_name,
+                                            iat_entry_rva,
+                                        });
+                                        break;
+                                    }
+                                }
+                            }
                         }
                     }
                 }
             }
         }
 
-        desc_offset = desc_offset.checked_add(20)?;
+        let Some(next) = desc_offset.checked_add(20) else {
+            break;
+        };
+        desc_offset = next;
     }
 
-    None
+    matches
 }
 
 #[cfg(test)]

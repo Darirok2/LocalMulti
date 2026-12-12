@@ -215,18 +215,45 @@ pub fn load_ui_settings(data_root: &Path) -> UiSettings {
 
 /// Atomically persists validated UI settings to `ui-settings.json`.
 pub fn save_ui_settings(data_root: &Path, settings: UiSettings) -> Result<UiSettings, String> {
+    use std::io::{ErrorKind, Write};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SETTINGS_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
     let clean = settings.normalized()?;
     fs::create_dir_all(data_root).map_err(|e| format!("Не удалось создать папку настроек: {e}"))?;
     let target = settings_file_path(data_root);
-    let tmp = data_root.join("ui-settings.json.tmp");
+    let seq = SETTINGS_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = data_root.join(format!("ui-settings.json.tmp.{}.{seq}", std::process::id()));
     let json = serde_json::to_string_pretty(&clean)
         .map_err(|e| format!("Ошибка сериализации настроек: {e}"))?;
-    fs::write(&tmp, json.as_bytes()).map_err(|e| format!("Ошибка записи настроек: {e}"))?;
-    if target.exists() {
-        let _ = fs::remove_file(&target);
+    {
+        let mut f = fs::File::create(&tmp).map_err(|e| format!("Ошибка создания настроек: {e}"))?;
+        f.write_all(json.as_bytes())
+            .map_err(|e| format!("Ошибка записи настроек: {e}"))?;
+        f.sync_all()
+            .map_err(|e| format!("Ошибка sync_all настроек: {e}"))?;
     }
-    fs::rename(&tmp, &target).map_err(|e| format!("Ошибка сохранения настроек: {e}"))?;
-    Ok(clean)
+    let mut last_err = None;
+    for attempt in 0..5 {
+        match fs::rename(&tmp, &target) {
+            Ok(()) => return Ok(clean),
+            Err(e) if e.kind() == ErrorKind::PermissionDenied && attempt < 4 => {
+                last_err = Some(e);
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            Err(e) => {
+                last_err = Some(e);
+                break;
+            }
+        }
+    }
+    let _ = fs::remove_file(&tmp);
+    Err(format!(
+        "Ошибка сохранения настроек: {}",
+        last_err
+            .map(|e| e.to_string())
+            .unwrap_or_else(|| "неизвестная ошибка".to_string())
+    ))
 }
 
 #[cfg(test)]

@@ -4,6 +4,7 @@ mod eos_bridge;
 mod http_client;
 mod injector;
 mod invite;
+mod job_object;
 mod mod_loader;
 mod network;
 mod porthole;
@@ -19,9 +20,11 @@ use localmulti_protocol::{DaemonStateSnapshot, GameInspection, GameProfile};
 use network::{list_network_adapters, NetAdapterOption};
 use porthole::{PortholeManager, PortholeStatus};
 use serde::Serialize;
+use std::io::{BufRead, BufReader, Write as IoWrite};
+use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
@@ -35,11 +38,11 @@ const GITHUB_REPO_PREFIX: &str = "https://github.com/Darirok2/LocalMulti/";
 struct AppState {
     instance_id: u32,
     daemon: Arc<DaemonClient>,
-    porthole: PortholeManager,
-    settings_lock: Mutex<settings::UiSettings>,
+    porthole: Arc<PortholeManager>,
+    settings_lock: Arc<Mutex<settings::UiSettings>>,
     minimize_to_tray: Arc<AtomicBool>,
-    cloud_save_server: Mutex<Option<cloud_save_server::LocalCloudSaveServer>>,
-    photon_server: Mutex<Option<localmulti_photon::LocalPhotonServer>>,
+    cloud_save_server: Arc<Mutex<Option<cloud_save_server::LocalCloudSaveServer>>>,
+    photon_server: Arc<Mutex<Option<localmulti_photon::LocalPhotonServer>>>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -222,27 +225,32 @@ fn get_bridges_status() -> BridgesStatus {
 }
 
 #[tauri::command]
-fn pick_game_folder() -> Option<String> {
+async fn pick_game_folder() -> Option<String> {
     #[cfg(windows)]
     {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        let ps = network::powershell_path();
-        let script = "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; Add-Type -AssemblyName System.Windows.Forms; $d = New-Object System.Windows.Forms.FolderBrowserDialog; $d.Description = 'Выберите папку игры или библиотеку с играми'; $d.UseDescriptionForTitle = $true; $d.ShowNewFolderButton = $false; if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { Write-Output $d.SelectedPath }";
-        let out = Command::new(ps)
-            .args(["-NoProfile", "-STA", "-Command", script])
-            .creation_flags(CREATE_NO_WINDOW)
-            .output()
-            .ok()?;
-        if !out.status.success() {
-            return None;
-        }
-        let path = String::from_utf8_lossy(&out.stdout).trim().to_string();
-        if path.is_empty() {
-            None
-        } else {
-            Some(path)
-        }
+        tauri::async_runtime::spawn_blocking(|| {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            let ps = network::powershell_path();
+            let script = "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; Add-Type -AssemblyName System.Windows.Forms; $d = New-Object System.Windows.Forms.FolderBrowserDialog; $d.Description = 'Выберите папку игры или библиотеку с играми'; $d.UseDescriptionForTitle = $true; $d.ShowNewFolderButton = $false; if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { Write-Output $d.SelectedPath }";
+            let out = Command::new(ps)
+                .args(["-NoProfile", "-STA", "-Command", script])
+                .creation_flags(CREATE_NO_WINDOW)
+                .output()
+                .ok()?;
+            if !out.status.success() {
+                return None;
+            }
+            let path = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if path.is_empty() {
+                None
+            } else {
+                Some(path)
+            }
+        })
+        .await
+        .ok()
+        .flatten()
     }
     #[cfg(not(windows))]
     {
@@ -251,27 +259,32 @@ fn pick_game_folder() -> Option<String> {
 }
 
 #[tauri::command]
-fn pick_bridge_file() -> Option<String> {
+async fn pick_bridge_file() -> Option<String> {
     #[cfg(windows)]
     {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        let ps = network::powershell_path();
-        let script = "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; Add-Type -AssemblyName System.Windows.Forms; $d = New-Object System.Windows.Forms.OpenFileDialog; $d.Title = 'Выберите архив (.7z, .zip) или DLL моста (steam_api64.dll / EOSSDK)'; $d.Filter = 'Файлы мостов (*.7z;*.zip;*.dll)|*.7z;*.zip;*.dll|Все файлы (*.*)|*.*'; if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { Write-Output $d.FileName }";
-        let out = Command::new(ps)
-            .args(["-NoProfile", "-STA", "-Command", script])
-            .creation_flags(CREATE_NO_WINDOW)
-            .output()
-            .ok()?;
-        if !out.status.success() {
-            return None;
-        }
-        let path = String::from_utf8_lossy(&out.stdout).trim().to_string();
-        if path.is_empty() {
-            None
-        } else {
-            Some(path)
-        }
+        tauri::async_runtime::spawn_blocking(|| {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            let ps = network::powershell_path();
+            let script = "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; Add-Type -AssemblyName System.Windows.Forms; $d = New-Object System.Windows.Forms.OpenFileDialog; $d.Title = 'Выберите архив (.7z, .zip) или DLL моста (steam_api64.dll / EOSSDK)'; $d.Filter = 'Файлы мостов (*.7z;*.zip;*.dll)|*.7z;*.zip;*.dll|Все файлы (*.*)|*.*'; if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { Write-Output $d.FileName }";
+            let out = Command::new(ps)
+                .args(["-NoProfile", "-STA", "-Command", script])
+                .creation_flags(CREATE_NO_WINDOW)
+                .output()
+                .ok()?;
+            if !out.status.success() {
+                return None;
+            }
+            let path = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if path.is_empty() {
+                None
+            } else {
+                Some(path)
+            }
+        })
+        .await
+        .ok()
+        .flatten()
     }
     #[cfg(not(windows))]
     {
@@ -280,27 +293,32 @@ fn pick_bridge_file() -> Option<String> {
 }
 
 #[tauri::command]
-fn pick_mod_file() -> Option<String> {
+async fn pick_mod_file() -> Option<String> {
     #[cfg(windows)]
     {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        let ps = network::powershell_path();
-        let script = "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; Add-Type -AssemblyName System.Windows.Forms; $d = New-Object System.Windows.Forms.OpenFileDialog; $d.Title = 'Выберите файл мода (.dll, .zip, .pak)'; $d.Filter = 'Файлы модов (*.dll;*.zip;*.pak;*.json;*.cfg)|*.dll;*.zip;*.pak;*.json;*.cfg|Все файлы (*.*)|*.*'; if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { Write-Output $d.FileName }";
-        let out = Command::new(ps)
-            .args(["-NoProfile", "-STA", "-Command", script])
-            .creation_flags(CREATE_NO_WINDOW)
-            .output()
-            .ok()?;
-        if !out.status.success() {
-            return None;
-        }
-        let path = String::from_utf8_lossy(&out.stdout).trim().to_string();
-        if path.is_empty() {
-            None
-        } else {
-            Some(path)
-        }
+        tauri::async_runtime::spawn_blocking(|| {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            let ps = network::powershell_path();
+            let script = "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; Add-Type -AssemblyName System.Windows.Forms; $d = New-Object System.Windows.Forms.OpenFileDialog; $d.Title = 'Выберите файл мода (.dll, .zip, .pak)'; $d.Filter = 'Файлы модов (*.dll;*.zip;*.pak;*.json;*.cfg)|*.dll;*.zip;*.pak;*.json;*.cfg|Все файлы (*.*)|*.*'; if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { Write-Output $d.FileName }";
+            let out = Command::new(ps)
+                .args(["-NoProfile", "-STA", "-Command", script])
+                .creation_flags(CREATE_NO_WINDOW)
+                .output()
+                .ok()?;
+            if !out.status.success() {
+                return None;
+            }
+            let path = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if path.is_empty() {
+                None
+            } else {
+                Some(path)
+            }
+        })
+        .await
+        .ok()
+        .flatten()
     }
     #[cfg(not(windows))]
     {
@@ -309,27 +327,32 @@ fn pick_mod_file() -> Option<String> {
 }
 
 #[tauri::command]
-fn pick_porthole_exe(app: State<'_, AppState>) -> Result<Option<PortholeStatus>, String> {
+async fn pick_porthole_exe(app: State<'_, AppState>) -> Result<Option<PortholeStatus>, String> {
     #[cfg(windows)]
     {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        let ps = network::powershell_path();
-        let script = "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; Add-Type -AssemblyName System.Windows.Forms; $d = New-Object System.Windows.Forms.OpenFileDialog; $d.Title = 'Укажите porthole.exe'; $d.Filter = 'Porthole CLI (porthole.exe)|porthole.exe|Исполняемые файлы (*.exe)|*.exe'; if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { Write-Output $d.FileName }";
-        let out = Command::new(ps)
-            .args(["-NoProfile", "-STA", "-Command", script])
-            .creation_flags(CREATE_NO_WINDOW)
-            .output()
-            .map_err(|e| format!("Ошибка диалога выбора файла: {e}"))?;
-        if !out.status.success() {
-            return Ok(None);
-        }
-        let path = String::from_utf8_lossy(&out.stdout).trim().to_string();
-        if path.is_empty() {
-            return Ok(None);
-        }
-        let status = app.porthole.set_custom_exe(PathBuf::from(path))?;
-        Ok(Some(status))
+        let porthole = Arc::clone(&app.porthole);
+        tauri::async_runtime::spawn_blocking(move || {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            let ps = network::powershell_path();
+            let script = "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; Add-Type -AssemblyName System.Windows.Forms; $d = New-Object System.Windows.Forms.OpenFileDialog; $d.Title = 'Укажите porthole.exe'; $d.Filter = 'Porthole CLI (porthole.exe)|porthole.exe|Исполняемые файлы (*.exe)|*.exe'; if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { Write-Output $d.FileName }";
+            let out = Command::new(ps)
+                .args(["-NoProfile", "-STA", "-Command", script])
+                .creation_flags(CREATE_NO_WINDOW)
+                .output()
+                .map_err(|e| format!("Ошибка диалога выбора файла: {e}"))?;
+            if !out.status.success() {
+                return Ok(None);
+            }
+            let path = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if path.is_empty() {
+                return Ok(None);
+            }
+            let status = porthole.set_custom_exe(PathBuf::from(path))?;
+            Ok(Some(status))
+        })
+        .await
+        .map_err(|e| format!("Ошибка фоновой задачи диалога: {e}"))?
     }
     #[cfg(not(windows))]
     {
@@ -340,9 +363,36 @@ fn pick_porthole_exe(app: State<'_, AppState>) -> Result<Option<PortholeStatus>,
 
 #[tauri::command]
 fn open_folder_in_explorer(path: String) -> Result<(), String> {
-    let p = Path::new(&path);
-    std::fs::create_dir_all(p)
-        .map_err(|e| format!("Не удалось подготовить папку {}: {e}", p.display()))?;
+    let trimmed = path.trim();
+    if trimmed.is_empty()
+        || trimmed.contains("://")
+        || trimmed.starts_with(r"\\")
+        || trimmed.chars().any(|c| c.is_control())
+    {
+        return Err("Недопустимый путь папки".to_string());
+    }
+    let p = Path::new(trimmed);
+    if p.components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err("Недопустимый относительный переход в пути".to_string());
+    }
+
+    let data_root = local_data_root();
+    let canonical_root = std::fs::canonicalize(&data_root).unwrap_or(data_root);
+    let inside_data_root = if let Ok(canon) = std::fs::canonicalize(p) {
+        canon.starts_with(&canonical_root)
+    } else {
+        p.starts_with(&canonical_root) || p.starts_with(local_data_root())
+    };
+
+    if inside_data_root {
+        std::fs::create_dir_all(p)
+            .map_err(|e| format!("Не удалось подготовить папку {}: {e}", p.display()))?;
+    } else if !p.is_dir() {
+        return Err(format!("Папка не найдена: {}", p.display()));
+    }
+
     #[cfg(windows)]
     {
         let explorer = std::env::var("SystemRoot")
@@ -357,7 +407,7 @@ fn open_folder_in_explorer(path: String) -> Result<(), String> {
 }
 
 #[tauri::command]
-fn read_artwork_data_url(path: String) -> Result<String, String> {
+fn read_artwork_data_url(app: State<'_, AppState>, path: String) -> Result<String, String> {
     let p = Path::new(&path);
     let meta = std::fs::symlink_metadata(p).map_err(|e| format!("Обложка недоступна: {e}"))?;
     if meta.file_type().is_symlink() || !meta.is_file() {
@@ -366,7 +416,27 @@ fn read_artwork_data_url(path: String) -> Result<String, String> {
     if meta.len() > MAX_ARTWORK_BYTES {
         return Err("Файл обложки превышает 5 MiB".to_string());
     }
-    let ext = p
+
+    let canon_art =
+        std::fs::canonicalize(p).map_err(|e| format!("Не удалось разрешить путь обложки: {e}"))?;
+    let data_root_canon =
+        std::fs::canonicalize(local_data_root()).unwrap_or_else(|_| local_data_root());
+    let mut allowed = canon_art.starts_with(&data_root_canon);
+    if !allowed {
+        let state = expect_state(app.daemon.send_command(IpcCommand::GetState)?)?;
+        allowed = state.games.iter().any(|g| {
+            std::fs::canonicalize(&g.inspection.game_dir)
+                .map(|gd| canon_art.starts_with(&gd))
+                .unwrap_or(false)
+        });
+    }
+    if !allowed {
+        return Err(
+            "Чтение изображений вне каталогов игр и данных LocalMulti запрещено".to_string(),
+        );
+    }
+
+    let ext = canon_art
         .extension()
         .and_then(|s| s.to_str())
         .map(|s| s.to_ascii_lowercase())
@@ -377,7 +447,7 @@ fn read_artwork_data_url(path: String) -> Result<String, String> {
         "webp" => "image/webp",
         _ => return Err("Неподдерживаемый формат обложки".to_string()),
     };
-    let bytes = std::fs::read(p).map_err(|e| format!("Ошибка чтения обложки: {e}"))?;
+    let bytes = std::fs::read(&canon_art).map_err(|e| format!("Ошибка чтения обложки: {e}"))?;
     let encoded = base64::engine::general_purpose::STANDARD.encode(bytes);
     Ok(format!("data:{mime};base64,{encoded}"))
 }
@@ -403,36 +473,44 @@ fn add_game(app: State<'_, AppState>, game_dir: String) -> Result<GameProfile, S
 }
 
 #[tauri::command]
-fn scan_directory(
+async fn scan_directory(
     app: State<'_, AppState>,
     root_dir: String,
     max_depth: Option<u8>,
 ) -> Result<ScanResponse, String> {
-    let payload = app.daemon.send_command(IpcCommand::ScanDirectory {
-        root_dir,
-        max_depth: max_depth.unwrap_or(3),
-    })?;
-    match payload {
-        Some(IpcPayload::ScanResult { added_count, state }) => Ok(ScanResponse {
-            added_count,
-            state: *state,
-        }),
-        _ => Err("Неожиданный ответ сканера директорий".to_string()),
-    }
+    let daemon = Arc::clone(&app.daemon);
+    tauri::async_runtime::spawn_blocking(move || {
+        let payload = daemon.send_command(IpcCommand::ScanDirectory {
+            root_dir,
+            max_depth: max_depth.unwrap_or(3),
+        })?;
+        match payload {
+            Some(IpcPayload::ScanResult { added_count, state }) => Ok(ScanResponse {
+                added_count,
+                state: *state,
+            }),
+            _ => Err("Неожиданный ответ сканера директорий".to_string()),
+        }
+    })
+    .await
+    .map_err(|e| format!("Ошибка фонового сканирования: {e}"))?
 }
 
 #[tauri::command]
-fn auto_discover_store_games(app: State<'_, AppState>) -> Result<ScanResponse, String> {
-    let payload = app
-        .daemon
-        .send_command(IpcCommand::AutoDiscoverStoreGames)?;
-    match payload {
-        Some(IpcPayload::ScanResult { added_count, state }) => Ok(ScanResponse {
-            added_count,
-            state: *state,
-        }),
-        _ => Err("Неожиданный ответ автопоиска игр из магазинов".to_string()),
-    }
+async fn auto_discover_store_games(app: State<'_, AppState>) -> Result<ScanResponse, String> {
+    let daemon = Arc::clone(&app.daemon);
+    tauri::async_runtime::spawn_blocking(move || {
+        let payload = daemon.send_command(IpcCommand::AutoDiscoverStoreGames)?;
+        match payload {
+            Some(IpcPayload::ScanResult { added_count, state }) => Ok(ScanResponse {
+                added_count,
+                state: *state,
+            }),
+            _ => Err("Неожиданный ответ автопоиска игр из магазинов".to_string()),
+        }
+    })
+    .await
+    .map_err(|e| format!("Ошибка фонового автопоиска: {e}"))?
 }
 
 #[tauri::command]
@@ -451,18 +529,23 @@ fn import_mod(
 }
 
 #[tauri::command]
-fn sync_mods_from_host(app: State<'_, AppState>) -> Result<ModSyncResponse, String> {
-    let payload = app.daemon.send_command(IpcCommand::SyncModsFromHost)?;
-    match payload {
-        Some(IpcPayload::ModSyncResult {
-            synced_files,
-            state,
-        }) => Ok(ModSyncResponse {
-            synced_files,
-            state: *state,
-        }),
-        _ => Err("Неожиданный ответ при синхронизации модов".to_string()),
-    }
+async fn sync_mods_from_host(app: State<'_, AppState>) -> Result<ModSyncResponse, String> {
+    let daemon = Arc::clone(&app.daemon);
+    tauri::async_runtime::spawn_blocking(move || {
+        let payload = daemon.send_command(IpcCommand::SyncModsFromHost)?;
+        match payload {
+            Some(IpcPayload::ModSyncResult {
+                synced_files,
+                state,
+            }) => Ok(ModSyncResponse {
+                synced_files,
+                state: *state,
+            }),
+            _ => Err("Неожиданный ответ при синхронизации модов".to_string()),
+        }
+    })
+    .await
+    .map_err(|e| format!("Ошибка фоновой синхронизации модов: {e}"))?
 }
 
 #[tauri::command]
@@ -578,27 +661,31 @@ fn game_uses_photon(snapshot: &DaemonStateSnapshot, game_id: &str) -> bool {
     })
 }
 
-fn ensure_photon_server_for_game(app: &AppState, snapshot: &DaemonStateSnapshot, game_id: &str) {
-    let Ok(mut guard) = app.photon_server.lock() else {
-        return;
-    };
+fn ensure_photon_server_for_game(
+    app: &AppState,
+    snapshot: &DaemonStateSnapshot,
+    game_id: &str,
+) -> Result<(), String> {
+    let mut guard = app.photon_server.lock().unwrap_or_else(|e| e.into_inner());
     if !game_uses_photon(snapshot, game_id) {
         if let Some(mut srv) = guard.take() {
             srv.stop();
         }
-        return;
+        return Ok(());
     }
     if guard.is_some() {
-        return;
+        return Ok(());
     }
     let cfg = localmulti_photon::PhotonServerConfig {
         lan_advertise_ip: Some(snapshot.bind_ip.clone())
             .filter(|ip| ip != "0.0.0.0" && !ip.is_empty()),
         ..localmulti_photon::PhotonServerConfig::default()
     };
-    if let Ok(srv) = localmulti_photon::LocalPhotonServer::start(cfg) {
-        *guard = Some(srv);
-    }
+    let srv = localmulti_photon::LocalPhotonServer::start(cfg).map_err(|e| {
+        format!("Не удалось запустить локальный Photon UDP-сервер (порты 5058/5055/5056): {e}")
+    })?;
+    *guard = Some(srv);
+    Ok(())
 }
 
 fn stop_photon_server(app: &AppState) {
@@ -642,6 +729,7 @@ fn host_room(
     max_players: u8,
     session_port: u16,
 ) -> Result<DaemonStateSnapshot, String> {
+    app.porthole.stop();
     let payload = app.daemon.send_command(IpcCommand::HostRoom {
         game_id: game_id.clone(),
         room_name,
@@ -649,7 +737,7 @@ fn host_room(
         session_port,
     })?;
     let initial = expect_state(payload)?;
-    ensure_photon_server_for_game(&app, &initial, &game_id);
+    ensure_photon_server_for_game(&app, &initial, &game_id)?;
     Ok(publish_host_bridges_if_ready(&app).unwrap_or(initial))
 }
 
@@ -696,7 +784,7 @@ fn get_porthole_status(app: State<'_, AppState>) -> PortholeStatus {
 }
 
 #[tauri::command]
-fn porthole_expose(
+async fn porthole_expose(
     app: State<'_, AppState>,
     port: u16,
     game_port: Option<u16>,
@@ -706,15 +794,23 @@ fn porthole_expose(
         .lock()
         .map(|g| g.is_some())
         .unwrap_or(false);
-    app.porthole.expose_udp(port, game_port, photon_active)
+    let porthole = Arc::clone(&app.porthole);
+    tauri::async_runtime::spawn_blocking(move || {
+        porthole.expose_udp(port, game_port, photon_active)
+    })
+    .await
+    .map_err(|e| format!("Ошибка фонового запуска Porthole: {e}"))?
 }
 
 #[tauri::command]
-fn porthole_connect(
+async fn porthole_connect(
     app: State<'_, AppState>,
     share_code: String,
 ) -> Result<PortholeStatus, String> {
-    app.porthole.connect(&share_code)
+    let porthole = Arc::clone(&app.porthole);
+    tauri::async_runtime::spawn_blocking(move || porthole.connect(&share_code))
+        .await
+        .map_err(|e| format!("Ошибка фонового подключения Porthole: {e}"))?
 }
 
 #[tauri::command]
@@ -780,7 +876,7 @@ async fn import_steam_bridge(
 }
 
 fn accept_shared_bridge_bundle<F>(
-    app: &State<'_, AppState>,
+    daemon: &DaemonClient,
     kind: &str,
     tmp_prefix: &str,
     installer: F,
@@ -788,7 +884,7 @@ fn accept_shared_bridge_bundle<F>(
 where
     F: FnOnce(&Path, &Path) -> Result<(), String>,
 {
-    let payload = app.daemon.send_command(IpcCommand::DownloadSharedBridge {
+    let payload = daemon.send_command(IpcCommand::DownloadSharedBridge {
         kind: kind.to_string(),
     })?;
     let bundle_path = match payload {
@@ -815,41 +911,62 @@ where
 }
 
 #[tauri::command]
-fn accept_shared_steam_bridge(app: State<'_, AppState>) -> Result<BridgesStatus, String> {
-    accept_shared_bridge_bundle(
-        &app,
-        "steam",
-        "steam_bridge_in",
-        |data_root, extract_dir| {
-            let (api64_src, api32_opt, _) = steam_bridge::find_extracted_steam_dlls(extract_dir)?;
-            let steam_dir = data_root.join("bridges").join("steamworks");
-            std::fs::create_dir_all(&steam_dir)
-                .map_err(|e| format!("Не удалось создать папку Steam-моста: {e}"))?;
-            std::fs::copy(&api64_src, steam_dir.join("steam_api64.dll"))
-                .map_err(|e| format!("Не удалось сохранить steam_api64.dll: {e}"))?;
-            if let Some(api32_src) = api32_opt {
-                let _ = std::fs::copy(&api32_src, steam_dir.join("steam_api.dll"));
-            }
+async fn accept_shared_steam_bridge(app: State<'_, AppState>) -> Result<BridgesStatus, String> {
+    let daemon = Arc::clone(&app.daemon);
+    tauri::async_runtime::spawn_blocking(move || {
+        accept_shared_bridge_bundle(
+            &daemon,
+            "steam",
+            "steam_bridge_in",
+            |data_root, extract_dir| {
+                let (api64_src, api32_opt, _) =
+                    steam_bridge::find_extracted_steam_dlls(extract_dir)?;
+                let steam_dir = data_root.join("bridges").join("steamworks");
+                std::fs::create_dir_all(&steam_dir)
+                    .map_err(|e| format!("Не удалось создать папку Steam-моста: {e}"))?;
+                std::fs::copy(&api64_src, steam_dir.join("steam_api64.dll"))
+                    .map_err(|e| format!("Не удалось сохранить steam_api64.dll: {e}"))?;
+                if let Some(api32_src) = api32_opt {
+                    let _ = std::fs::copy(&api32_src, steam_dir.join("steam_api.dll"));
+                }
+                Ok(())
+            },
+        )
+    })
+    .await
+    .map_err(|e| format!("Ошибка фонового принятия Steam-моста: {e}"))?
+}
+
+#[tauri::command]
+async fn accept_shared_eos_bridge(app: State<'_, AppState>) -> Result<BridgesStatus, String> {
+    let daemon = Arc::clone(&app.daemon);
+    tauri::async_runtime::spawn_blocking(move || {
+        accept_shared_bridge_bundle(&daemon, "eos", "eos_bridge_in", |data_root, extract_dir| {
+            let eos_dir = data_root.join("bridges").join("eos");
+            let _ = eos_bridge::install_eos_from_extracted(extract_dir, &eos_dir)?;
             Ok(())
-        },
-    )
+        })
+    })
+    .await
+    .map_err(|e| format!("Ошибка фонового принятия EOS-моста: {e}"))?
 }
 
 #[tauri::command]
-fn accept_shared_eos_bridge(app: State<'_, AppState>) -> Result<BridgesStatus, String> {
-    accept_shared_bridge_bundle(&app, "eos", "eos_bridge_in", |data_root, extract_dir| {
-        let eos_dir = data_root.join("bridges").join("eos");
-        let _ = eos_bridge::install_eos_from_extracted(extract_dir, &eos_dir)?;
-        Ok(())
+async fn accept_shared_bepinex_loader(app: State<'_, AppState>) -> Result<BridgesStatus, String> {
+    let daemon = Arc::clone(&app.daemon);
+    tauri::async_runtime::spawn_blocking(move || {
+        accept_shared_bridge_bundle(
+            &daemon,
+            "bepinex",
+            "bepinex_in",
+            |data_root, extract_dir| {
+                let _ = mod_loader::install_bepinex_from_extracted(data_root, extract_dir)?;
+                Ok(())
+            },
+        )
     })
-}
-
-#[tauri::command]
-fn accept_shared_bepinex_loader(app: State<'_, AppState>) -> Result<BridgesStatus, String> {
-    accept_shared_bridge_bundle(&app, "bepinex", "bepinex_in", |data_root, extract_dir| {
-        let _ = mod_loader::install_bepinex_from_extracted(data_root, extract_dir)?;
-        Ok(())
-    })
+    .await
+    .map_err(|e| format!("Ошибка фонового принятия BepInEx: {e}"))?
 }
 
 #[tauri::command]
@@ -965,8 +1082,9 @@ fn decode_invite_code(code: String) -> Result<invite::InvitePayload, String> {
     invite::decode_invite_code(&code)
 }
 
-fn build_save_status_for_game(
-    app: &AppState,
+fn build_save_status_for_game_parts(
+    daemon: &DaemonClient,
+    settings_lock: &Mutex<settings::UiSettings>,
     game_id: &str,
 ) -> Result<
     (
@@ -976,15 +1094,14 @@ fn build_save_status_for_game(
     ),
     String,
 > {
-    let state = expect_state(app.daemon.send_command(IpcCommand::GetState)?)?;
+    let state = expect_state(daemon.send_command(IpcCommand::GetState)?)?;
     let game = state
         .games
         .into_iter()
         .find(|g| g.id == game_id)
         .ok_or_else(|| "Выбранная игра не найдена".to_string())?;
 
-    let custom_dir = app
-        .settings_lock
+    let custom_dir = settings_lock
         .lock()
         .ok()
         .and_then(|s| s.custom_save_dirs.get(game_id).cloned());
@@ -1010,6 +1127,20 @@ fn build_save_status_for_game(
     Ok((game, detected, resp))
 }
 
+fn build_save_status_for_game(
+    app: &AppState,
+    game_id: &str,
+) -> Result<
+    (
+        GameProfile,
+        Option<PathBuf>,
+        save_manager::SaveStatusResponse,
+    ),
+    String,
+> {
+    build_save_status_for_game_parts(&app.daemon, &app.settings_lock, game_id)
+}
+
 #[tauri::command]
 fn get_save_status(
     app: State<'_, AppState>,
@@ -1020,47 +1151,53 @@ fn get_save_status(
 }
 
 #[tauri::command]
-fn pick_save_folder(
+async fn pick_save_folder(
     app: State<'_, AppState>,
     game_id: String,
 ) -> Result<Option<save_manager::SaveStatusResponse>, String> {
     #[cfg(windows)]
     {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        let (game, _, _) = build_save_status_for_game(&app, &game_id)?;
-        let ps = network::powershell_path();
-        let script = "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; Add-Type -AssemblyName System.Windows.Forms; $d = New-Object System.Windows.Forms.FolderBrowserDialog; $d.Description = 'Выберите папку сохранений игры (вне папки самой игры)'; $d.UseDescriptionForTitle = $true; if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { Write-Output $d.SelectedPath }";
-        let out = Command::new(ps)
-            .args(["-NoProfile", "-STA", "-Command", script])
-            .creation_flags(CREATE_NO_WINDOW)
-            .output()
-            .map_err(|e| format!("Ошибка диалога выбора папки: {e}"))?;
-        if !out.status.success() {
-            return Ok(None);
-        }
-        let path = String::from_utf8_lossy(&out.stdout).trim().to_string();
-        if path.is_empty() {
-            return Ok(None);
-        }
-        save_manager::validate_save_dir_safe(
-            Path::new(&path),
-            Path::new(&game.inspection.game_dir),
-        )?;
-        let updated_settings = {
-            let mut guard = app
-                .settings_lock
-                .lock()
-                .map_err(|_| "Блокировка настроек".to_string())?;
-            guard.custom_save_dirs.insert(game_id.clone(), path);
-            guard.clone()
-        };
-        let saved = settings::save_ui_settings(&local_data_root(), updated_settings)?;
-        if let Ok(mut guard) = app.settings_lock.lock() {
-            *guard = saved;
-        }
-        let (_, _, resp) = build_save_status_for_game(&app, &game_id)?;
-        Ok(Some(resp))
+        let daemon = Arc::clone(&app.daemon);
+        let settings_lock = Arc::clone(&app.settings_lock);
+        tauri::async_runtime::spawn_blocking(move || {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            let (game, _, _) = build_save_status_for_game_parts(&daemon, &settings_lock, &game_id)?;
+            let ps = network::powershell_path();
+            let script = "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; Add-Type -AssemblyName System.Windows.Forms; $d = New-Object System.Windows.Forms.FolderBrowserDialog; $d.Description = 'Выберите папку сохранений игры (вне папки самой игры)'; $d.UseDescriptionForTitle = $true; if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { Write-Output $d.SelectedPath }";
+            let out = Command::new(ps)
+                .args(["-NoProfile", "-STA", "-Command", script])
+                .creation_flags(CREATE_NO_WINDOW)
+                .output()
+                .map_err(|e| format!("Ошибка диалога выбора папки: {e}"))?;
+            if !out.status.success() {
+                return Ok(None);
+            }
+            let path = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if path.is_empty() {
+                return Ok(None);
+            }
+            save_manager::validate_save_dir_safe(
+                Path::new(&path),
+                Path::new(&game.inspection.game_dir),
+            )?;
+            let updated_settings = {
+                let mut guard = settings_lock
+                    .lock()
+                    .map_err(|_| "Блокировка настроек".to_string())?;
+                guard.custom_save_dirs.insert(game_id.clone(), path);
+                guard.clone()
+            };
+            let saved = settings::save_ui_settings(&local_data_root(), updated_settings)?;
+            if let Ok(mut guard) = settings_lock.lock() {
+                *guard = saved;
+            }
+            let (_, _, resp) =
+                build_save_status_for_game_parts(&daemon, &settings_lock, &game_id)?;
+            Ok(Some(resp))
+        })
+        .await
+        .map_err(|e| format!("Ошибка фонового выбора папки сохранений: {e}"))?
     }
     #[cfg(not(windows))]
     {
@@ -1126,79 +1263,109 @@ struct ShareWorldSaveResponse {
 }
 
 #[tauri::command]
-fn share_world_save(
+async fn share_world_save(
     app: State<'_, AppState>,
     game_id: String,
 ) -> Result<ShareWorldSaveResponse, String> {
-    let (game, detected, _) = build_save_status_for_game(&app, &game_id)?;
-    let root = local_data_root();
-    let snap = if let Some(save_dir) = detected {
-        save_manager::create_save_snapshot(
-            &root,
-            &game_id,
-            &save_dir,
-            Path::new(&game.inspection.game_dir),
-            "Перед передачей другу",
-        )?
-    } else {
-        save_manager::list_save_snapshots(&root, &game_id)
-            .into_iter()
-            .next()
-            .ok_or_else(|| {
-                "Папка сохранений не найдена и нет готовых бэкапов — укажите «Папка…».".to_string()
-            })?
-    };
+    let daemon = Arc::clone(&app.daemon);
+    let settings_lock = Arc::clone(&app.settings_lock);
+    tauri::async_runtime::spawn_blocking(move || {
+        let (game, detected, _) =
+            build_save_status_for_game_parts(&daemon, &settings_lock, &game_id)?;
+        let root = local_data_root();
+        let snap = if let Some(save_dir) = detected {
+            save_manager::create_save_snapshot(
+                &root,
+                &game_id,
+                &save_dir,
+                Path::new(&game.inspection.game_dir),
+                "Перед передачей другу",
+            )?
+        } else {
+            save_manager::list_save_snapshots(&root, &game_id)
+                .into_iter()
+                .next()
+                .ok_or_else(|| {
+                    "Папка сохранений не найдена и нет готовых бэкапов — укажите «Папка…»."
+                        .to_string()
+                })?
+        };
 
-    let snap_root = save_manager::snapshots_game_root(&root, &game_id);
-    let snap_files = snap_root.join(&snap.id).join("files");
-    let outgoing_bundle = snap_root.join("outgoing_world.lmsave");
-    let bundle_size = save_manager::pack_snapshot_to_bundle(&snap_files, &outgoing_bundle)?;
+        let snap_root = save_manager::snapshots_game_root(&root, &game_id);
+        let snap_files = snap_root.join(&snap.id).join("files");
+        let outgoing_bundle = snap_root.join("outgoing_world.lmsave");
+        let bundle_size = save_manager::pack_snapshot_to_bundle(&snap_files, &outgoing_bundle)?;
 
-    let current_state = expect_state(app.daemon.send_command(IpcCommand::GetState)?)?;
-    if current_state.session.status == "hosting" {
-        let payload = app.daemon.send_command(IpcCommand::PublishSharedSave {
-            bundle_path: outgoing_bundle.to_string_lossy().to_string(),
-            created_at_display: snap.created_at_display,
-        })?;
-        let updated = expect_state(payload)?;
-        return Ok(ShareWorldSaveResponse {
-            mode: "p2p".to_string(),
+        let current_state = expect_state(daemon.send_command(IpcCommand::GetState)?)?;
+        if current_state.session.status == "hosting" {
+            if current_state.session.game_id.as_deref() != Some(game_id.as_str()) {
+                return Err(
+                    "Активная комната принадлежит другой игре — откройте её или закройте перед передачей мира."
+                        .to_string(),
+                );
+            }
+            let payload = daemon.send_command(IpcCommand::PublishSharedSave {
+                bundle_path: outgoing_bundle.to_string_lossy().to_string(),
+                created_at_display: snap.created_at_display,
+            })?;
+            let updated = expect_state(payload)?;
+            return Ok(ShareWorldSaveResponse {
+                mode: "p2p".to_string(),
+                bundle_size,
+                snapshots_root: snap_root.to_string_lossy().to_string(),
+                state: Some(updated),
+            });
+        }
+
+        open_folder_in_explorer(snap_root.to_string_lossy().to_string())?;
+        Ok(ShareWorldSaveResponse {
+            mode: "folder".to_string(),
             bundle_size,
             snapshots_root: snap_root.to_string_lossy().to_string(),
-            state: Some(updated),
-        });
-    }
-
-    open_folder_in_explorer(snap_root.to_string_lossy().to_string())?;
-    Ok(ShareWorldSaveResponse {
-        mode: "folder".to_string(),
-        bundle_size,
-        snapshots_root: snap_root.to_string_lossy().to_string(),
-        state: None,
+            state: None,
+        })
     })
+    .await
+    .map_err(|e| format!("Ошибка фоновой упаковки сохранения: {e}"))?
 }
 
 #[tauri::command]
-fn accept_shared_save(app: State<'_, AppState>, game_id: String) -> Result<usize, String> {
-    let (game, detected, _) = build_save_status_for_game(&app, &game_id)?;
-    let target_dir = detected.ok_or_else(|| {
-        "Папка сохранений игры не определена — нажмите «Папка…» или один раз запустите игру."
-            .to_string()
-    })?;
+async fn accept_shared_save(app: State<'_, AppState>, game_id: String) -> Result<usize, String> {
+    let daemon = Arc::clone(&app.daemon);
+    let settings_lock = Arc::clone(&app.settings_lock);
+    tauri::async_runtime::spawn_blocking(move || {
+        let current_state = expect_state(daemon.send_command(IpcCommand::GetState)?)?;
+        if current_state.session.status != "joined"
+            || current_state.session.game_id.as_deref() != Some(game_id.as_str())
+        {
+            return Err(
+                "Принятие мира доступно только в активной комнате для этой же игры.".to_string(),
+            );
+        }
 
-    let payload = app.daemon.send_command(IpcCommand::DownloadSharedSave)?;
-    let bundle_path = match payload {
-        Some(IpcPayload::PathValue { path }) => PathBuf::from(path),
-        _ => return Err("Демон не вернул путь к скачанному сохранению".to_string()),
-    };
+        let (game, detected, _) =
+            build_save_status_for_game_parts(&daemon, &settings_lock, &game_id)?;
+        let target_dir = detected.ok_or_else(|| {
+            "Папка сохранений игры не определена — нажмите «Папка…» или один раз запустите игру."
+                .to_string()
+        })?;
 
-    save_manager::unpack_bundle_to_save_dir(
-        &bundle_path,
-        &target_dir,
-        Path::new(&game.inspection.game_dir),
-        &local_data_root(),
-        &game_id,
-    )
+        let payload = daemon.send_command(IpcCommand::DownloadSharedSave)?;
+        let bundle_path = match payload {
+            Some(IpcPayload::PathValue { path }) => PathBuf::from(path),
+            _ => return Err("Демон не вернул путь к скачанному сохранению".to_string()),
+        };
+
+        save_manager::unpack_bundle_to_save_dir(
+            &bundle_path,
+            &target_dir,
+            Path::new(&game.inspection.game_dir),
+            &local_data_root(),
+            &game_id,
+        )
+    })
+    .await
+    .map_err(|e| format!("Ошибка фонового принятия сохранения: {e}"))?
 }
 
 #[tauri::command]
@@ -1321,9 +1488,23 @@ fn sanitize_log_snippet(raw: &str, max_lines: usize) -> String {
     let start = lines.len().saturating_sub(max_lines);
     let mut joined = lines[start..].join("\n");
     if joined.len() > 2000 {
-        joined.truncate(2000);
+        let mut end = 2000;
+        while !joined.is_char_boundary(end) {
+            end -= 1;
+        }
+        joined.truncate(end);
     }
     joined
+}
+
+fn is_single_normal_segment(raw: &str) -> bool {
+    !raw.is_empty()
+        && raw != "."
+        && raw != ".."
+        && !raw.contains('/')
+        && !raw.contains('\\')
+        && !raw.contains(':')
+        && !raw.chars().any(char::is_control)
 }
 
 fn find_unity_player_log(game_dir: &Path) -> Option<PathBuf> {
@@ -1344,6 +1525,9 @@ fn find_unity_player_log(game_dir: &Path) -> Option<PathBuf> {
         if let Ok(content) = std::fs::read_to_string(&app_info) {
             let mut lines = content.lines().map(str::trim).filter(|s| !s.is_empty());
             if let (Some(company), Some(product)) = (lines.next(), lines.next()) {
+                if !is_single_normal_segment(company) || !is_single_normal_segment(product) {
+                    continue;
+                }
                 if let Ok(profile) = std::env::var("USERPROFILE") {
                     let candidate = Path::new(&profile)
                         .join("AppData")
@@ -1476,10 +1660,14 @@ async fn run_network_diagnostics(
     let mut checks = Vec::new();
 
     // 1. Daemon IPC
-    let snapshot_res = app
-        .daemon
-        .send_command(IpcCommand::GetState)
-        .and_then(expect_state);
+    let daemon = Arc::clone(&app.daemon);
+    let snapshot_res = tauri::async_runtime::spawn_blocking(move || {
+        daemon
+            .send_command(IpcCommand::GetState)
+            .and_then(expect_state)
+    })
+    .await
+    .map_err(|e| format!("Ошибка проверки демона: {e}"))?;
     let bind_ip_copy = match &snapshot_res {
         Ok(snap) => {
             checks.push(DiagnosticCheck {
@@ -1502,7 +1690,9 @@ async fn run_network_diagnostics(
     };
 
     // 2. Adapters
-    let adapters = list_network_adapters();
+    let adapters = tauri::async_runtime::spawn_blocking(list_network_adapters)
+        .await
+        .map_err(|e| format!("Ошибка опроса сетевых адаптеров: {e}"))?;
     checks.push(DiagnosticCheck {
         id: "adapter".to_string(),
         title: "Сетевой интерфейс".to_string(),
@@ -1598,7 +1788,10 @@ async fn run_network_diagnostics(
             detail: "porthole.exe не найден (LAN работает без него)".to_string(),
         }
     } else {
-        let res = app.porthole.run_selftest();
+        let porthole = Arc::clone(&app.porthole);
+        let res = tauri::async_runtime::spawn_blocking(move || porthole.run_selftest())
+            .await
+            .map_err(|e| format!("Ошибка selftest Porthole: {e}"))?;
         match res {
             Ok(msg) => DiagnosticCheck {
                 id: "porthole".to_string(),
@@ -1677,7 +1870,7 @@ async fn run_network_diagnostics(
 
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
-fn launch_game(
+async fn launch_game(
     app_handle: tauri::AppHandle,
     app: State<'_, AppState>,
     game_id: String,
@@ -1688,399 +1881,485 @@ fn launch_game(
     enable_offline_cloud_patch: Option<bool>,
     mod_profile: Option<String>,
 ) -> Result<(), String> {
-    let state = expect_state(app.daemon.send_command(IpcCommand::GetState)?)?;
-    let game = state
-        .games
-        .iter()
-        .find(|g| g.id == game_id)
-        .ok_or_else(|| "Выбранная игра не найдена".to_string())?;
+    let instance_id = app.instance_id;
+    let daemon = Arc::clone(&app.daemon);
+    let porthole = Arc::clone(&app.porthole);
+    let settings_lock = Arc::clone(&app.settings_lock);
+    let cloud_save_server = Arc::clone(&app.cloud_save_server);
+    let photon_server = Arc::clone(&app.photon_server);
 
-    let mode = launch_mode.unwrap_or_else(|| {
-        if use_bridge.unwrap_or(false) {
-            "bridge".to_string()
-        } else {
-            "direct".to_string()
-        }
-    });
-
-    if mode == "steam" {
-        let app_id = game.inspection.steam_app_id.as_deref().ok_or_else(|| {
-            "У этой игры не определён Steam AppID для запуска через steam://".to_string()
-        })?;
-        if app_id.is_empty() || !app_id.chars().all(|c| c.is_ascii_digit()) {
-            return Err("Некорректный Steam AppID".to_string());
-        }
-        #[cfg(windows)]
-        {
-            let explorer = std::env::var("SystemRoot")
-                .map(|r| format!(r"{r}\explorer.exe"))
-                .unwrap_or_else(|_| r"C:\Windows\explorer.exe".to_string());
-            Command::new(explorer)
-                .arg(format!("steam://rungameid/{app_id}"))
-                .spawn()
-                .map_err(|e| format!("Не удалось запустить игру через Steam: {e}"))?;
-            return Ok(());
-        }
-        #[cfg(not(windows))]
-        {
-            return Err("Запуск через steam:// поддерживается только на Windows".to_string());
-        }
-    }
-
-    let exe_path = Path::new(&game.inspection.executable_path);
-    if !exe_path.is_file() {
-        return Err(format!(
-            "Исполняемый файл не найден: {}",
-            exe_path.display()
-        ));
-    }
-
-    let profile_tag = match mod_profile.as_deref() {
-        Some("vanilla") => "vanilla",
-        _ => "coop",
-    };
-
-    // Automatic non-fatal pre-launch local save snapshot
-    let custom_save_dir = app
-        .settings_lock
-        .lock()
-        .ok()
-        .and_then(|s| s.custom_save_dirs.get(&game.id).cloned());
-    if let Some(save_dir) = save_manager::resolve_game_save_dir(
-        &game.inspection.game_name,
-        &game.inspection.engine,
-        Path::new(&game.inspection.game_dir),
-        custom_save_dir.as_deref(),
-    ) {
-        let _ = save_manager::auto_backup_before_launch(
-            &local_data_root(),
-            &game.id,
-            &save_dir,
-            Path::new(&game.inspection.game_dir),
-        );
-    }
-
-    let mut extra_env = vec![
-        (
-            "LOCALMULTI_IPC_PORT".to_string(),
-            app.daemon.ipc_port().to_string(),
-        ),
-        ("LOCALMULTI_ROLE".to_string(), state.session.status.clone()),
-        (
-            "LOCALMULTI_PEER_NAME".to_string(),
-            state.player_name.clone(),
-        ),
-        (
-            "LOCALMULTI_MOD_PROFILE".to_string(),
-            profile_tag.to_string(),
-        ),
-    ];
-    if let Some(room_id) = &state.session.room_id {
-        extra_env.push(("LOCALMULTI_ROOM_ID".to_string(), room_id.clone()));
-    }
-    if let Some(app_id) = &game.inspection.steam_app_id {
-        extra_env.push(("SteamAppId".to_string(), app_id.clone()));
-    }
-
-    if mode == "bridge" {
-        if game.inspection.has_anti_cheat {
-            return Err(
-                "Обнаружен системный античит — запуск с LAN-мостом в память заблокирован"
-                    .to_string(),
-            );
-        }
-        let bridge_dll = find_bridge_dll()
-            .ok_or_else(|| "Не найден localmulti_bridge.dll рядом с лаунчером".to_string())?;
-
-        let bridges = compute_bridges_status();
-        let porthole_status = app.porthole.status();
-        let peer_addrs: Vec<String> = state.session.peers.iter().map(|p| p.addr.clone()).collect();
-
-        let has_cloud_save = game
-            .inspection
-            .networking_stack
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = expect_state(daemon.send_command(IpcCommand::GetState)?)?;
+        let game = state
+            .games
             .iter()
-            .any(|s| s.eq_ignore_ascii_case("Unity.Services.CloudSave"));
+            .find(|g| g.id == game_id)
+            .ok_or_else(|| "Выбранная игра не найдена".to_string())?;
 
-        let cloud_save_url = if enable_offline_cloud_patch.unwrap_or(true) && has_cloud_save {
-            if let Ok(mut guard) = app.cloud_save_server.lock() {
-                if guard.is_none() {
-                    if let Ok(srv) =
-                        cloud_save_server::LocalCloudSaveServer::start(local_data_root())
-                    {
-                        *guard = Some(srv);
-                    }
-                }
-                guard.as_ref().map(|srv| srv.base_url_for_game(&game.id))
+        let mode = launch_mode.unwrap_or_else(|| {
+            if use_bridge.unwrap_or(false) {
+                "bridge".to_string()
             } else {
-                None
+                "direct".to_string()
             }
-        } else {
-            None
-        };
+        });
 
-        let photon_server_host: Option<String> = if game_uses_photon(&state, &game.id) {
-            if state.session.status == "joined" {
-                if porthole_status.active_mode.as_deref() == Some("connect") {
-                    Some("127.0.0.1".to_string())
-                } else {
-                    let parsed = state
-                        .session
-                        .host_addr
-                        .as_deref()
-                        .and_then(|addr| {
-                            let host = addr.split(':').next().unwrap_or("").trim();
-                            (!host.is_empty() && host.is_ascii() && host.len() <= 16)
-                                .then(|| host.to_string())
-                        })
-                        .unwrap_or_else(|| "127.0.0.1".to_string());
-                    Some(parsed)
-                }
-            } else {
-                ensure_photon_server_for_game(&app, &state, &game.id);
-                Some("127.0.0.1".to_string())
+        if mode == "steam" {
+            let app_id = game.inspection.steam_app_id.as_deref().ok_or_else(|| {
+                "У этой игры не определён Steam AppID для запуска через steam://".to_string()
+            })?;
+            if app_id.is_empty() || !app_id.chars().all(|c| c.is_ascii_digit()) {
+                return Err("Некорректный Steam AppID".to_string());
             }
-        } else {
-            None
-        };
-
-        let offline_patches = if enable_offline_cloud_patch.unwrap_or(true) {
-            unity_patcher::prepare_offline_cloud_patches(
-                &local_data_root(),
-                &game.id,
-                Path::new(&game.inspection.game_dir),
-                cloud_save_url.as_deref(),
-                photon_server_host.as_deref(),
-            )?
-        } else if let Some(host) = photon_server_host.as_deref() {
-            unity_patcher::prepare_offline_cloud_patches(
-                &local_data_root(),
-                &game.id,
-                Path::new(&game.inspection.game_dir),
-                None,
-                Some(host),
-            )?
-        } else {
-            Vec::new()
-        };
-
-        let mod_lib_path = match app
-            .daemon
-            .send_command(IpcCommand::GetModLibraryDir {
-                game_id: game.id.clone(),
-            })
-            .ok()
-            .flatten()
-        {
-            Some(IpcPayload::PathValue { path }) => PathBuf::from(path),
-            _ => local_data_root().join("mods").join(&game.id),
-        };
-
-        let mod_rt = mod_loader::prepare_zero_overwrite_mods(
-            &local_data_root(),
-            &game.id,
-            Path::new(&game.inspection.game_dir),
-            &mod_lib_path,
-            profile_tag,
-        )?;
-
-        let mut all_redirects: Vec<(String, PathBuf)> = offline_patches
-            .iter()
-            .map(|(target_name, patched_path, _)| (target_name.clone(), patched_path.clone()))
-            .collect();
-        for (name, path) in mod_rt.file_redirects {
-            all_redirects.push((name, path));
+            #[cfg(windows)]
+            {
+                let explorer = std::env::var("SystemRoot")
+                    .map(|r| format!(r"{r}\explorer.exe"))
+                    .unwrap_or_else(|_| r"C:\Windows\explorer.exe".to_string());
+                Command::new(explorer)
+                    .arg(format!("steam://rungameid/{app_id}"))
+                    .spawn()
+                    .map_err(|e| format!("Не удалось запустить игру через Steam: {e}"))?;
+                return Ok(());
+            }
+            #[cfg(not(windows))]
+            {
+                return Err("Запуск через steam:// поддерживается только на Windows".to_string());
+            }
         }
 
-        if !all_redirects.is_empty() {
-            let joined: Vec<String> = all_redirects
-                .iter()
-                .map(|(target_name, patched_path)| {
-                    format!("{target_name}={}", patched_path.to_string_lossy())
-                })
-                .collect();
-            extra_env.push(("LOCALMULTI_FILE_REDIRECTS".to_string(), joined.join(";")));
-        }
-
-        if let Some(loader_dll) = mod_rt.loader_dll {
-            extra_env.push((
-                "LOCALMULTI_LOADER_DLL".to_string(),
-                loader_dll.to_string_lossy().to_string(),
+        let exe_path = Path::new(&game.inspection.executable_path);
+        if !exe_path.is_file() {
+            return Err(format!(
+                "Исполняемый файл не найден: {}",
+                exe_path.display()
             ));
         }
-        if !mod_rt.native_mods.is_empty() {
-            let joined: Vec<String> = mod_rt
-                .native_mods
-                .iter()
-                .map(|p| p.to_string_lossy().to_string())
-                .collect();
-            extra_env.push(("LOCALMULTI_NATIVE_MODS".to_string(), joined.join(";")));
-        }
-        for (k, v) in mod_rt.extra_env {
-            extra_env.push((k, v));
+
+        let profile_tag = match mod_profile.as_deref() {
+            Some("vanilla") => "vanilla",
+            _ => "coop",
+        };
+
+        // Automatic non-fatal pre-launch local save snapshot
+        let custom_save_dir = settings_lock
+            .lock()
+            .ok()
+            .and_then(|s| s.custom_save_dirs.get(&game.id).cloned());
+        if let Some(save_dir) = save_manager::resolve_game_save_dir(
+            &game.inspection.game_name,
+            &game.inspection.engine,
+            Path::new(&game.inspection.game_dir),
+            custom_save_dir.as_deref(),
+        ) {
+            let _ = save_manager::auto_backup_before_launch(
+                &local_data_root(),
+                &game.id,
+                &save_dir,
+                Path::new(&game.inspection.game_dir),
+            );
         }
 
-        let has_eos_stack = game
-            .inspection
-            .networking_stack
-            .iter()
-            .any(|s| s.eq_ignore_ascii_case("Epic Online Services"));
+        let mut extra_env = vec![
+            (
+                "LOCALMULTI_IPC_PORT".to_string(),
+                daemon.ipc_port().to_string(),
+            ),
+            ("LOCALMULTI_ROLE".to_string(), state.session.status.clone()),
+            (
+                "LOCALMULTI_PEER_NAME".to_string(),
+                state.player_name.clone(),
+            ),
+            (
+                "LOCALMULTI_MOD_PROFILE".to_string(),
+                profile_tag.to_string(),
+            ),
+        ];
+        if let Some(room_id) = &state.session.room_id {
+            extra_env.push(("LOCALMULTI_ROOM_ID".to_string(), room_id.clone()));
+        }
+        if let Some(app_id) = &game.inspection.steam_app_id {
+            extra_env.push(("SteamAppId".to_string(), app_id.clone()));
+        }
 
-        if !bridges.steam_bridge_present
-            && !(has_eos_stack && bridges.eos_bridge_present)
-            && offline_patches.is_empty()
-            && (game.inspection.steam_app_id.is_some() || has_eos_stack)
-        {
-            if has_eos_stack && !bridges.eos_bridge_present {
+        if mode == "bridge" {
+            if game.inspection.has_anti_cheat {
                 return Err(
-                    "EOS LAN-мост (EOSSDK-Win64-Shipping.dll) не установлен. Откройте «Диагностика и Мост» и импортируйте архив/DLL через «Импорт EOS»."
+                    "Обнаружен системный античит — запуск с LAN-мостом в память заблокирован"
                         .to_string(),
                 );
             }
-            return Err(
-                "Steam LAN-мост (steam_api64.dll) не установлен. Откройте «Диагностика и Мост» и нажмите «Установить Steam» или «Импорт Steam»."
-                    .to_string(),
+            let bridge_dll = find_bridge_dll()
+                .ok_or_else(|| "Не найден localmulti_bridge.dll рядом с лаунчером".to_string())?;
+
+            let bridges = compute_bridges_status();
+            let porthole_status = porthole.status();
+            let peer_addrs: Vec<String> = state.session.peers.iter().map(|p| p.addr.clone()).collect();
+
+            let has_cloud_save = game
+                .inspection
+                .networking_stack
+                .iter()
+                .any(|s| s.eq_ignore_ascii_case("Unity.Services.CloudSave"));
+
+            let cloud_save_url = if enable_offline_cloud_patch.unwrap_or(true) && has_cloud_save {
+                if let Ok(mut guard) = cloud_save_server.lock() {
+                    if guard.is_none() {
+                        if let Ok(srv) =
+                            cloud_save_server::LocalCloudSaveServer::start(local_data_root())
+                        {
+                            *guard = Some(srv);
+                        }
+                    }
+                    guard.as_ref().map(|srv| srv.base_url_for_game(&game.id))
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+
+            let photon_server_host: Option<String> = if game_uses_photon(&state, &game.id) {
+                if state.session.status == "joined" {
+                    if porthole_status.active_mode.as_deref() == Some("connect") {
+                        Some("127.0.0.1".to_string())
+                    } else {
+                        let parsed = state
+                            .session
+                            .host_addr
+                            .as_deref()
+                            .and_then(|addr| {
+                                let host = addr.split(':').next().unwrap_or("").trim();
+                                (!host.is_empty() && host.is_ascii() && host.len() <= 16)
+                                    .then(|| host.to_string())
+                            })
+                            .unwrap_or_else(|| "127.0.0.1".to_string());
+                        Some(parsed)
+                    }
+                } else {
+                    let mut guard = photon_server
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    if guard.is_none() {
+                        let cfg = localmulti_photon::PhotonServerConfig {
+                            lan_advertise_ip: Some(state.bind_ip.clone())
+                                .filter(|ip| ip != "0.0.0.0" && !ip.is_empty()),
+                            ..localmulti_photon::PhotonServerConfig::default()
+                        };
+                        let srv = localmulti_photon::LocalPhotonServer::start(cfg).map_err(|e| {
+                            format!(
+                                "Не удалось запустить локальный Photon UDP-сервер (порты 5058/5055/5056): {e}"
+                            )
+                        })?;
+                        *guard = Some(srv);
+                    }
+                    Some("127.0.0.1".to_string())
+                }
+            } else {
+                None
+            };
+
+            let offline_patches = if enable_offline_cloud_patch.unwrap_or(true) {
+                unity_patcher::prepare_offline_cloud_patches(
+                    &local_data_root(),
+                    &game.id,
+                    Path::new(&game.inspection.game_dir),
+                    cloud_save_url.as_deref(),
+                    photon_server_host.as_deref(),
+                )?
+            } else if let Some(host) = photon_server_host.as_deref() {
+                unity_patcher::prepare_offline_cloud_patches(
+                    &local_data_root(),
+                    &game.id,
+                    Path::new(&game.inspection.game_dir),
+                    None,
+                    Some(host),
+                )?
+            } else {
+                Vec::new()
+            };
+
+            let mod_lib_path = match daemon
+                .send_command(IpcCommand::GetModLibraryDir {
+                    game_id: game.id.clone(),
+                })
+                .ok()
+                .flatten()
+            {
+                Some(IpcPayload::PathValue { path }) => PathBuf::from(path),
+                _ => local_data_root().join("mods").join(&game.id),
+            };
+
+            let mod_rt = mod_loader::prepare_zero_overwrite_mods(
+                &local_data_root(),
+                &game.id,
+                Path::new(&game.inspection.game_dir),
+                &mod_lib_path,
+                profile_tag,
+            )?;
+
+            let mut all_redirects: Vec<(String, PathBuf)> = offline_patches
+                .iter()
+                .map(|(target_name, patched_path, _)| (target_name.clone(), patched_path.clone()))
+                .collect();
+            for (name, path) in mod_rt.file_redirects {
+                all_redirects.push((name, path));
+            }
+
+            if !all_redirects.is_empty() {
+                let joined: Vec<String> = all_redirects
+                    .iter()
+                    .map(|(target_name, patched_path)| {
+                        format!("{target_name}={}", patched_path.to_string_lossy())
+                    })
+                    .collect();
+                extra_env.push(("LOCALMULTI_FILE_REDIRECTS".to_string(), joined.join(";")));
+            }
+
+            if let Some(loader_dll) = mod_rt.loader_dll {
+                extra_env.push((
+                    "LOCALMULTI_LOADER_DLL".to_string(),
+                    loader_dll.to_string_lossy().to_string(),
+                ));
+            }
+            if !mod_rt.native_mods.is_empty() {
+                let joined: Vec<String> = mod_rt
+                    .native_mods
+                    .iter()
+                    .map(|p| p.to_string_lossy().to_string())
+                    .collect();
+                extra_env.push(("LOCALMULTI_NATIVE_MODS".to_string(), joined.join(";")));
+            }
+            for (k, v) in mod_rt.extra_env {
+                extra_env.push((k, v));
+            }
+
+            let has_eos_stack = game
+                .inspection
+                .networking_stack
+                .iter()
+                .any(|s| s.eq_ignore_ascii_case("Epic Online Services"));
+
+            if !bridges.steam_bridge_present
+                && !(has_eos_stack && bridges.eos_bridge_present)
+                && offline_patches.is_empty()
+                && (game.inspection.steam_app_id.is_some() || has_eos_stack)
+            {
+                if has_eos_stack && !bridges.eos_bridge_present {
+                    return Err(
+                        "EOS LAN-мост (EOSSDK-Win64-Shipping.dll) не установлен. Откройте «Диагностика и Мост» и импортируйте архив/DLL через «Импорт EOS»."
+                            .to_string(),
+                    );
+                }
+                return Err(
+                    "Steam LAN-мост (steam_api64.dll) не установлен. Откройте «Диагностика и Мост» и нажмите «Установить Steam» или «Импорт Steam»."
+                        .to_string(),
+                );
+            }
+
+            let mut broadcast_ipv4s = Vec::new();
+            if bridges.steam_bridge_present {
+                let params = steam_bridge::SteamBridgeLaunchParams {
+                    game_id: game.id.clone(),
+                    steam_app_id: game.inspection.steam_app_id.clone(),
+                    player_name: state.player_name.clone(),
+                    instance_id,
+                    session_role: state.session.status.clone(),
+                    host_addr: state.session.host_addr.clone(),
+                    peer_addrs: peer_addrs.clone(),
+                    extra_broadcast_addrs: state.broadcast_addrs.clone(),
+                    porthole_game_endpoint: porthole_status.game_endpoint.clone(),
+                    custom_game_port: game_port,
+                    overlay_enabled: enable_overlay.unwrap_or(true),
+                };
+                let prepared = steam_bridge::prepare_steam_bridge_runtime(
+                    &local_data_root(),
+                    Path::new(&bridges.steam_bridge_dir),
+                    &params,
+                )?;
+                extra_env.push((
+                    "LOCALMULTI_STEAM_BRIDGE_DLL".to_string(),
+                    prepared.steam_api64_path.to_string_lossy().to_string(),
+                ));
+                for ip in prepared.broadcast_ipv4s {
+                    if !broadcast_ipv4s.contains(&ip) {
+                        broadcast_ipv4s.push(ip);
+                    }
+                }
+            }
+
+            if bridges.eos_bridge_present {
+                let eos_params = eos_bridge::EosBridgeLaunchParams {
+                    game_id: game.id.clone(),
+                    player_name: state.player_name.clone(),
+                    instance_id,
+                    host_addr: state.session.host_addr.clone(),
+                    peer_addrs: peer_addrs.clone(),
+                    porthole_game_endpoint: porthole_status.game_endpoint.clone(),
+                    overlay_enabled: enable_overlay.unwrap_or(true),
+                };
+                let prepared_eos = eos_bridge::prepare_eos_bridge_runtime(
+                    &local_data_root(),
+                    Path::new(&bridges.eos_bridge_dir),
+                    &eos_params,
+                )?;
+                extra_env.push((
+                    "LOCALMULTI_EOS_BRIDGE_DLL".to_string(),
+                    prepared_eos.eos_dll_path.to_string_lossy().to_string(),
+                ));
+                for ip in prepared_eos.broadcast_ipv4s {
+                    if !broadcast_ipv4s.contains(&ip) {
+                        broadcast_ipv4s.push(ip);
+                    }
+                }
+            }
+
+            if broadcast_ipv4s.is_empty() {
+                broadcast_ipv4s = steam_bridge::collect_broadcast_lists(
+                    state.session.host_addr.as_deref(),
+                    &peer_addrs,
+                    &state.broadcast_addrs,
+                    porthole_status.game_endpoint.as_deref(),
+                )
+                .1;
+            }
+
+            if !broadcast_ipv4s.is_empty() {
+                extra_env.push((
+                    "LOCALMULTI_LAN_BROADCAST_TARGETS".to_string(),
+                    broadcast_ipv4s.join(","),
+                ));
+            }
+
+            if let Some(host_addr) = &state.session.host_addr {
+                if let Some((ip_part, _)) = host_addr.split_once(':') {
+                    if ip_part != "0.0.0.0" {
+                        extra_env.push(("LOCALMULTI_LAN_HOST_IP".to_string(), ip_part.to_string()));
+                    }
+                }
+            }
+
+            let log_path = local_data_root().join("bridge.log");
+            extra_env.push((
+                "LOCALMULTI_BRIDGE_LOG".to_string(),
+                log_path.to_string_lossy().to_string(),
+            ));
+
+            let launch_exe = if game.inspection.engine == "Unreal Engine" {
+                resolve_unreal_shipping_exe(Path::new(&game.inspection.game_dir), exe_path)
+            } else {
+                exe_path.to_path_buf()
+            };
+
+            let pid = injector::launch_game_with_bridge(
+                &launch_exe,
+                Path::new(&game.inspection.game_dir),
+                &bridge_dll,
+                &extra_env,
+            )?;
+            spawn_crash_guard_for_pid(
+                app_handle,
+                pid,
+                game.id.clone(),
+                game.inspection.game_name.clone(),
+                PathBuf::from(&game.inspection.game_dir),
+                Some(log_path),
             );
+            return Ok(());
         }
 
-        let mut broadcast_ipv4s = Vec::new();
-        if bridges.steam_bridge_present {
-            let params = steam_bridge::SteamBridgeLaunchParams {
-                game_id: game.id.clone(),
-                steam_app_id: game.inspection.steam_app_id.clone(),
-                player_name: state.player_name.clone(),
-                instance_id: app.instance_id,
-                session_role: state.session.status.clone(),
-                host_addr: state.session.host_addr.clone(),
-                peer_addrs: peer_addrs.clone(),
-                extra_broadcast_addrs: state.broadcast_addrs.clone(),
-                porthole_game_endpoint: porthole_status.game_endpoint.clone(),
-                custom_game_port: game_port,
-                overlay_enabled: enable_overlay.unwrap_or(true),
-            };
-            let prepared = steam_bridge::prepare_steam_bridge_runtime(
-                &local_data_root(),
-                Path::new(&bridges.steam_bridge_dir),
-                &params,
-            )?;
-            extra_env.push((
-                "LOCALMULTI_STEAM_BRIDGE_DLL".to_string(),
-                prepared.steam_api64_path.to_string_lossy().to_string(),
-            ));
-            for ip in prepared.broadcast_ipv4s {
-                if !broadcast_ipv4s.contains(&ip) {
-                    broadcast_ipv4s.push(ip);
-                }
-            }
+        let mut cmd = Command::new(exe_path);
+        cmd.current_dir(&game.inspection.game_dir);
+        for (k, v) in extra_env {
+            cmd.env(k, v);
         }
-
-        if bridges.eos_bridge_present {
-            let eos_params = eos_bridge::EosBridgeLaunchParams {
-                game_id: game.id.clone(),
-                player_name: state.player_name.clone(),
-                instance_id: app.instance_id,
-                host_addr: state.session.host_addr.clone(),
-                peer_addrs: peer_addrs.clone(),
-                porthole_game_endpoint: porthole_status.game_endpoint.clone(),
-                overlay_enabled: enable_overlay.unwrap_or(true),
-            };
-            let prepared_eos = eos_bridge::prepare_eos_bridge_runtime(
-                &local_data_root(),
-                Path::new(&bridges.eos_bridge_dir),
-                &eos_params,
-            )?;
-            extra_env.push((
-                "LOCALMULTI_EOS_BRIDGE_DLL".to_string(),
-                prepared_eos.eos_dll_path.to_string_lossy().to_string(),
-            ));
-            for ip in prepared_eos.broadcast_ipv4s {
-                if !broadcast_ipv4s.contains(&ip) {
-                    broadcast_ipv4s.push(ip);
-                }
-            }
-        }
-
-        if broadcast_ipv4s.is_empty() {
-            broadcast_ipv4s = steam_bridge::collect_broadcast_lists(
-                state.session.host_addr.as_deref(),
-                &peer_addrs,
-                &state.broadcast_addrs,
-                porthole_status.game_endpoint.as_deref(),
-            )
-            .1;
-        }
-
-        if !broadcast_ipv4s.is_empty() {
-            extra_env.push((
-                "LOCALMULTI_LAN_BROADCAST_TARGETS".to_string(),
-                broadcast_ipv4s.join(","),
-            ));
-        }
-
-        if let Some(host_addr) = &state.session.host_addr {
-            if let Some((ip_part, _)) = host_addr.split_once(':') {
-                if ip_part != "0.0.0.0" {
-                    extra_env.push(("LOCALMULTI_LAN_HOST_IP".to_string(), ip_part.to_string()));
-                }
-            }
-        }
-
-        let log_path = local_data_root().join("bridge.log");
-        extra_env.push((
-            "LOCALMULTI_BRIDGE_LOG".to_string(),
-            log_path.to_string_lossy().to_string(),
-        ));
-
-        let launch_exe = if game.inspection.engine == "Unreal Engine" {
-            resolve_unreal_shipping_exe(Path::new(&game.inspection.game_dir), exe_path)
-        } else {
-            exe_path.to_path_buf()
-        };
-
-        let pid = injector::launch_game_with_bridge(
-            &launch_exe,
-            Path::new(&game.inspection.game_dir),
-            &bridge_dll,
-            &extra_env,
-        )?;
-        spawn_crash_guard_for_pid(
+        let child = cmd
+            .spawn()
+            .map_err(|e| format!("Не удалось запустить игру: {e}"))?;
+        spawn_crash_guard_for_child(
             app_handle,
-            pid,
+            child,
             game.id.clone(),
             game.inspection.game_name.clone(),
             PathBuf::from(&game.inspection.game_dir),
-            Some(log_path),
         );
-        return Ok(());
-    }
-
-    let mut cmd = Command::new(exe_path);
-    cmd.current_dir(&game.inspection.game_dir);
-    for (k, v) in extra_env {
-        cmd.env(k, v);
-    }
-    let child = cmd
-        .spawn()
-        .map_err(|e| format!("Не удалось запустить игру: {e}"))?;
-    spawn_crash_guard_for_child(
-        app_handle,
-        child,
-        game.id.clone(),
-        game.inspection.game_name.clone(),
-        PathBuf::from(&game.inspection.game_dir),
-    );
-    Ok(())
+        Ok(())
+    })
+    .await
+    .map_err(|e| format!("Ошибка фонового запуска игры: {e}"))?
 }
+
+static NEXT_EXTRA_INSTANCE_ID: AtomicU32 = AtomicU32::new(2);
 
 #[tauri::command]
 fn spawn_second_instance() -> Result<(), String> {
+    let next_id = NEXT_EXTRA_INSTANCE_ID.fetch_add(1, Ordering::Relaxed);
     let exe = std::env::current_exe()
         .map_err(|e| format!("Не удалось определить путь к лаунчеру: {e}"))?;
     Command::new(exe)
-        .args(["--instance", "2"])
+        .args(["--instance", &next_id.to_string()])
         .spawn()
-        .map_err(|e| format!("Не удалось запустить второе окно: {e}"))?;
+        .map_err(|e| format!("Не удалось запустить дополнительное окно: {e}"))?;
     Ok(())
+}
+
+fn instance_lock_path() -> PathBuf {
+    local_data_root().join("instance1.lock")
+}
+
+fn make_instance_wake_token() -> String {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let pid = std::process::id() as u128;
+    let stack_hint = (&pid as *const u128 as usize) as u128;
+    format!(
+        "{:016x}{:016x}",
+        nanos ^ (pid << 17),
+        (nanos.rotate_left(29)) ^ stack_hint
+    )
+}
+
+fn try_wake_existing_primary_instance(lock_path: &Path) -> bool {
+    let Ok(raw) = std::fs::read_to_string(lock_path) else {
+        return false;
+    };
+    let mut lines = raw.lines();
+    let Some(port) = lines.next().and_then(|s| s.trim().parse::<u16>().ok()) else {
+        return false;
+    };
+    let Some(token) = lines.next().map(|s| s.trim().to_string()) else {
+        return false;
+    };
+    if token.is_empty() {
+        return false;
+    }
+
+    let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+    let Ok(mut stream) = TcpStream::connect_timeout(&addr, std::time::Duration::from_millis(300))
+    else {
+        return false;
+    };
+    let _ = stream.set_read_timeout(Some(std::time::Duration::from_millis(500)));
+    let _ = stream.set_write_timeout(Some(std::time::Duration::from_millis(500)));
+    if writeln!(stream, "WAKE {token}").is_err() || stream.flush().is_err() {
+        return false;
+    }
+    let mut reader = BufReader::new(stream);
+    let mut reply = String::new();
+    matches!(reader.read_line(&mut reply), Ok(n) if n > 0 && reply.trim() == "OK")
+}
+
+fn bind_primary_instance_wake_listener(lock_path: &Path) -> Option<(TcpListener, String)> {
+    let listener = TcpListener::bind("127.0.0.1:0").ok()?;
+    let port = listener.local_addr().ok()?.port();
+    let token = make_instance_wake_token();
+    if let Some(parent) = lock_path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let _ = std::fs::write(lock_path, format!("{port}\n{token}\n"));
+    Some((listener, token))
 }
 
 fn parse_instance_id() -> u32 {
@@ -2108,9 +2387,25 @@ fn show_main_window(app: &tauri::AppHandle) {
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let instance_id = parse_instance_id();
+    let primary_lock_path = if instance_id == 1 {
+        let lock_path = instance_lock_path();
+        if try_wake_existing_primary_instance(&lock_path) {
+            return;
+        }
+        let listener_pair = bind_primary_instance_wake_listener(&lock_path);
+        Some((lock_path, listener_pair))
+    } else {
+        None
+    };
+
     let initial_settings = settings::load_ui_settings(&local_data_root());
     let minimize_flag = Arc::new(AtomicBool::new(initial_settings.minimize_to_tray));
     let tray_flag = Arc::clone(&minimize_flag);
+
+    let wake_setup_pair = primary_lock_path.as_ref().and_then(|(_, pair)| {
+        pair.as_ref()
+            .and_then(|(l, t)| l.try_clone().ok().map(|lc| (lc, t.clone())))
+    });
 
     let app = tauri::Builder::default()
         .setup(move |app| {
@@ -2121,12 +2416,35 @@ pub fn run() {
             app.manage(AppState {
                 instance_id,
                 daemon,
-                porthole: PortholeManager::new(),
-                settings_lock: Mutex::new(initial_settings),
+                porthole: Arc::new(PortholeManager::new()),
+                settings_lock: Arc::new(Mutex::new(initial_settings)),
                 minimize_to_tray: tray_flag,
-                cloud_save_server: Mutex::new(None),
-                photon_server: Mutex::new(None),
+                cloud_save_server: Arc::new(Mutex::new(None)),
+                photon_server: Arc::new(Mutex::new(None)),
             });
+
+            if let Some((listener, expected_token)) = wake_setup_pair {
+                let handle = app.handle().clone();
+                std::thread::spawn(move || {
+                    for stream in listener.incoming().flatten() {
+                        let _ =
+                            stream.set_read_timeout(Some(std::time::Duration::from_millis(500)));
+                        let Ok(mut write_stream) = stream.try_clone() else {
+                            continue;
+                        };
+                        let mut reader = BufReader::new(stream);
+                        let mut line = String::new();
+                        if reader.read_line(&mut line).is_ok() {
+                            let expected = format!("WAKE {expected_token}");
+                            if line.trim() == expected {
+                                let _ = writeln!(write_stream, "OK");
+                                let _ = write_stream.flush();
+                                show_main_window(&handle);
+                            }
+                        }
+                    }
+                });
+            }
 
             if instance_id == 1 {
                 let show_item =
@@ -2234,7 +2552,7 @@ pub fn run() {
         .build(tauri::generate_context!())
         .expect("Ошибка запуска Tauri-приложения LocalMulti");
 
-    app.run(|app_handle, event| {
+    app.run(move |app_handle, event| {
         if let RunEvent::Exit = event {
             if let Some(state) = app_handle.try_state::<AppState>() {
                 if let Ok(mut guard) = state.cloud_save_server.lock() {
@@ -2245,6 +2563,9 @@ pub fn run() {
                 stop_photon_server(&state);
                 state.porthole.stop();
                 state.daemon.shutdown();
+            }
+            if let Some((ref lock_path, _)) = primary_lock_path {
+                let _ = std::fs::remove_file(lock_path);
             }
         }
     });
@@ -2261,5 +2582,13 @@ mod tests {
         assert_eq!(parse_semver_triplet("V1.2.10"), Some((1, 2, 10)));
         assert!(parse_semver_triplet("v0.4.0").unwrap() > parse_semver_triplet("0.3.2").unwrap());
         assert_eq!(parse_semver_triplet("invalid"), None);
+    }
+
+    #[test]
+    fn sanitizes_cyrillic_log_snippet_on_utf8_boundaries() {
+        let long_cyrillic = "А".repeat(1500);
+        let snip = sanitize_log_snippet(&format!("line1\n{long_cyrillic}\nline3"), 10);
+        assert!(std::str::from_utf8(snip.as_bytes()).is_ok());
+        assert!(snip.chars().count() <= 1405);
     }
 }

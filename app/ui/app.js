@@ -64,6 +64,25 @@
   let modLibraryDir = "";
   let currentInviteCode = "";
   let currentSaveStatus = null;
+  let lastInvitePayloadKey = "";
+  let inviteEncodeSeq = 0;
+  let isJoiningCode = false;
+  let isLaunchingGame = false;
+  let isSyncingMods = false;
+  let isLeavingRoom = false;
+  let lastLaunchModeGameId = null;
+  let lastShownSessionError = "";
+  let prevSessionStatus = null;
+
+  function clampInt(raw, min, max, fallback) {
+    const n = Number.parseInt(String(raw ?? ""), 10);
+    if (!Number.isInteger(n)) return fallback;
+    return Math.max(min, Math.min(max, n));
+  }
+
+  function clampPort(raw, fallback) {
+    return clampInt(raw, 1024, 65535, fallback);
+  }
 
   const artworkCache = new Map();
 
@@ -542,10 +561,12 @@
   }
 
   let lastCrashReport = null;
+  let crashGuardSaveStatus = null;
 
   function showCrashGuard(report) {
     if (!report || !el.crashGuardBanner) return;
     lastCrashReport = report;
+    crashGuardSaveStatus = null;
     el.crashGuardTitle.textContent = `Crash Guard: «${report.gameName || "Игра"}» завершилась через ${report.elapsedSecs ?? 0} с`;
     el.crashGuardSummary.textContent = report.summary || "";
     const logText = (report.logTail || "").trim();
@@ -554,14 +575,37 @@
       el.crashGuardDetails.classList.toggle("hidden", !logText);
     }
     if (el.crashRestoreSaveBtn) {
-      const hasSnap = Boolean(currentSaveStatus && (currentSaveStatus.snapshots || []).length > 0);
+      const hasSnap = Boolean(
+        report.gameId &&
+          report.gameId === selectedGameId &&
+          currentSaveStatus &&
+          (currentSaveStatus.snapshots || []).length > 0
+      );
+      if (hasSnap) {
+        crashGuardSaveStatus = currentSaveStatus;
+      }
       el.crashRestoreSaveBtn.classList.toggle("hidden", !hasSnap);
     }
     el.crashGuardBanner.classList.remove("hidden");
+
+    if (report.gameId) {
+      const targetId = report.gameId;
+      invoke("get_save_status", { gameId: targetId })
+        .then((status) => {
+          if (lastCrashReport?.gameId !== targetId) return;
+          crashGuardSaveStatus = status || null;
+          if (el.crashRestoreSaveBtn) {
+            const hasSnap = Boolean(status && (status.snapshots || []).length > 0);
+            el.crashRestoreSaveBtn.classList.toggle("hidden", !hasSnap);
+          }
+        })
+        .catch(() => {});
+    }
   }
 
   function hideCrashGuard() {
     lastCrashReport = null;
+    crashGuardSaveStatus = null;
     if (el.crashGuardBanner) {
       el.crashGuardBanner.classList.add("hidden");
     }
@@ -869,8 +913,15 @@
 
   async function refreshCurrentInviteCode(game) {
     const session = state?.session;
-    if (!game || !session || (session.status !== "hosting" && session.status !== "joined")) {
+    const matchesGame = !session?.gameId || session.gameId === game?.id;
+    if (
+      !game ||
+      !session ||
+      !matchesGame ||
+      (session.status !== "hosting" && session.status !== "joined")
+    ) {
       currentInviteCode = "";
+      lastInvitePayloadKey = "";
       if (el.sgInviteCodeText) {
         el.sgInviteCodeText.textContent = "—";
         el.sgInviteCodeText.title = "";
@@ -883,29 +934,56 @@
     const pCode = portholeStatus?.shareCode || null;
     if (!pCode && !directAddr) {
       currentInviteCode = "";
+      lastInvitePayloadKey = "";
       return;
     }
+    const payload = {
+      v: 1,
+      appId: insp.steamAppId || null,
+      gameName: insp.gameName,
+      roomName: session.roomName || "Комната",
+      portholeCode: pCode,
+      directAddr,
+      launchMode: compat.mode,
+      manifestHash: insp.modManifest?.manifestHash || null,
+    };
+    const payloadKey = JSON.stringify({
+      status: session.status,
+      gameId: game.id,
+      payload,
+    });
+    if (payloadKey === lastInvitePayloadKey && currentInviteCode) {
+      if (el.sgInviteCodeText) {
+        el.sgInviteCodeText.textContent = currentInviteCode;
+        el.sgInviteCodeText.title = currentInviteCode;
+      }
+      return;
+    }
+    const seq = ++inviteEncodeSeq;
     try {
-      const code = await invoke("encode_invite_code", {
-        payload: {
-          v: 1,
-          appId: insp.steamAppId || null,
-          gameName: insp.gameName,
-          roomName: session.roomName || "Комната",
-          portholeCode: pCode,
-          directAddr,
-          launchMode: compat.mode,
-          manifestHash: insp.modManifest?.manifestHash || null,
-        },
-      });
+      const code = await invoke("encode_invite_code", { payload });
+      if (seq !== inviteEncodeSeq) return;
+      const latestSession = state?.session;
+      if (
+        !latestSession ||
+        (latestSession.gameId && latestSession.gameId !== game.id) ||
+        (latestSession.status !== "hosting" && latestSession.status !== "joined")
+      ) {
+        return;
+      }
+      lastInvitePayloadKey = payloadKey;
       currentInviteCode = code;
       if (el.sgInviteCodeText) {
         el.sgInviteCodeText.textContent = code;
         el.sgInviteCodeText.title = code;
       }
-      await persistLastSession(game, session, code, pCode, directAddr);
+      if (latestSession.status === "joined") {
+        await persistLastSession(game, latestSession, code, pCode, directAddr);
+      }
     } catch {
+      if (seq !== inviteEncodeSeq) return;
       currentInviteCode = pCode || directAddr || "";
+      lastInvitePayloadKey = "";
       if (el.sgInviteCodeText) {
         el.sgInviteCodeText.textContent = currentInviteCode || "—";
         el.sgInviteCodeText.title = currentInviteCode || "";
@@ -914,6 +992,7 @@
   }
 
   async function persistLastSession(game, session, inviteCode, portholeCode, directAddr) {
+    if (!session || session.status !== "joined") return;
     const next = {
       gameId: game.id,
       gameName: game.inspection.gameName,
@@ -921,7 +1000,7 @@
       inviteCode: inviteCode || portholeCode || directAddr || "",
       portholeCode: portholeCode || null,
       directAddr: directAddr || null,
-      role: session.status === "hosting" ? "hosting" : "joined",
+      role: "joined",
     };
     const prev = uiSettings.lastSession;
     if (
@@ -956,12 +1035,23 @@
     return null;
   }
 
+  async function stopPortholeBestEffort() {
+    if (!portholeStatus?.activeMode) return;
+    try {
+      portholeStatus = await invoke("porthole_stop");
+    } catch {}
+  }
+
   async function joinByUniversalCode(rawInput, fallbackGameId) {
     const code = (rawInput || "").trim();
     if (!code) {
       showError("Вставьте код приглашения LM-… или SHARE_CODE из Porthole.");
       return;
     }
+    if (isJoiningCode) return;
+    isJoiningCode = true;
+    if (el.quickInviteJoinBtn) el.quickInviteJoinBtn.disabled = true;
+    if (el.portholeJoinBtn) el.portholeJoinBtn.disabled = true;
     showError("");
     showInfo("");
 
@@ -974,8 +1064,7 @@
             `Игра «${payload.gameName}» не найдена в библиотеке — сначала добавьте её или нажмите «Найти из магазинов».`
           );
         }
-        selectedGameId = matchedGame.id;
-        setView("game");
+        await openGamePage(matchedGame.id);
 
         if (payload.portholeCode) {
           try {
@@ -990,6 +1079,7 @@
               gameId: matchedGame.id,
             });
           } catch (portholeErr) {
+            await stopPortholeBestEffort();
             if (payload.directAddr) {
               appendLog(`Туннель Porthole недоступен (${portholeErr}) — пробую прямой адрес ${payload.directAddr}`);
               showInfo("Туннель Porthole недоступен, пробую прямое подключение по LAN / Radmin VPN…");
@@ -1030,20 +1120,29 @@
           "Для обычного кода Porthole сначала откройте нужную игру, либо попросите у хоста полный код LM-…"
         );
       }
-      portholeStatus = await invoke("porthole_connect", { shareCode: code });
-      if (!portholeStatus.localEndpoint) {
-        throw new Error("Porthole не выдал локальный порт туннеля");
+      try {
+        portholeStatus = await invoke("porthole_connect", { shareCode: code });
+        if (!portholeStatus.localEndpoint) {
+          throw new Error("Porthole не выдал локальный порт туннеля");
+        }
+        const { hostIp, sessionPort } = parseHostPort(portholeStatus.localEndpoint);
+        state = await invoke("join_room", {
+          hostIp,
+          sessionPort,
+          gameId: targetGame.id,
+        });
+      } catch (err) {
+        await stopPortholeBestEffort();
+        throw err;
       }
-      const { hostIp, sessionPort } = parseHostPort(portholeStatus.localEndpoint);
-      state = await invoke("join_room", {
-        hostIp,
-        sessionPort,
-        gameId: targetGame.id,
-      });
       appendLog(`Подключён туннель Porthole -> ${portholeStatus.localEndpoint}`);
       renderAll();
     } catch (err) {
       showError(String(err));
+    } finally {
+      isJoiningCode = false;
+      if (el.quickInviteJoinBtn) el.quickInviteJoinBtn.disabled = false;
+      if (el.portholeJoinBtn) el.portholeJoinBtn.disabled = false;
     }
   }
 
@@ -1271,13 +1370,24 @@
     renderReconnectBar();
 
     const session = state?.session;
+    const isThisGameSession = Boolean(
+      session && (!session.gameId || session.gameId === game.id)
+    );
+    const hasOtherGameSession = Boolean(
+      session &&
+        session.gameId &&
+        session.gameId !== game.id &&
+        session.status !== "idle"
+    );
     const isActive =
-      session && (session.status === "hosting" || session.status === "joined");
-    const isReconnecting = session?.status === "reconnecting";
+      isThisGameSession && (session.status === "hosting" || session.status === "joined");
+    const isReconnecting = isThisGameSession && session?.status === "reconnecting";
     const isRoomVisible = Boolean(isActive || isReconnecting);
     if (el.sgLaunchBtn) {
       el.sgLaunchBtn.textContent =
-        session?.status === "joined" ? "▶ Запустить и войти к хосту" : "▶ Запустить игру";
+        isThisGameSession && session?.status === "joined"
+          ? "▶ Запустить и войти к хосту"
+          : "▶ Запустить игру";
     }
     const isModsOk =
       profile === "vanilla" ||
@@ -1288,11 +1398,13 @@
 
     el.sgStepRoom.classList.toggle("done", Boolean(isActive));
     el.sgStepRoom.classList.toggle("active", !isActive);
-    el.sgStepRoomText.textContent = isReconnecting
-      ? "1. Переподключение…"
-      : isActive
-        ? "1. Комната готова ✓"
-        : "1. Создайте или войдите";
+    el.sgStepRoomText.textContent = hasOtherGameSession
+      ? "1. Активна комната другой игры"
+      : isReconnecting
+        ? "1. Переподключение…"
+        : isActive
+          ? "1. Комната готова ✓"
+          : "1. Создайте или войдите";
 
     el.sgStepMods.classList.toggle("done", Boolean(isActive && isModsOk));
     el.sgStepMods.classList.toggle("active", Boolean(isActive && !isModsOk));
@@ -1507,13 +1619,18 @@
     const bgPath = insp.artwork?.heroPath || insp.artwork?.headerPath;
     loadArtworkInto(el.heroBgImg, bgPath);
 
+    el.heroTitle.classList.remove("hidden");
+    el.heroTitle.textContent = insp.gameName;
     if (insp.artwork?.logoPath) {
-      loadArtworkInto(el.heroLogoImg, insp.artwork.logoPath);
-      el.heroTitle.classList.add("hidden");
+      const targetGameId = game.id;
+      loadArtworkInto(el.heroLogoImg, insp.artwork.logoPath).then((loaded) => {
+        if (selectedGameId === targetGameId) {
+          el.heroTitle.classList.toggle("hidden", loaded);
+        }
+      });
     } else {
       el.heroLogoImg.classList.add("hidden");
-      el.heroTitle.classList.remove("hidden");
-      el.heroTitle.textContent = insp.gameName;
+      el.heroLogoImg.removeAttribute("src");
     }
 
     el.heroEngineBadge.textContent = insp.engine;
@@ -1533,7 +1650,10 @@
       const bridgeOpt = el.launchModeSelect.querySelector('option[value="bridge"]');
       if (steamOpt) steamOpt.disabled = !insp.steamAppId;
       if (bridgeOpt) bridgeOpt.disabled = Boolean(insp.hasAntiCheat);
-      el.launchModeSelect.value = chooseGameCompatibility(insp).mode;
+      if (lastLaunchModeGameId !== game.id) {
+        el.launchModeSelect.value = chooseGameCompatibility(insp).mode;
+        lastLaunchModeGameId = game.id;
+      }
     }
 
     const mods = insp.modManifest.mods || [];
@@ -1611,11 +1731,16 @@
     const session = state?.session;
     if (!session) return;
 
-    const isActive = session.status === "hosting" || session.status === "joined";
-    const isReconnecting = session.status === "reconnecting";
+    const isThisGameSession = !session.gameId || session.gameId === game.id;
+    const isActive =
+      isThisGameSession && (session.status === "hosting" || session.status === "joined");
+    const isReconnecting = isThisGameSession && session.status === "reconnecting";
     const isRoomVisible = isActive || isReconnecting;
 
-    if (session.errorMessage && !isReconnecting) {
+    if (!session.errorMessage) {
+      lastShownSessionError = "";
+    } else if (!isReconnecting && session.errorMessage !== lastShownSessionError) {
+      lastShownSessionError = session.errorMessage;
       showError(session.errorMessage);
     }
 
@@ -2105,15 +2230,16 @@
 
   async function launchSelectedGame(explicitMode) {
     const game = getSelectedGame();
-    if (!game) return;
+    if (!game || isLaunchingGame) return;
+    isLaunchingGame = true;
+    if (el.sgLaunchBtn) el.sgLaunchBtn.disabled = true;
+    if (el.launchGameBtn) el.launchGameBtn.disabled = true;
     showError("");
     try {
       const launchMode =
         explicitMode ||
         (el.launchModeSelect ? el.launchModeSelect.value : chooseGameCompatibility(game.inspection).mode);
-      const gamePort = el.gamePortInput
-        ? Number.parseInt(el.gamePortInput.value, 10) || 47584
-        : 47584;
+      const gamePort = clampPort(el.gamePortInput?.value, 47584);
       const enableOverlay = el.steamOverlayCheck ? el.steamOverlayCheck.checked : true;
       const enableOfflineCloudPatch = el.offlineCloudPatchCheck
         ? el.offlineCloudPatchCheck.checked
@@ -2138,6 +2264,10 @@
       showInfo(`Запуск «${game.inspection.gameName}» (${label})`);
     } catch (err) {
       showError(String(err));
+    } finally {
+      isLaunchingGame = false;
+      if (el.sgLaunchBtn) el.sgLaunchBtn.disabled = false;
+      if (el.launchGameBtn) el.launchGameBtn.disabled = false;
     }
   }
 
@@ -2197,6 +2327,10 @@
   }
 
   async function syncModsNow() {
+    if (isSyncingMods) return;
+    isSyncingMods = true;
+    if (el.sgSyncModsBtn) el.sgSyncModsBtn.disabled = true;
+    if (el.syncFromHostBtn) el.syncFromHostBtn.disabled = true;
     showError("");
     showInfo("");
     try {
@@ -2207,10 +2341,18 @@
       renderAll();
     } catch (err) {
       showError(String(err));
+    } finally {
+      isSyncingMods = false;
+      if (el.sgSyncModsBtn) el.sgSyncModsBtn.disabled = false;
+      if (el.syncFromHostBtn) el.syncFromHostBtn.disabled = false;
     }
   }
 
   async function leaveOrCloseActiveRoom() {
+    if (isLeavingRoom) return;
+    isLeavingRoom = true;
+    if (el.sgLeaveCloseBtn) el.sgLeaveCloseBtn.disabled = true;
+    if (el.leaveOrCloseBtn) el.leaveOrCloseBtn.disabled = true;
     showError("");
     try {
       if (state?.session?.status === "hosting") {
@@ -2218,10 +2360,15 @@
       } else {
         state = await invoke("leave_room");
       }
+      prevSessionStatus = state?.session?.status || "idle";
       portholeStatus = await invoke("get_porthole_status");
       renderAll();
     } catch (err) {
       showError(String(err));
+    } finally {
+      isLeavingRoom = false;
+      if (el.sgLeaveCloseBtn) el.sgLeaveCloseBtn.disabled = false;
+      if (el.leaveOrCloseBtn) el.leaveOrCloseBtn.disabled = false;
     }
   }
 
@@ -2317,7 +2464,8 @@
 
     el.sgSaveBtn.addEventListener("click", async () => {
       const game = getSelectedGame();
-      if (!game) return;
+      if (!game || el.sgSaveBtn.disabled) return;
+      el.sgSaveBtn.disabled = true;
       showError("");
       showInfo("");
       try {
@@ -2325,6 +2473,7 @@
           const picked = await invoke("pick_save_folder", { gameId: game.id });
           if (!picked) return;
           currentSaveStatus = picked;
+          uiSettings = await invoke("get_ui_settings");
         }
         currentSaveStatus = await invoke("create_save_snapshot", {
           gameId: game.id,
@@ -2334,6 +2483,8 @@
         showInfo("Сохранение мира создано в %LOCALAPPDATA%\\LocalMulti\\saves");
       } catch (err) {
         showError(String(err));
+      } finally {
+        el.sgSaveBtn.disabled = false;
       }
     });
 
@@ -2468,15 +2619,15 @@
 
     el.sgHostBtn.addEventListener("click", async () => {
       const game = getSelectedGame();
-      if (!game) return;
+      if (!game || el.sgHostBtn.disabled) return;
       showError("");
       showInfo("");
       el.sgHostBtn.disabled = true;
       el.sgHostBtn.textContent = "Создание…";
       try {
         const roomName = el.sgRoomNameInput.value.trim() || "Локальная комната";
-        const sessionPort = Number.parseInt(el.sessionPortInput?.value || "47821", 10) || 47821;
-        const gamePort = Number.parseInt(el.gamePortInput?.value || "47584", 10) || 47584;
+        const sessionPort = clampPort(el.sessionPortInput?.value, 47821);
+        const gamePort = clampPort(el.gamePortInput?.value, 47584);
         state = await invoke("host_room", {
           gameId: game.id,
           roomName,
@@ -2556,11 +2707,14 @@
 
     el.hostRoomBtn.addEventListener("click", async () => {
       const game = getSelectedGame();
-      if (!game) return;
+      if (!game || el.hostRoomBtn.disabled) return;
+      el.hostRoomBtn.disabled = true;
       showError("");
       try {
-        const maxPlayers = Number.parseInt(el.maxPlayersInput.value, 10) || 4;
-        const sessionPort = Number.parseInt(el.sessionPortInput.value, 10) || 47821;
+        const maxPlayers = clampInt(el.maxPlayersInput.value, 2, 16, 4);
+        const sessionPort = clampPort(el.sessionPortInput.value, 47821);
+        el.maxPlayersInput.value = String(maxPlayers);
+        el.sessionPortInput.value = String(sessionPort);
         state = await invoke("host_room", {
           gameId: game.id,
           roomName: el.roomNameInput.value.trim() || "Локальная комната",
@@ -2571,6 +2725,8 @@
         renderAll();
       } catch (err) {
         showError(String(err));
+      } finally {
+        el.hostRoomBtn.disabled = false;
       }
     });
 
@@ -2585,7 +2741,8 @@
 
     el.directJoinBtn.addEventListener("click", async () => {
       const game = getSelectedGame();
-      if (!game) return;
+      if (!game || el.directJoinBtn.disabled) return;
+      el.directJoinBtn.disabled = true;
       showError("");
       try {
         const { hostIp, sessionPort } = parseHostPort(el.directIpInput.value);
@@ -2598,6 +2755,8 @@
         renderAll();
       } catch (err) {
         showError(String(err));
+      } finally {
+        el.directJoinBtn.disabled = false;
       }
     });
 
@@ -2618,12 +2777,11 @@
 
     el.portholeExposeBtn.addEventListener("click", async () => {
       const port = state?.session?.sessionPort;
-      if (!port) return;
+      if (!port || el.portholeExposeBtn.disabled) return;
+      el.portholeExposeBtn.disabled = true;
       showError("");
       try {
-        const gamePort = el.gamePortInput
-          ? Number.parseInt(el.gamePortInput.value, 10) || 47584
-          : 47584;
+        const gamePort = clampPort(el.gamePortInput?.value, 47584);
         portholeStatus = await invoke("porthole_expose", { port, gamePort });
         appendLog(
           portholeStatus.gameEndpoint
@@ -2633,13 +2791,24 @@
         renderAll();
       } catch (err) {
         showError(String(err));
+      } finally {
+        el.portholeExposeBtn.disabled = false;
       }
     });
 
     el.portholeStopBtn.addEventListener("click", async () => {
-      portholeStatus = await invoke("porthole_stop");
-      appendLog("Туннель Porthole остановлен");
-      renderAll();
+      if (el.portholeStopBtn.disabled) return;
+      el.portholeStopBtn.disabled = true;
+      showError("");
+      try {
+        portholeStatus = await invoke("porthole_stop");
+        appendLog("Туннель Porthole остановлен");
+        renderAll();
+      } catch (err) {
+        showError(String(err));
+      } finally {
+        el.portholeStopBtn.disabled = false;
+      }
     });
 
     el.leaveOrCloseBtn.addEventListener("click", leaveOrCloseActiveRoom);
@@ -2993,32 +3162,43 @@
     if (el.crashLaunchVanillaBtn) {
       el.crashLaunchVanillaBtn.addEventListener("click", async () => {
         const targetId = lastCrashReport?.gameId || selectedGameId;
-        if (!targetId) return;
-        hideCrashGuard();
+        if (!targetId || el.crashLaunchVanillaBtn.disabled) return;
+        el.crashLaunchVanillaBtn.disabled = true;
         uiSettings.modProfiles = uiSettings.modProfiles || {};
         uiSettings.modProfiles[targetId] = "vanilla";
         try {
-          await invoke("save_ui_settings", { newSettings: uiSettings });
-          renderModProfileState();
+          uiSettings = await invoke("save_ui_settings", { newSettings: uiSettings });
+          const targetGame = state?.games?.find((g) => g.id === targetId);
+          const launchMode = targetGame
+            ? chooseGameCompatibility(targetGame.inspection).mode
+            : "direct";
+          const gamePort = clampPort(el.gamePortInput?.value, 47584);
+          renderAll();
           await invoke("launch_game", {
             gameId: targetId,
-            launchMode: "bridge",
-            gamePort: 47584,
+            launchMode,
+            gamePort,
             enableOverlay: el.steamOverlayCheck ? el.steamOverlayCheck.checked : true,
             enableOfflineCloudPatch: el.offlineCloudPatchCheck ? el.offlineCloudPatchCheck.checked : true,
             modProfile: "vanilla",
           });
+          hideCrashGuard();
           showInfo("Игра запущена в профиле Ванилла (без модов)");
         } catch (err) {
           showError(String(err));
+        } finally {
+          el.crashLaunchVanillaBtn.disabled = false;
         }
       });
     }
     if (el.crashRestoreSaveBtn) {
       el.crashRestoreSaveBtn.addEventListener("click", async () => {
         const targetId = lastCrashReport?.gameId || selectedGameId;
-        const latest = currentSaveStatus?.snapshots?.[0];
-        if (!targetId || !latest) return;
+        const latest =
+          crashGuardSaveStatus?.snapshots?.[0] ||
+          (targetId === selectedGameId ? currentSaveStatus?.snapshots?.[0] : null);
+        if (!targetId || !latest || el.crashRestoreSaveBtn.disabled) return;
+        el.crashRestoreSaveBtn.disabled = true;
         try {
           const count = await invoke("restore_save_snapshot", {
             gameId: targetId,
@@ -3029,6 +3209,8 @@
           showInfo(`Откат выполнен: восстановлено файлов ${count}`);
         } catch (err) {
           showError(String(err));
+        } finally {
+          el.crashRestoreSaveBtn.disabled = false;
         }
       });
     }
@@ -3042,8 +3224,18 @@
 
     // Daemon events
     await listen("daemon-state", (event) => {
-      state = event.payload;
+      const nextState = event.payload;
+      const nextStatus = nextState?.session?.status || "idle";
+      const becameIdle =
+        prevSessionStatus && prevSessionStatus !== "idle" && nextStatus === "idle";
+      prevSessionStatus = nextStatus;
+      state = nextState;
       renderAll();
+      if (becameIdle && portholeStatus?.activeMode) {
+        stopPortholeBestEffort().then(() => {
+          renderAll();
+        });
+      }
     });
 
     await listen("daemon-log", (event) => {
@@ -3068,6 +3260,7 @@
       }
       adapters = boot.adapters || [];
       state = boot.state;
+      prevSessionStatus = state?.session?.status || "idle";
       portholeStatus = boot.porthole;
       bridgesStatus = boot.bridges;
       populateAdapters(state.bindIp);

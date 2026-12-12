@@ -5,16 +5,20 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeSet, HashMap};
 use std::fs::{self, File};
-use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
+use std::io::{BufRead, BufReader, ErrorKind, Read, Seek, SeekFrom, Write};
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
 const MAX_SYNC_FILE_BYTES: u64 = 100 * 1024 * 1024;
+const MAX_HEADER_LINE_BYTES: usize = 4096;
+const MAX_SYNC_WORKERS: usize = 8;
+const SYNC_CHUNK_BYTES: usize = 64 * 1024;
 const SYNC_IO_TIMEOUT: Duration = Duration::from_secs(10);
+static SYNC_TMP_COUNTER: AtomicU64 = AtomicU64::new(1);
 pub const SHARED_SAVE_SYNC_KEY: &str = "__localmulti_shared_save__.lmsave";
 pub const SHARED_STEAM_BRIDGE_SYNC_KEY: &str = "__localmulti_steam_bridge__.lmbridge";
 pub const SHARED_EOS_BRIDGE_SYNC_KEY: &str = "__localmulti_eos_bridge__.lmbridge";
@@ -111,18 +115,40 @@ impl ModSyncServer {
         let stop_flag = Arc::clone(&stop);
         let shared_map = Arc::new(RwLock::new(allowlist));
         let reader_map = Arc::clone(&shared_map);
+        let active_workers = Arc::new(AtomicUsize::new(0));
 
         let handle = std::thread::spawn(move || {
             while !stop_flag.load(Ordering::Relaxed) {
                 match listener.accept() {
                     Ok((stream, _)) => {
+                        if active_workers.load(Ordering::Acquire) >= MAX_SYNC_WORKERS {
+                            drop(stream);
+                            continue;
+                        }
                         let map = Arc::clone(&reader_map);
+                        let workers = Arc::clone(&active_workers);
+                        workers.fetch_add(1, Ordering::AcqRel);
                         std::thread::spawn(move || {
+                            struct WorkerGuard(Arc<AtomicUsize>);
+                            impl Drop for WorkerGuard {
+                                fn drop(&mut self) {
+                                    self.0.fetch_sub(1, Ordering::AcqRel);
+                                }
+                            }
+                            let _guard = WorkerGuard(workers);
                             handle_sync_client(stream, &map);
                         });
                     }
-                    Err(e) if e.kind() == ErrorKind::WouldBlock => {
-                        std::thread::sleep(Duration::from_millis(30));
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            ErrorKind::WouldBlock
+                                | ErrorKind::Interrupted
+                                | ErrorKind::ConnectionReset
+                                | ErrorKind::ConnectionAborted
+                        ) =>
+                    {
+                        std::thread::sleep(Duration::from_millis(25));
                     }
                     Err(_) => break,
                 }
@@ -180,6 +206,21 @@ fn send_sync_error(stream: &mut TcpStream, msg: &str) {
     }
 }
 
+fn read_bounded_line<R: BufRead>(reader: &mut R) -> Result<String, String> {
+    let mut line = String::new();
+    let n = reader
+        .take((MAX_HEADER_LINE_BYTES + 1) as u64)
+        .read_line(&mut line)
+        .map_err(|e| format!("Ошибка чтения строки протокола: {e}"))?;
+    if n == 0 {
+        return Err("Соединение закрыто".to_string());
+    }
+    if n > MAX_HEADER_LINE_BYTES || !line.ends_with('\n') {
+        return Err("Строка заголовка превышает лимит 4 KiB".to_string());
+    }
+    Ok(line)
+}
+
 fn handle_sync_client(mut stream: TcpStream, allowlist: &Arc<RwLock<HashMap<String, PathBuf>>>) {
     let _ = stream.set_nonblocking(false);
     let _ = stream.set_read_timeout(Some(SYNC_IO_TIMEOUT));
@@ -189,10 +230,9 @@ fn handle_sync_client(mut stream: TcpStream, allowlist: &Arc<RwLock<HashMap<Stri
         return;
     };
     let mut reader = BufReader::new(read_clone);
-    let mut line = String::new();
-    if reader.read_line(&mut line).unwrap_or(0) == 0 {
+    let Ok(line) = read_bounded_line(&mut reader) else {
         return;
-    }
+    };
 
     let Ok(req) = serde_json::from_str::<ModSyncRequest>(line.trim()) else {
         send_sync_error(&mut stream, "Некорректный запрос");
@@ -223,22 +263,40 @@ fn handle_sync_client(mut stream: TcpStream, allowlist: &Arc<RwLock<HashMap<Stri
         return;
     }
 
-    let Ok(mut file) = File::open(file_path) else {
+    let Ok(mut file) = File::open(&file_path) else {
         send_sync_error(&mut stream, "Не удалось открыть файл мода");
         return;
     };
-    let mut buf = Vec::with_capacity(meta.len() as usize);
-    if file.read_to_end(&mut buf).is_err() {
-        send_sync_error(&mut stream, "Ошибка чтения файла мода");
+
+    let mut chunk = vec![0u8; SYNC_CHUNK_BYTES];
+    let mut hasher = Sha256::new();
+    let mut total_size: u64 = 0;
+    loop {
+        match file.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                total_size = total_size.saturating_add(n as u64);
+                if total_size > MAX_SYNC_FILE_BYTES {
+                    send_sync_error(&mut stream, "Размер файла превышает лимит 100 MiB");
+                    return;
+                }
+                hasher.update(&chunk[..n]);
+            }
+            Err(_) => {
+                send_sync_error(&mut stream, "Ошибка чтения файла мода");
+                return;
+            }
+        }
+    }
+    if file.seek(SeekFrom::Start(0)).is_err() {
+        send_sync_error(&mut stream, "Ошибка позиционирования файла мода");
         return;
     }
-    let mut hasher = Sha256::new();
-    hasher.update(&buf);
     let sha = hex_encode(&hasher.finalize());
 
     let hdr = ModSyncHeader {
         ok: true,
-        size: Some(buf.len() as u64),
+        size: Some(total_size),
         sha256: Some(sha),
         error: None,
     };
@@ -248,7 +306,21 @@ fn handle_sync_client(mut stream: TcpStream, allowlist: &Arc<RwLock<HashMap<Stri
     if writeln!(stream, "{hdr_json}").is_err() {
         return;
     }
-    let _ = stream.write_all(&buf);
+
+    let mut remaining = total_size;
+    while remaining > 0 {
+        let to_read = (remaining as usize).min(chunk.len());
+        match file.read(&mut chunk[..to_read]) {
+            Ok(0) => break,
+            Ok(n) => {
+                if stream.write_all(&chunk[..n]).is_err() {
+                    return;
+                }
+                remaining -= n as u64;
+            }
+            Err(_) => return,
+        }
+    }
     let _ = stream.flush();
 }
 
@@ -304,10 +376,7 @@ fn fetch_verified_file(
         .map_err(|e| format!("Ошибка flush запроса файла: {e}"))?;
 
     let mut reader = BufReader::new(stream);
-    let mut hdr_line = String::new();
-    reader
-        .read_line(&mut hdr_line)
-        .map_err(|e| format!("Ошибка чтения ответа хоста: {e}"))?;
+    let hdr_line = read_bounded_line(&mut reader)?;
     let hdr: ModSyncHeader = serde_json::from_str(hdr_line.trim())
         .map_err(|e| format!("Некорректный заголовок ответа хоста: {e}"))?;
 
@@ -324,22 +393,67 @@ fn fetch_verified_file(
         return Err(format!("Файл {display_name} превышает лимит 100 MiB"));
     }
 
-    let mut bytes = vec![0u8; size as usize];
-    reader
-        .read_exact(&mut bytes)
-        .map_err(|e| format!("Ошибка скачивания {display_name}: {e}"))?;
+    let seq = SYNC_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let tmp_name = format!("{dest_file_name}.sync.{}.{seq}.tmp", std::process::id());
+    let tmp_path = resolve_safe_child(canonical_dest, &tmp_name)?;
 
-    let mut hasher = Sha256::new();
-    hasher.update(&bytes);
-    let actual_sha = hex_encode(&hasher.finalize());
-    if actual_sha != expected_sha256 {
-        return Err(format!(
-            "Контрольная сумма SHA-256 файла {display_name} не совпала с манифестом хоста"
-        ));
+    let stream_res = (|| -> Result<(), String> {
+        let mut tmp_file = File::create(&tmp_path)
+            .map_err(|e| format!("Ошибка создания временного файла: {e}"))?;
+        let mut hasher = Sha256::new();
+        let mut buf = vec![0u8; SYNC_CHUNK_BYTES];
+        let mut remaining = size;
+        while remaining > 0 {
+            let to_read = (remaining as usize).min(buf.len());
+            reader
+                .read_exact(&mut buf[..to_read])
+                .map_err(|e| format!("Ошибка скачивания {display_name}: {e}"))?;
+            tmp_file
+                .write_all(&buf[..to_read])
+                .map_err(|e| format!("Ошибка записи {display_name}: {e}"))?;
+            hasher.update(&buf[..to_read]);
+            remaining -= to_read as u64;
+        }
+        tmp_file
+            .sync_all()
+            .map_err(|e| format!("Ошибка sync_all {display_name}: {e}"))?;
+
+        let actual_sha = hex_encode(&hasher.finalize());
+        if actual_sha != expected_sha256 {
+            return Err(format!(
+                "Контрольная сумма SHA-256 файла {display_name} не совпала с манифестом хоста"
+            ));
+        }
+        Ok(())
+    })();
+
+    if let Err(err) = stream_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
     }
 
-    atomic_write_file(canonical_dest, dest_file_name, &bytes)?;
-    Ok(dest_path)
+    let mut last_err = None;
+    for attempt in 0..5 {
+        match fs::rename(&tmp_path, &dest_path) {
+            Ok(()) => return Ok(dest_path),
+            Err(e) if e.kind() == ErrorKind::PermissionDenied && attempt < 4 => {
+                last_err = Some(e);
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            Err(e) => {
+                last_err = Some(e);
+                break;
+            }
+        }
+    }
+    let _ = fs::remove_file(&tmp_path);
+    Err(format!(
+        "Ошибка сохранения {}: {}",
+        dest_path.display(),
+        last_err
+            .map(|e| e.to_string())
+            .unwrap_or_else(|| "неизвестная ошибка".to_string())
+    ))
 }
 
 /// Downloads a single file from the host's sync server and verifies its SHA-256 hash.
@@ -516,5 +630,19 @@ mod tests {
 
         server.stop();
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn read_bounded_line_rejects_oversized_header() {
+        let oversized = format!("{}\n", "x".repeat(MAX_HEADER_LINE_BYTES + 16));
+        let mut cursor = std::io::Cursor::new(oversized.into_bytes());
+        assert!(read_bounded_line(&mut cursor).is_err());
+
+        let valid = b"{\"ok\":true}\n";
+        let mut ok_cursor = std::io::Cursor::new(valid.as_slice());
+        assert_eq!(
+            read_bounded_line(&mut ok_cursor).unwrap(),
+            "{\"ok\":true}\n"
+        );
     }
 }

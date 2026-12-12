@@ -1,3 +1,4 @@
+use crate::job_object::ChildJobObject;
 use localmulti_protocol::ipc::{
     IpcCommand, IpcEnvelope, IpcEvent, IpcPayload, IpcResponse, IpcWireMessage,
 };
@@ -6,7 +7,7 @@ use std::collections::HashMap;
 use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::net::TcpStream;
 use std::path::PathBuf;
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::Duration;
@@ -32,14 +33,16 @@ pub struct DaemonClient {
     writer: Mutex<BufWriter<TcpStream>>,
     pending: Arc<Mutex<HashMap<u64, mpsc::Sender<IpcResponse>>>>,
     next_id: AtomicU64,
+    stdin_pipe: Mutex<Option<ChildStdin>>,
     child: Mutex<Option<Child>>,
+    _job: ChildJobObject,
 }
 
 impl DaemonClient {
     pub fn start(instance_id: u32, app_handle: AppHandle) -> Result<Self, String> {
         let daemon_exe = find_daemon_executable()?;
         let mut cmd = Command::new(&daemon_exe);
-        cmd.stdin(Stdio::null())
+        cmd.stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
 
@@ -51,25 +54,50 @@ impl DaemonClient {
         #[cfg(windows)]
         cmd.creation_flags(CREATE_NO_WINDOW);
 
+        let job = ChildJobObject::new();
         let mut child = cmd
             .spawn()
             .map_err(|e| format!("Не удалось запустить {}: {e}", daemon_exe.display()))?;
+        job.assign_child(&child);
 
-        let stdout = child
-            .stdout
-            .take()
-            .ok_or_else(|| "Не удалось подключиться к stdout демона".to_string())?;
+        let stdin_pipe = child.stdin.take();
+        let stdout = match child.stdout.take() {
+            Some(s) => s,
+            None => {
+                drop(stdin_pipe);
+                terminate_child(&mut child);
+                return Err("Не удалось подключиться к stdout демона".to_string());
+            }
+        };
 
-        let banner = read_ready_banner(stdout)?;
-        let stream = TcpStream::connect(("127.0.0.1", banner.port)).map_err(|e| {
-            format!(
-                "Не удалось подключиться к IPC демона (127.0.0.1:{}): {e}",
-                banner.port
-            )
-        })?;
-        let read_stream = stream
-            .try_clone()
-            .map_err(|e| format!("Ошибка клонирования IPC-сокета: {e}"))?;
+        let banner = match read_ready_banner(stdout) {
+            Ok(b) => b,
+            Err(err) => {
+                drop(stdin_pipe);
+                terminate_child(&mut child);
+                return Err(err);
+            }
+        };
+        let stream = match TcpStream::connect(("127.0.0.1", banner.port)) {
+            Ok(s) => s,
+            Err(e) => {
+                drop(stdin_pipe);
+                terminate_child(&mut child);
+                return Err(format!(
+                    "Не удалось подключиться к IPC демона (127.0.0.1:{}): {e}",
+                    banner.port
+                ));
+            }
+        };
+        let read_stream = match stream.try_clone() {
+            Ok(s) => s,
+            Err(e) => {
+                drop(stream);
+                drop(stdin_pipe);
+                terminate_child(&mut child);
+                return Err(format!("Ошибка клонирования IPC-сокета: {e}"));
+            }
+        };
 
         let pending: Arc<Mutex<HashMap<u64, mpsc::Sender<IpcResponse>>>> =
             Arc::new(Mutex::new(HashMap::new()));
@@ -93,7 +121,8 @@ impl DaemonClient {
                         match wire {
                             IpcWireMessage::Response(resp) => {
                                 let sender = {
-                                    let mut map = pending_reader.lock().unwrap();
+                                    let mut map =
+                                        pending_reader.lock().unwrap_or_else(|e| e.into_inner());
                                     map.remove(&resp.id)
                                 };
                                 if let Some(tx) = sender {
@@ -115,6 +144,11 @@ impl DaemonClient {
                     }
                 }
             }
+            // Wake any in-flight send_command callers immediately if the daemon exited or crashed.
+            pending_reader
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clear();
         });
 
         Ok(Self {
@@ -123,7 +157,9 @@ impl DaemonClient {
             writer: Mutex::new(BufWriter::new(stream)),
             pending,
             next_id: AtomicU64::new(1),
+            stdin_pipe: Mutex::new(stdin_pipe),
             child: Mutex::new(Some(child)),
+            _job: job,
         })
     }
 
@@ -135,7 +171,7 @@ impl DaemonClient {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = mpsc::channel();
         {
-            let mut map = self.pending.lock().unwrap();
+            let mut map = self.pending.lock().unwrap_or_else(|e| e.into_inner());
             map.insert(id, tx);
         }
 
@@ -148,16 +184,22 @@ impl DaemonClient {
             .map_err(|e| format!("Ошибка сериализации команды IPC: {e}"))?;
 
         {
-            let mut writer = self.writer.lock().unwrap();
+            let mut writer = self.writer.lock().unwrap_or_else(|e| e.into_inner());
             if let Err(e) = writeln!(writer, "{json}").and_then(|_| writer.flush()) {
-                self.pending.lock().unwrap().remove(&id);
+                self.pending
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&id);
                 return Err(format!("Ошибка записи в IPC демона: {e}"));
             }
         }
 
         let resp = rx.recv_timeout(Duration::from_secs(8)).map_err(|_| {
-            self.pending.lock().unwrap().remove(&id);
-            "Таймаут ответа от демона LocalMulti".to_string()
+            self.pending
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&id);
+            "Таймаут ответа или разрыв соединения с демоном LocalMulti".to_string()
         })?;
 
         if resp.ok {
@@ -171,7 +213,13 @@ impl DaemonClient {
 
     pub fn shutdown(&self) {
         let _ = self.send_command(IpcCommand::Shutdown);
-        let mut child_guard = self.child.lock().unwrap();
+        drop(
+            self.stdin_pipe
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take(),
+        );
+        let mut child_guard = self.child.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(mut child) = child_guard.take() {
             for _ in 0..15 {
                 if let Ok(Some(_)) = child.try_wait() {
@@ -179,10 +227,14 @@ impl DaemonClient {
                 }
                 std::thread::sleep(Duration::from_millis(25));
             }
-            let _ = child.kill();
-            let _ = child.wait();
+            terminate_child(&mut child);
         }
     }
+}
+
+fn terminate_child(child: &mut Child) {
+    let _ = child.kill();
+    let _ = child.wait();
 }
 
 impl Drop for DaemonClient {

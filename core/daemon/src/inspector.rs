@@ -202,7 +202,9 @@ fn detect_steam_app_id(dir: &Path, folder_name: &str) -> Option<String> {
         if !lower.starts_with("appmanifest_") || !lower.ends_with(".acf") {
             continue;
         }
-        let meta = entry.metadata().ok()?;
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
         if meta.len() > MAX_ACF_FILE_BYTES {
             continue;
         }
@@ -513,6 +515,7 @@ fn scan_mods(dir: &Path, local_mod_dir: Option<&Path>) -> Result<ModManifest, St
 }
 
 const MAX_MOD_CONFIG_BYTES: u64 = 256 * 1024;
+const MAX_MOD_SCAN_DEPTH: usize = 16;
 
 fn collect_mod_files(
     base_root: &Path,
@@ -522,7 +525,27 @@ fn collect_mod_files(
     config_only: bool,
     out: &mut Vec<ModEntry>,
 ) -> Result<(), String> {
-    if out.len() >= MAX_MOD_COUNT {
+    collect_mod_files_inner(
+        base_root,
+        current_dir,
+        source_tag,
+        rel_prefix,
+        config_only,
+        0,
+        out,
+    )
+}
+
+fn collect_mod_files_inner(
+    base_root: &Path,
+    current_dir: &Path,
+    source_tag: &str,
+    rel_prefix: Option<&str>,
+    config_only: bool,
+    depth: usize,
+    out: &mut Vec<ModEntry>,
+) -> Result<(), String> {
+    if out.len() >= MAX_MOD_COUNT || depth > MAX_MOD_SCAN_DEPTH {
         return Ok(());
     }
     let Ok(entries) = fs::read_dir(current_dir) else {
@@ -542,7 +565,15 @@ fn collect_mod_files(
         }
         let path = entry.path();
         if ft.is_dir() {
-            collect_mod_files(base_root, &path, source_tag, rel_prefix, config_only, out)?;
+            collect_mod_files_inner(
+                base_root,
+                &path,
+                source_tag,
+                rel_prefix,
+                config_only,
+                depth + 1,
+                out,
+            )?;
         } else if ft.is_file() {
             let name = entry.file_name().to_string_lossy().to_string();
             let lower = name.to_ascii_lowercase();
@@ -569,7 +600,9 @@ fn collect_mod_files(
                 Some(prefix) => format!("{prefix}/{stripped}"),
                 None => stripped,
             };
-            let sha256 = hash_file_or_meta(&path, size_bytes)?;
+            let Ok(sha256) = hash_file_or_meta(&path, size_bytes) else {
+                continue;
+            };
             out.push(ModEntry {
                 name: sanitize_text(&name, 128),
                 relative_path: sanitize_text(&rel, 256),

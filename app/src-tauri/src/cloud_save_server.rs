@@ -5,13 +5,15 @@ use std::fs;
 use std::io::{ErrorKind, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
 const MAX_HTTP_HEADER_BYTES: usize = 32 * 1024;
 const MAX_HTTP_BODY_BYTES: usize = 8 * 1024 * 1024;
+const MAX_HTTP_WORKERS: usize = 8;
+static STORE_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Debug, Default, Serialize, Deserialize)]
 struct CloudStoreFile {
@@ -45,14 +47,28 @@ impl LocalCloudSaveServer {
         let stop = Arc::new(AtomicBool::new(false));
         let stop_flag = Arc::clone(&stop);
         let io_lock = Arc::new(Mutex::new(()));
+        let active_workers = Arc::new(AtomicUsize::new(0));
 
         let handle = std::thread::spawn(move || {
             while !stop_flag.load(Ordering::Relaxed) {
                 match listener.accept() {
                     Ok((stream, _)) => {
+                        if active_workers.load(Ordering::Acquire) >= MAX_HTTP_WORKERS {
+                            drop(stream);
+                            continue;
+                        }
                         let root = store_root.clone();
                         let lock = Arc::clone(&io_lock);
+                        let workers = Arc::clone(&active_workers);
+                        workers.fetch_add(1, Ordering::AcqRel);
                         std::thread::spawn(move || {
+                            struct WorkerGuard(Arc<AtomicUsize>);
+                            impl Drop for WorkerGuard {
+                                fn drop(&mut self) {
+                                    self.0.fetch_sub(1, Ordering::AcqRel);
+                                }
+                            }
+                            let _guard = WorkerGuard(workers);
                             handle_http_client(stream, &root, &lock);
                         });
                     }
@@ -99,7 +115,13 @@ impl Drop for LocalCloudSaveServer {
     }
 }
 
-fn read_http_request(stream: &mut TcpStream) -> Option<(String, String, Vec<u8>)> {
+enum HttpReadOutcome {
+    Ok(String, String, Vec<u8>),
+    PayloadTooLarge,
+    BadRequest,
+}
+
+fn read_http_request(stream: &mut TcpStream) -> HttpReadOutcome {
     let _ = stream.set_nonblocking(false);
     let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
@@ -108,9 +130,11 @@ fn read_http_request(stream: &mut TcpStream) -> Option<(String, String, Vec<u8>)
     let mut chunk = [0u8; 2048];
     let header_end;
     loop {
-        let n = stream.read(&mut chunk).ok()?;
+        let Ok(n) = stream.read(&mut chunk) else {
+            return HttpReadOutcome::BadRequest;
+        };
         if n == 0 {
-            return None;
+            return HttpReadOutcome::BadRequest;
         }
         raw.extend_from_slice(&chunk[..n]);
         if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
@@ -118,22 +142,36 @@ fn read_http_request(stream: &mut TcpStream) -> Option<(String, String, Vec<u8>)
             break;
         }
         if raw.len() > MAX_HTTP_HEADER_BYTES {
-            return None;
+            return HttpReadOutcome::BadRequest;
         }
     }
 
-    let hdr_str = std::str::from_utf8(&raw[..header_end]).ok()?;
+    let Ok(hdr_str) = std::str::from_utf8(&raw[..header_end]) else {
+        return HttpReadOutcome::BadRequest;
+    };
     let mut lines = hdr_str.split("\r\n");
-    let req_line = lines.next()?;
+    let Some(req_line) = lines.next() else {
+        return HttpReadOutcome::BadRequest;
+    };
     let mut parts = req_line.split_whitespace();
-    let method = parts.next()?.to_ascii_uppercase();
-    let target = parts.next()?.to_string();
+    let Some(method) = parts.next().map(|s| s.to_ascii_uppercase()) else {
+        return HttpReadOutcome::BadRequest;
+    };
+    let Some(target) = parts.next().map(ToOwned::to_owned) else {
+        return HttpReadOutcome::BadRequest;
+    };
 
     let mut content_len = 0usize;
     for line in lines {
         if let Some((k, v)) = line.split_once(':') {
             if k.trim().eq_ignore_ascii_case("content-length") {
-                content_len = v.trim().parse::<usize>().ok()?.min(MAX_HTTP_BODY_BYTES);
+                let Ok(parsed_len) = v.trim().parse::<usize>() else {
+                    return HttpReadOutcome::BadRequest;
+                };
+                if parsed_len > MAX_HTTP_BODY_BYTES {
+                    return HttpReadOutcome::PayloadTooLarge;
+                }
+                content_len = parsed_len;
             }
         }
     }
@@ -141,14 +179,16 @@ fn read_http_request(stream: &mut TcpStream) -> Option<(String, String, Vec<u8>)
     let mut body = raw[header_end..].to_vec();
     while body.len() < content_len {
         let need = (content_len - body.len()).min(chunk.len());
-        let n = stream.read(&mut chunk[..need]).ok()?;
+        let Ok(n) = stream.read(&mut chunk[..need]) else {
+            return HttpReadOutcome::BadRequest;
+        };
         if n == 0 {
             break;
         }
         body.extend_from_slice(&chunk[..n]);
     }
     body.truncate(content_len);
-    Some((method, target, body))
+    HttpReadOutcome::Ok(method, target, body)
 }
 
 fn write_json_response(stream: &mut TcpStream, status_code: u16, json_body: &str) {
@@ -156,6 +196,7 @@ fn write_json_response(stream: &mut TcpStream, status_code: u16, json_body: &str
         200 => "OK",
         400 => "Bad Request",
         404 => "Not Found",
+        413 => "Payload Too Large",
         _ => "Internal Server Error",
     };
     let resp = format!(
@@ -193,15 +234,38 @@ fn load_store(store_dir: &Path) -> CloudStoreFile {
 
 fn save_store(store_dir: &Path, store: &CloudStoreFile) -> Result<(), String> {
     fs::create_dir_all(store_dir).map_err(|e| format!("CloudSave mkdir: {e}"))?;
-    let tmp = store_dir.join("data.json.tmp");
+    let seq = STORE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = store_dir.join(format!("data.json.tmp.{}.{seq}", std::process::id()));
     let target = store_dir.join("data.json");
     let json = serde_json::to_string_pretty(store).map_err(|e| e.to_string())?;
-    fs::write(&tmp, json.as_bytes()).map_err(|e| format!("CloudSave write: {e}"))?;
-    if target.exists() {
-        let _ = fs::remove_file(&target);
+    {
+        let mut f = fs::File::create(&tmp).map_err(|e| format!("CloudSave create: {e}"))?;
+        f.write_all(json.as_bytes())
+            .map_err(|e| format!("CloudSave write: {e}"))?;
+        f.sync_all()
+            .map_err(|e| format!("CloudSave sync_all: {e}"))?;
     }
-    fs::rename(&tmp, &target).map_err(|e| format!("CloudSave rename: {e}"))?;
-    Ok(())
+    let mut last_err = None;
+    for attempt in 0..5 {
+        match fs::rename(&tmp, &target) {
+            Ok(()) => return Ok(()),
+            Err(e) if e.kind() == ErrorKind::PermissionDenied && attempt < 4 => {
+                last_err = Some(e);
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(e) => {
+                last_err = Some(e);
+                break;
+            }
+        }
+    }
+    let _ = fs::remove_file(&tmp);
+    Err(format!(
+        "CloudSave rename: {}",
+        last_err
+            .map(|e| e.to_string())
+            .unwrap_or_else(|| "unknown error".to_string())
+    ))
 }
 
 fn extract_query_keys(query: &str) -> Vec<String> {
@@ -232,8 +296,13 @@ fn make_item_result(key: &str, value: &Value) -> Value {
 }
 
 fn handle_http_client(mut stream: TcpStream, store_root: &Path, io_lock: &Mutex<()>) {
-    let Some((method, target, body)) = read_http_request(&mut stream) else {
-        return;
+    let (method, target, body) = match read_http_request(&mut stream) {
+        HttpReadOutcome::Ok(m, t, b) => (m, t, b),
+        HttpReadOutcome::PayloadTooLarge => {
+            write_json_response(&mut stream, 413, r#"{"detail":"payload too large"}"#);
+            return;
+        }
+        HttpReadOutcome::BadRequest => return,
     };
     let (bucket, path, query) = split_game_bucket_and_path(&target);
     let bucket_dir = store_root.join(bucket);
