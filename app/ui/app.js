@@ -606,6 +606,9 @@
       const report = await invoke("run_network_diagnostics");
       renderNetDiagReport(report, el.diagNetWrap, el.diagNetSummary, el.diagNetList);
       renderNetDiagReport(report, el.setNetDiagWrap, el.setNetDiagSummary, el.setNetDiagList);
+      if (el.diagNetWrap && activeTab === "diag") {
+        el.diagNetWrap.scrollIntoView({ behavior: "smooth", block: "nearest" });
+      }
       showInfo(`Диагностика сети: ${report.summary}`);
       appendLog(`Диагностика сети: ${report.summary}`);
     } catch (err) {
