@@ -1,0 +1,77 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release tag / version (e.g. v0.2.0)"
+        required: true
+        default: "v0.2.0"
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build-and-release:
+    name: Build Windows Installer & Portable Release
+    if: github.actor == github.repository_owner
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Resolve release version
+        id: ver
+        shell: pwsh
+        run: |
+          $v = if ("${{ github.event_name }}" -eq "workflow_dispatch") {
+            "${{ github.event.inputs.version }}"
+          } else {
+            "${{ github.ref_name }}"
+          }
+          "version=$v" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+
+      - name: Verify workspace tests
+        run: cargo test --workspace --locked
+
+      - name: Build release artifacts and animated installer
+        shell: pwsh
+        run: |
+          .\build-release.ps1 -Version "${{ steps.ver.outputs.version }}"
+
+      - name: Smoke-test Setup EXE silent install
+        shell: pwsh
+        run: |
+          $tmp = Join-Path $env:RUNNER_TEMP "lm_ci_install"
+          $setup = "dist\LocalMulti-Setup-${{ steps.ver.outputs.version }}-win64.exe"
+          $p = Start-Process -FilePath $setup -ArgumentList @("--silent-install", $tmp) -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "Setup exited with $($p.ExitCode)" }
+          foreach ($f in @("LocalMulti.exe", "localmulti-daemon.exe", "localmulti_bridge.dll")) {
+            if (-not (Test-Path (Join-Path $tmp $f))) { throw "Missing $f after install" }
+          }
+          Remove-Item $tmp -Recurse -Force
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.ver.outputs.version }}
+          name: LocalMulti ${{ steps.ver.outputs.version }}
+          generate_release_notes: true
+          files: |
+            dist/LocalMulti-Setup-${{ steps.ver.outputs.version }}-win64.exe
+            dist/LocalMulti-Portable-${{ steps.ver.outputs.version }}-win64.zip
+            dist/SHA256SUMS.txt

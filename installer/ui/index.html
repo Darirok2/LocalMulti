@@ -1,0 +1,197 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Установка LocalMulti</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <div class="window-frame">
+    <!-- Animated Network SVG Backdrop -->
+    <svg class="bg-network" viewBox="0 0 740 500" preserveAspectRatio="none" aria-hidden="true">
+      <defs>
+        <radialGradient id="glowBlue" cx="50%" cy="50%" r="50%">
+          <stop offset="0%" stop-color="#3b82f6" stop-opacity="0.18" />
+          <stop offset="100%" stop-color="#3b82f6" stop-opacity="0" />
+        </radialGradient>
+      </defs>
+      <circle cx="590" cy="140" r="190" fill="url(#glowBlue)" />
+      <g class="net-lines">
+        <path class="pulse-link" d="M85 380 L235 280 L430 330 L610 155" />
+        <path class="pulse-link delay-1" d="M235 280 L310 120 L515 95 L610 155" />
+        <path class="pulse-link delay-2" d="M430 330 L585 405 L665 265 L610 155" />
+      </g>
+      <g class="net-nodes">
+        <circle cx="610" cy="155" r="4" class="node-core" />
+        <circle cx="610" cy="155" r="14" class="node-ring" />
+        <circle cx="610" cy="155" r="28" class="node-ring delay-1" />
+        <circle cx="235" cy="280" r="3" class="node-core" />
+        <circle cx="430" cy="330" r="3" class="node-core" />
+        <circle cx="310" cy="120" r="2.5" class="node-core" />
+        <circle cx="585" cy="405" r="2.5" class="node-core" />
+      </g>
+    </svg>
+
+    <!-- Custom Frameless Titlebar -->
+    <header class="titlebar" id="titlebar">
+      <div class="titlebar-left" data-tauri-drag-region>
+        <span class="mini-pulse-dot"></span>
+        <span class="titlebar-name">LocalMulti Setup</span>
+        <span id="versionTag" class="version-pill">v0.2.0</span>
+      </div>
+      <div class="window-controls">
+        <button id="minBtn" class="win-btn" type="button" title="Свернуть">—</button>
+        <button id="closeBtn" class="win-btn win-close" type="button" title="Закрыть">✕</button>
+      </div>
+    </header>
+
+    <!-- Step Indicator -->
+    <div class="stepper">
+      <div class="step-pill active" data-step-dot="1">1. Старт</div>
+      <div class="step-line"></div>
+      <div class="step-pill" data-step-dot="2">2. Параметры</div>
+      <div class="step-line"></div>
+      <div class="step-pill" data-step-dot="3">3. Установка</div>
+      <div class="step-line"></div>
+      <div class="step-pill" data-step-dot="4">4. Готово</div>
+    </div>
+
+    <div id="errorBox" class="error-toast hidden"></div>
+
+    <!-- Pages Container -->
+    <main class="stage">
+      <!-- STEP 1: WELCOME -->
+      <section id="step1" class="step-page active">
+        <div class="welcome-hero">
+          <div class="emblem-wrap">
+            <div class="emblem-pulse"></div>
+            <div class="emblem-box">
+              <svg viewBox="0 0 48 48" class="emblem-svg">
+                <rect x="10" y="10" width="8" height="28" rx="2" fill="#e6eaf0" />
+                <rect x="10" y="30" width="22" height="8" rx="2" fill="#e6eaf0" />
+                <circle cx="33" cy="17" r="7" fill="#3b82f6" />
+              </svg>
+            </div>
+          </div>
+
+          <div class="welcome-text">
+            <h1>Добро пожаловать в LocalMulti</h1>
+            <p class="subtitle">
+              Быстрый LAN-лаунчер, P2P-синхронизация модов и безопасный сетевой мост для игр с друзьями по локальной сети, Radmin VPN или Porthole.
+            </p>
+          </div>
+        </div>
+
+        <div class="feature-row">
+          <div class="feature-card">
+            <span class="feature-title">Zero-Overwrite</span>
+            <span class="feature-desc">Папка игры и моды остаются нетронутыми</span>
+          </div>
+          <div class="feature-card">
+            <span class="feature-title">Автопоиск в LAN</span>
+            <span class="feature-desc">Wi-Fi, Radmin VPN и туннель Porthole</span>
+          </div>
+          <div class="feature-card">
+            <span class="feature-title">SHA-256 Моды</span>
+            <span class="feature-desc">Проверка и P2P-докачка от хоста</span>
+          </div>
+        </div>
+
+        <div class="footer-actions">
+          <button id="customSetupBtn" class="btn btn-secondary" type="button">Настроить путь…</button>
+          <button id="quickInstallBtn" class="btn btn-primary btn-glow" type="button">Быстрая установка</button>
+        </div>
+      </section>
+
+      <!-- STEP 2: OPTIONS -->
+      <section id="step2" class="step-page">
+        <div class="page-head">
+          <h2>Параметры установки</h2>
+          <p class="subtitle">Установка не требует прав администратора и не затрагивает файлы игр.</p>
+        </div>
+
+        <div class="options-card">
+          <label class="path-label">Папка установки</label>
+          <div class="path-row">
+            <input id="installDirInput" type="text" class="mono" />
+            <button id="browseDirBtn" class="btn btn-secondary" type="button">Обзор…</button>
+          </div>
+
+          <div class="checks-grid">
+            <label class="check-item">
+              <input id="chkDesktop" type="checkbox" checked />
+              <span>Создать ярлык на Рабочем столе</span>
+            </label>
+            <label class="check-item">
+              <input id="chkStartMenu" type="checkbox" checked />
+              <span>Добавить в меню «Пуск»</span>
+            </label>
+            <label class="check-item">
+              <input id="chkRegister" type="checkbox" checked />
+              <span>Регистрация в «Приложения и возможности»</span>
+            </label>
+            <label class="check-item">
+              <input id="chkAutoLaunch" type="checkbox" checked />
+              <span>Запустить LocalMulti после установки</span>
+            </label>
+          </div>
+        </div>
+
+        <div class="footer-actions">
+          <button id="backToStep1Btn" class="btn btn-secondary" type="button">← Назад</button>
+          <button id="startInstallBtn" class="btn btn-primary btn-glow" type="button">Установить</button>
+        </div>
+      </section>
+
+      <!-- STEP 3: INSTALLING -->
+      <section id="step3" class="step-page">
+        <div class="page-head">
+          <h2>Установка LocalMulti</h2>
+          <p id="installDetailText" class="subtitle mono">Подготовка к распаковке…</p>
+        </div>
+
+        <div class="progress-panel">
+          <div class="progress-meta">
+            <span>Прогресс</span>
+            <span id="progressPercentText" class="mono">0%</span>
+          </div>
+          <div class="progress-track">
+            <div id="progressFill" class="progress-fill">
+              <div class="progress-shimmer"></div>
+            </div>
+          </div>
+
+          <ul class="task-list">
+            <li id="taskItem1" class="task-item"><span class="task-dot"></span><span>Проверка целостности SHA-256 пакета</span></li>
+            <li id="taskItem2" class="task-item"><span class="task-dot"></span><span>Распаковка лаунчера, демона и сетевого моста</span></li>
+            <li id="taskItem3" class="task-item"><span class="task-dot"></span><span>Создание ярлыков и модуля удаления</span></li>
+            <li id="taskItem4" class="task-item"><span class="task-dot"></span><span>Финализация установки</span></li>
+          </ul>
+        </div>
+      </section>
+
+      <!-- STEP 4: FINISH -->
+      <section id="step4" class="step-page">
+        <div class="finish-center">
+          <div class="success-circle">
+            <svg viewBox="0 0 52 52" class="success-svg">
+              <circle cx="26" cy="26" r="23" class="success-ring" />
+              <path d="M15 27 L23 35 L37 19" class="success-check" />
+            </svg>
+          </div>
+          <h2>LocalMulti установлен!</h2>
+          <p id="finishedPathText" class="subtitle mono"></p>
+        </div>
+
+        <div class="footer-actions center-actions">
+          <button id="finishCloseBtn" class="btn btn-secondary" type="button">Готово</button>
+          <button id="launchAppBtn" class="btn btn-success btn-glow" type="button">Запустить LocalMulti</button>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <script src="app.js"></script>
+</body>
+</html>

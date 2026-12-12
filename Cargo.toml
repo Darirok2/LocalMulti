@@ -1,0 +1,14 @@
+[workspace]
+resolver = "2"
+members = [
+    "core/protocol",
+    "core/transport",
+    "core/daemon",
+    "native/bridge",
+    "app/src-tauri",
+    "installer/src-tauri",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"

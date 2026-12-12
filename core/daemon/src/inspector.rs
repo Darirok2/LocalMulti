@@ -1,0 +1,875 @@
+use localmulti_protocol::{
+    sanitize_text, GameArtwork, GameInspection, ModEntry, ModManifest, MAX_GAME_NAME_LEN,
+    MAX_MOD_COUNT,
+};
+use sha2::{Digest, Sha256};
+use std::collections::BTreeSet;
+use std::fs::{self, File};
+use std::io::Read;
+use std::path::{Path, PathBuf};
+
+const MAX_MOD_FILE_HASH_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_ACF_FILE_BYTES: u64 = 512 * 1024;
+
+pub fn clean_display_path(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    if let Some(stripped) = raw.strip_prefix(r"\\?\") {
+        stripped.to_string()
+    } else {
+        raw.to_string()
+    }
+}
+
+pub fn make_game_id(game_dir: &Path) -> String {
+    let normalized = clean_display_path(game_dir).to_ascii_lowercase();
+    let mut hasher = Sha256::new();
+    hasher.update(normalized.as_bytes());
+    let digest = hasher.finalize();
+    hex_encode(&digest[..8])
+}
+
+/// Inspects a game directory strictly read-only. Never creates or modifies files in `game_dir`.
+pub fn inspect_game_dir(dir: &Path) -> Result<GameInspection, String> {
+    inspect_game_dir_with_library(dir, None)
+}
+
+/// Inspects a game directory strictly read-only and merges mods from LocalMulti's isolated library.
+pub fn inspect_game_dir_with_library(
+    dir: &Path,
+    local_mod_dir: Option<&Path>,
+) -> Result<GameInspection, String> {
+    if !dir.exists() {
+        return Err(format!("Папка игры не найдена: {}", dir.display()));
+    }
+    if !dir.is_dir() {
+        return Err(format!(
+            "Указанный путь не является папкой: {}",
+            dir.display()
+        ));
+    }
+
+    let canonical_dir = fs::canonicalize(dir)
+        .map_err(|e| format!("Не удалось открыть папку игры {}: {e}", dir.display()))?;
+    let clean_dir = clean_display_path(&canonical_dir);
+
+    let folder_name = canonical_dir
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("Unknown Game");
+
+    let game_name = sanitize_text(folder_name, MAX_GAME_NAME_LEN);
+    let executable_path = find_executable(&canonical_dir, folder_name)
+        .ok_or_else(|| "В корне папки игры не найден исполняемый файл (.exe)".to_string())?;
+
+    let engine = detect_engine(&canonical_dir);
+    let steam_app_id = detect_steam_app_id(&canonical_dir, folder_name);
+    let networking_stack = detect_networking_stack(&canonical_dir);
+    let recommended_mode = recommend_mode(&networking_stack);
+    let mod_manifest = scan_mods(&canonical_dir, local_mod_dir)?;
+    let artwork = find_steam_artwork(&canonical_dir, steam_app_id.as_deref());
+    let has_anti_cheat = detect_anti_cheat(&canonical_dir);
+
+    Ok(GameInspection {
+        game_name,
+        game_dir: clean_dir,
+        executable_path: clean_display_path(&executable_path),
+        engine,
+        steam_app_id,
+        networking_stack,
+        recommended_mode,
+        mod_manifest,
+        artwork,
+        has_anti_cheat,
+    })
+}
+
+fn find_executable(dir: &Path, folder_name: &str) -> Option<PathBuf> {
+    let entries = fs::read_dir(dir).ok()?;
+    let preferred_name = format!("{}.exe", folder_name).to_ascii_lowercase();
+
+    let mut best_candidate: Option<(u64, PathBuf)> = None;
+    for entry in entries.flatten() {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if !ft.is_file() || ft.is_symlink() {
+            continue;
+        }
+        let path = entry.path();
+        let Some(file_name) = path.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        let lower = file_name.to_ascii_lowercase();
+        if !lower.ends_with(".exe") {
+            continue;
+        }
+        if lower.starts_with("unitycrashhandler")
+            || lower.starts_with("crashreportclient")
+            || lower.starts_with("unins")
+            || lower.starts_with("vc_redist")
+        {
+            continue;
+        }
+        if lower == preferred_name {
+            return Some(path);
+        }
+        let size = entry.metadata().map(|m| m.len()).unwrap_or(0);
+        match &best_candidate {
+            Some((best_size, _)) if *best_size >= size => {}
+            _ => best_candidate = Some((size, path)),
+        }
+    }
+
+    best_candidate.map(|(_, path)| path)
+}
+
+fn detect_engine(dir: &Path) -> String {
+    let has_unity_player = dir.join("UnityPlayer.dll").is_file()
+        || has_dir_matching(dir, |name| name.to_ascii_lowercase().ends_with("_data"));
+
+    if has_unity_player {
+        if dir.join("CoreCLR").is_dir() {
+            return "Unity (CoreCLR)".to_string();
+        }
+        if dir.join("GameAssembly.dll").is_file() {
+            return "Unity (IL2CPP)".to_string();
+        }
+        if dir.join("MonoBleedingEdge").is_dir() {
+            return "Unity (Mono)".to_string();
+        }
+        return "Unity".to_string();
+    }
+
+    if dir.join("Engine").join("Binaries").is_dir() {
+        return "Unreal Engine".to_string();
+    }
+
+    if has_file_matching(dir, |name| name.to_ascii_lowercase().ends_with(".pck")) {
+        return "Godot".to_string();
+    }
+
+    "Native / Unknown".to_string()
+}
+
+fn detect_steam_app_id(dir: &Path, folder_name: &str) -> Option<String> {
+    let appid_txt = dir.join("steam_appid.txt");
+    if appid_txt.is_file() {
+        if let Ok(content) = fs::read_to_string(&appid_txt) {
+            let digits: String = content
+                .trim()
+                .chars()
+                .take_while(|c| c.is_ascii_digit())
+                .collect();
+            if !digits.is_empty() {
+                return Some(digits);
+            }
+        }
+    }
+
+    // Check ..\..\appmanifest_*.acf (Steam\steamapps\common\<Game> -> Steam\steamapps)
+    let steamapps_dir = dir.parent()?.parent()?;
+    let entries = fs::read_dir(steamapps_dir).ok()?;
+    let target_installdir = folder_name.to_ascii_lowercase();
+
+    for entry in entries.flatten() {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if !ft.is_file() || ft.is_symlink() {
+            continue;
+        }
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        let lower = name.to_ascii_lowercase();
+        if !lower.starts_with("appmanifest_") || !lower.ends_with(".acf") {
+            continue;
+        }
+        let meta = entry.metadata().ok()?;
+        if meta.len() > MAX_ACF_FILE_BYTES {
+            continue;
+        }
+        let Ok(content) = fs::read_to_string(&path) else {
+            continue;
+        };
+        let installdir = extract_acf_value(&content, "installdir");
+        if installdir
+            .as_deref()
+            .map(|s| s.eq_ignore_ascii_case(&target_installdir))
+            == Some(true)
+        {
+            if let Some(appid) = extract_acf_value(&content, "appid") {
+                return Some(appid);
+            }
+        }
+    }
+
+    None
+}
+
+fn extract_acf_value(content: &str, key: &str) -> Option<String> {
+    let needle = format!("\"{}\"", key.to_ascii_lowercase());
+    for line in content.lines() {
+        let trimmed = line.trim();
+        let lower = trimmed.to_ascii_lowercase();
+        if let Some(rest) = lower.strip_prefix(&needle) {
+            let original_rest = &trimmed[needle.len()..];
+            let _ = rest;
+            let mut parts = original_rest.split('"');
+            let _between = parts.next()?;
+            let value = parts.next()?.trim();
+            if !value.is_empty() {
+                return Some(value.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn detect_networking_stack(dir: &Path) -> Vec<String> {
+    let mut probe_dirs = vec![dir.to_path_buf(), dir.join("Managed"), dir.join("Plugins")];
+
+    if let Ok(entries) = fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                let name = path
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                if name.ends_with("_data") {
+                    probe_dirs.push(path.join("Managed"));
+                    probe_dirs.push(path.join("Plugins"));
+                    probe_dirs.push(path.join("Plugins").join("x86_64"));
+                }
+            }
+        }
+    }
+
+    let mut file_names = BTreeSet::new();
+    let mut steamworks_sdk_ver: Option<String> = None;
+
+    for probe in probe_dirs {
+        let Ok(entries) = fs::read_dir(&probe) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if !ft.is_file() || ft.is_symlink() {
+                continue;
+            }
+            let Some(name) = entry.file_name().to_str().map(|s| s.to_ascii_lowercase()) else {
+                continue;
+            };
+            if name == "steamworks.net.txt" {
+                if let Ok(txt) = fs::read_to_string(entry.path()) {
+                    for line in txt.lines() {
+                        if let Some(ver) = line.strip_prefix("Steamworks SDK Version:") {
+                            let clean = sanitize_text(ver, 16);
+                            if !clean.is_empty() {
+                                steamworks_sdk_ver = Some(clean);
+                            }
+                        }
+                    }
+                }
+            }
+            file_names.insert(name);
+        }
+    }
+
+    let mut stack = Vec::new();
+    if file_names.contains("steam_api64.dll")
+        || file_names.contains("steam_api.dll")
+        || file_names.contains("com.rlabrecque.steamworks.net.dll")
+    {
+        if let Some(ver) = steamworks_sdk_ver {
+            stack.push(format!("Steamworks {ver}"));
+        } else {
+            stack.push("Steamworks".to_string());
+        }
+    }
+    if file_names
+        .iter()
+        .any(|n| n.starts_with("purrnet.") && n.ends_with(".dll"))
+    {
+        stack.push("PurrNet".to_string());
+    }
+    if file_names.contains("litenetlib.dll") {
+        stack.push("LiteNetLib".to_string());
+    }
+    if file_names
+        .iter()
+        .any(|n| n.starts_with("eossdk") && n.ends_with(".dll"))
+    {
+        stack.push("Epic Online Services".to_string());
+    }
+    if file_names.contains("mirror.dll") {
+        stack.push("Mirror".to_string());
+    }
+    if file_names.contains("fishnet.runtime.dll") {
+        stack.push("FishNet".to_string());
+    }
+    if file_names.contains("unity.netcode.runtime.dll") {
+        stack.push("Unity Netcode (NGO)".to_string());
+    }
+    if file_names
+        .iter()
+        .any(|n| n.starts_with("photon") && n.ends_with(".dll"))
+    {
+        stack.push("Photon".to_string());
+    }
+
+    stack
+}
+
+fn recommend_mode(stack: &[String]) -> String {
+    if stack.is_empty() {
+        return "Синглплеер (нужен движковый адаптер)".to_string();
+    }
+    let has_steam = stack.iter().any(|s| s.starts_with("Steamworks"));
+    let has_purr = stack.iter().any(|s| s == "PurrNet");
+    if has_steam && has_purr {
+        "Мультиплеер (Steamworks / PurrNet LAN Bridge)".to_string()
+    } else if has_steam {
+        "Мультиплеер (Steamworks LAN Bridge)".to_string()
+    } else {
+        "Мультиплеер (LAN Socket Bridge)".to_string()
+    }
+}
+
+fn scan_mods(dir: &Path, local_mod_dir: Option<&Path>) -> Result<ModManifest, String> {
+    let candidates = [
+        ("BepInEx", dir.join("BepInEx").join("plugins")),
+        ("MelonLoader", dir.join("Mods")),
+        ("Mods", dir.join("mods")),
+        ("UE4SS", dir.join("UE4SS").join("Mods")),
+    ];
+
+    let mut active_loaders = Vec::new();
+    let mut mods = Vec::new();
+
+    for (loader_name, mod_root) in candidates {
+        if !mod_root.is_dir() {
+            continue;
+        }
+        // Avoid double-scanning `Mods` vs `mods` on case-insensitive Windows filesystem
+        if loader_name == "Mods" && dir.join("Mods").is_dir() {
+            continue;
+        }
+        active_loaders.push(loader_name);
+        collect_mod_files(dir, &mod_root, "game", None, &mut mods)?;
+    }
+
+    if let Some(lib_dir) = local_mod_dir {
+        if lib_dir.is_dir() {
+            let before = mods.len();
+            collect_mod_files(
+                lib_dir,
+                lib_dir,
+                "localmulti",
+                Some("LocalMulti"),
+                &mut mods,
+            )?;
+            if mods.len() > before {
+                active_loaders.push("LocalMulti");
+            }
+        }
+    }
+
+    mods.sort_by(|a, b| {
+        a.relative_path
+            .to_ascii_lowercase()
+            .cmp(&b.relative_path.to_ascii_lowercase())
+    });
+
+    let loader = if active_loaders.is_empty() {
+        "Нет мод-лоадера".to_string()
+    } else {
+        active_loaders.join(" + ")
+    };
+
+    let manifest_hash = compute_manifest_hash(&loader, &mods);
+
+    Ok(ModManifest {
+        loader,
+        mods,
+        manifest_hash,
+    })
+}
+
+fn collect_mod_files(
+    base_root: &Path,
+    current_dir: &Path,
+    source_tag: &str,
+    rel_prefix: Option<&str>,
+    out: &mut Vec<ModEntry>,
+) -> Result<(), String> {
+    if out.len() >= MAX_MOD_COUNT {
+        return Ok(());
+    }
+    let Ok(entries) = fs::read_dir(current_dir) else {
+        return Ok(());
+    };
+
+    for entry in entries.flatten() {
+        if out.len() >= MAX_MOD_COUNT {
+            break;
+        }
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        // Never follow symlinks / reparse points
+        if ft.is_symlink() {
+            continue;
+        }
+        let path = entry.path();
+        if ft.is_dir() {
+            collect_mod_files(base_root, &path, source_tag, rel_prefix, out)?;
+        } else if ft.is_file() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            let lower = name.to_ascii_lowercase();
+            if lower.ends_with(".log")
+                || lower.ends_with(".old")
+                || lower.ends_with(".tmp")
+                || lower.contains(".tmp.")
+            {
+                continue;
+            }
+            let size_bytes = entry.metadata().map(|m| m.len()).unwrap_or(0);
+            let stripped = path
+                .strip_prefix(base_root)
+                .unwrap_or(&path)
+                .to_string_lossy()
+                .replace('\\', "/");
+            let rel = match rel_prefix {
+                Some(prefix) => format!("{prefix}/{stripped}"),
+                None => stripped,
+            };
+            let sha256 = hash_file_or_meta(&path, size_bytes)?;
+            out.push(ModEntry {
+                name: sanitize_text(&name, 128),
+                relative_path: sanitize_text(&rel, 256),
+                version_hint: None,
+                sha256,
+                size_bytes,
+                source: source_tag.to_string(),
+            });
+        }
+    }
+    Ok(())
+}
+
+pub fn detect_anti_cheat(dir: &Path) -> bool {
+    let markers = [
+        "EasyAntiCheat",
+        "BattlEye",
+        "AntiCheatExpert",
+        "vgc.exe",
+        "vgk.sys",
+        "EasyAntiCheat_EOS.exe",
+    ];
+    for m in markers {
+        if dir.join(m).exists() {
+            return true;
+        }
+    }
+    false
+}
+
+pub fn find_steam_artwork(game_dir: &Path, steam_app_id: Option<&str>) -> GameArtwork {
+    let Some(app_id) = steam_app_id else {
+        return GameArtwork::default();
+    };
+    if !app_id.chars().all(|c| c.is_ascii_digit()) {
+        return GameArtwork::default();
+    }
+
+    let mut cache_roots: Vec<PathBuf> = Vec::new();
+    for ancestor in game_dir.ancestors().take(5) {
+        let candidate = ancestor.join("appcache").join("librarycache");
+        if candidate.is_dir() {
+            cache_roots.push(candidate);
+        }
+    }
+    for default_root in [
+        r"C:\Program Files (x86)\Steam\appcache\librarycache",
+        r"C:\Program Files\Steam\appcache\librarycache",
+    ] {
+        let p = PathBuf::from(default_root);
+        if p.is_dir() && !cache_roots.contains(&p) {
+            cache_roots.push(p);
+        }
+    }
+
+    let mut artwork = GameArtwork::default();
+    for cache_root in cache_roots {
+        // Legacy flat naming in librarycache root
+        let legacy_checks = [
+            (
+                format!("{app_id}_library_600x900.jpg"),
+                &mut artwork.capsule_path,
+            ),
+            (format!("{app_id}_header.jpg"), &mut artwork.header_path),
+            (format!("{app_id}_library_hero.jpg"), &mut artwork.hero_path),
+            (format!("{app_id}_logo.png"), &mut artwork.logo_path),
+        ];
+        for (file, slot) in legacy_checks {
+            if slot.is_none() {
+                let p = cache_root.join(file);
+                if p.is_file() {
+                    *slot = Some(clean_display_path(&p));
+                }
+            }
+        }
+
+        // Modern Steam librarycache/<app_id>/<hash>/layout
+        let app_dir = cache_root.join(app_id);
+        if app_dir.is_dir() {
+            scan_artwork_dir(&app_dir, 0, &mut artwork);
+        }
+
+        if artwork.capsule_path.is_some()
+            && artwork.header_path.is_some()
+            && artwork.hero_path.is_some()
+            && artwork.logo_path.is_some()
+        {
+            break;
+        }
+    }
+
+    artwork
+}
+
+fn scan_artwork_dir(dir: &Path, depth: u8, artwork: &mut GameArtwork) {
+    if depth > 2 {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if ft.is_symlink() {
+            continue;
+        }
+        let path = entry.path();
+        if ft.is_dir() {
+            scan_artwork_dir(&path, depth + 1, artwork);
+        } else if ft.is_file() {
+            let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            match name.to_ascii_lowercase().as_str() {
+                "library_capsule.jpg" | "library_600x900.jpg" if artwork.capsule_path.is_none() => {
+                    artwork.capsule_path = Some(clean_display_path(&path));
+                }
+                "library_header.jpg" | "header.jpg" if artwork.header_path.is_none() => {
+                    artwork.header_path = Some(clean_display_path(&path));
+                }
+                "library_hero.jpg" if artwork.hero_path.is_none() => {
+                    artwork.hero_path = Some(clean_display_path(&path));
+                }
+                "logo.png" if artwork.logo_path.is_none() => {
+                    artwork.logo_path = Some(clean_display_path(&path));
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+const MAX_SCAN_GAMES: usize = 100;
+
+pub fn scan_directory_recursive(root_dir: &Path, max_depth: u8) -> Result<Vec<PathBuf>, String> {
+    if !root_dir.exists() || !root_dir.is_dir() {
+        return Err(format!(
+            "Папка для сканирования не найдена: {}",
+            root_dir.display()
+        ));
+    }
+    let canonical_root = fs::canonicalize(root_dir)
+        .map_err(|e| format!("Не удалось открыть папку {}: {e}", root_dir.display()))?;
+    let clamped_depth = max_depth.clamp(1, 4);
+    let mut found = Vec::new();
+    scan_dir_walk(&canonical_root, 0, clamped_depth, &mut found);
+    Ok(found)
+}
+
+fn scan_dir_walk(dir: &Path, depth: u8, max_depth: u8, found: &mut Vec<PathBuf>) {
+    if found.len() >= MAX_SCAN_GAMES || depth > max_depth {
+        return;
+    }
+
+    if is_likely_game_root(dir, depth == 0) {
+        found.push(dir.to_path_buf());
+        return;
+    }
+
+    if depth == max_depth {
+        return;
+    }
+
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        if found.len() >= MAX_SCAN_GAMES {
+            break;
+        }
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if !ft.is_dir() || ft.is_symlink() {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+        if should_skip_scan_dir(&name) {
+            continue;
+        }
+        scan_dir_walk(&entry.path(), depth + 1, max_depth, found);
+    }
+}
+
+fn should_skip_scan_dir(lower_name: &str) -> bool {
+    lower_name.starts_with('.')
+        || lower_name.ends_with("_data")
+        || matches!(
+            lower_name,
+            "coreclr"
+                | "managed"
+                | "monobleedingedge"
+                | "plugins"
+                | "engine"
+                | "bepinex"
+                | "mods"
+                | "ue4ss"
+                | "_commonredist"
+                | "redist"
+                | "directx"
+                | "support"
+                | "node_modules"
+                | "windows"
+                | "system32"
+                | "$recycle.bin"
+                | "steamworks shared"
+        )
+}
+
+fn is_likely_game_root(dir: &Path, is_explicit_root: bool) -> bool {
+    let folder_name = dir.file_name().and_then(|s| s.to_str()).unwrap_or("");
+    let Some(exe) = find_executable(dir, folder_name) else {
+        return false;
+    };
+    if is_explicit_root {
+        return true;
+    }
+
+    let engine = detect_engine(dir);
+    if engine != "Native / Unknown" {
+        return true;
+    }
+    let stack = detect_networking_stack(dir);
+    if !stack.is_empty() {
+        return true;
+    }
+
+    let exe_stem = exe.file_stem().and_then(|s| s.to_str()).unwrap_or("");
+    !folder_name.is_empty() && exe_stem.eq_ignore_ascii_case(folder_name)
+}
+
+fn hash_file_or_meta(path: &Path, size_bytes: u64) -> Result<String, String> {
+    if size_bytes > MAX_MOD_FILE_HASH_BYTES {
+        let mut hasher = Sha256::new();
+        hasher.update(b"oversize:");
+        hasher.update(size_bytes.to_le_bytes());
+        return Ok(hex_encode(&hasher.finalize()));
+    }
+
+    let mut file = File::open(path)
+        .map_err(|e| format!("Ошибка чтения файла мода {}: {e}", path.display()))?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 16384];
+    loop {
+        let read = file
+            .read(&mut buf)
+            .map_err(|e| format!("Ошибка чтения {}: {e}", path.display()))?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buf[..read]);
+    }
+    Ok(hex_encode(&hasher.finalize()))
+}
+
+fn compute_manifest_hash(loader: &str, mods: &[ModEntry]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(loader.as_bytes());
+    hasher.update(b"|");
+    for m in mods {
+        hasher.update(m.relative_path.to_ascii_lowercase().as_bytes());
+        hasher.update(b"=");
+        hasher.update(m.sha256.as_bytes());
+        hasher.update(b";");
+    }
+    hex_encode(&hasher.finalize())
+}
+
+fn has_dir_matching<F: Fn(&str) -> bool>(dir: &Path, pred: F) -> bool {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        if let Ok(ft) = entry.file_type() {
+            if ft.is_dir() && !ft.is_symlink() {
+                if let Some(name) = entry.file_name().to_str() {
+                    if pred(name) {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+fn has_file_matching<F: Fn(&str) -> bool>(dir: &Path, pred: F) -> bool {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        if let Ok(ft) = entry.file_type() {
+            if ft.is_file() && !ft.is_symlink() {
+                if let Some(name) = entry.file_name().to_str() {
+                    if pred(name) {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+pub fn hex_encode(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn make_temp_dir(label: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("localmulti_test_{label}_{nanos}"));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn inspects_synthetic_unity_coreclr_with_bepinex_mods() {
+        let root = make_temp_dir("synth_unity");
+        let game_dir = root.join("TestGame");
+        fs::create_dir_all(game_dir.join("CoreCLR")).unwrap();
+        fs::create_dir_all(
+            game_dir
+                .join("TestGame_Data")
+                .join("Plugins")
+                .join("x86_64"),
+        )
+        .unwrap();
+        fs::create_dir_all(game_dir.join("BepInEx").join("plugins").join("MyMod")).unwrap();
+
+        fs::write(game_dir.join("TestGame.exe"), b"MZ").unwrap();
+        fs::write(game_dir.join("UnityPlayer.dll"), b"unity").unwrap();
+        fs::write(game_dir.join("steam_appid.txt"), b"123456\n").unwrap();
+        fs::write(
+            game_dir
+                .join("TestGame_Data")
+                .join("Plugins")
+                .join("x86_64")
+                .join("steam_api64.dll"),
+            b"steam",
+        )
+        .unwrap();
+        fs::write(
+            game_dir
+                .join("BepInEx")
+                .join("plugins")
+                .join("MyMod")
+                .join("CoolMod.dll"),
+            b"mod-bytes",
+        )
+        .unwrap();
+
+        let result = inspect_game_dir(&game_dir).unwrap();
+        assert_eq!(result.game_name, "TestGame");
+        assert_eq!(result.engine, "Unity (CoreCLR)");
+        assert_eq!(result.steam_app_id.as_deref(), Some("123456"));
+        assert!(result.networking_stack.iter().any(|s| s == "Steamworks"));
+        assert_eq!(result.mod_manifest.loader, "BepInEx");
+        assert_eq!(result.mod_manifest.mods.len(), 1);
+        assert_eq!(
+            result.mod_manifest.mods[0].relative_path,
+            "BepInEx/plugins/MyMod/CoolMod.dll"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn inspects_love_locks_read_only_if_present() {
+        let love_locks = Path::new(r"C:\Program Files (x86)\Steam\steamapps\common\Love Locks");
+        if !love_locks.is_dir() {
+            return;
+        }
+        let result = inspect_game_dir(love_locks).unwrap();
+        assert_eq!(result.game_name, "Love Locks");
+        assert_eq!(result.engine, "Unity (CoreCLR)");
+        assert_eq!(result.steam_app_id.as_deref(), Some("5288650"));
+        assert!(result.executable_path.ends_with("Love Locks.exe"));
+        assert!(result
+            .networking_stack
+            .iter()
+            .any(|s| s.starts_with("Steamworks")));
+        assert!(result.networking_stack.iter().any(|s| s == "PurrNet"));
+        assert!(result.networking_stack.iter().any(|s| s == "LiteNetLib"));
+        assert!(!result.has_anti_cheat);
+        assert!(result.artwork.capsule_path.is_some());
+        assert!(result.artwork.hero_path.is_some());
+    }
+
+    #[test]
+    fn recursive_scan_finds_nested_games_without_entering_game_subfolders() {
+        let root = make_temp_dir("rec_scan");
+        let g1 = root.join("GameOne");
+        let g2 = root.join("Category").join("GameTwo");
+        fs::create_dir_all(g1.join("CoreCLR")).unwrap();
+        fs::create_dir_all(g1.join("GameOne_Data")).unwrap();
+        fs::create_dir_all(g2.join("Engine").join("Binaries")).unwrap();
+
+        fs::write(g1.join("GameOne.exe"), b"MZ").unwrap();
+        fs::write(g1.join("UnityPlayer.dll"), b"u").unwrap();
+        fs::write(g2.join("GameTwo.exe"), b"MZ").unwrap();
+
+        let found = scan_directory_recursive(&root, 3).unwrap();
+        assert_eq!(found.len(), 2);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+}

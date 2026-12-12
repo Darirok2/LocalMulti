@@ -1,0 +1,1045 @@
+(() => {
+  "use strict";
+
+  const { invoke } = window.__TAURI__.core;
+  const { listen } = window.__TAURI__.event;
+
+  let state = null;
+  let adapters = [];
+  let portholeStatus = null;
+  let bridgesStatus = null;
+  let currentView = "library"; // "library" | "game"
+  let selectedGameId = null;
+  let activeTab = "lobby"; // "lobby" | "mods" | "diag"
+  let modLibraryDir = "";
+
+  const artworkCache = new Map();
+
+  const el = {
+    backToLibBtn: document.getElementById("backToLibBtn"),
+    instanceBadge: document.getElementById("instanceBadge"),
+    playerNameInput: document.getElementById("playerNameInput"),
+    adapterSelect: document.getElementById("adapterSelect"),
+    loopbackCheck: document.getElementById("loopbackCheck"),
+    scanDirBtn: document.getElementById("scanDirBtn"),
+    spawnSecondBtn: document.getElementById("spawnSecondBtn"),
+    portholePill: document.getElementById("portholePill"),
+    portholeStatusText: document.getElementById("portholeStatusText"),
+    daemonStatusPill: document.getElementById("daemonStatusPill"),
+    daemonStatusText: document.getElementById("daemonStatusText"),
+
+    errorBanner: document.getElementById("errorBanner"),
+    infoBanner: document.getElementById("infoBanner"),
+
+    libraryView: document.getElementById("libraryView"),
+    libraryStats: document.getElementById("libraryStats"),
+    librarySearchInput: document.getElementById("librarySearchInput"),
+    addSingleGameBtn: document.getElementById("addSingleGameBtn"),
+    libraryScanBtn: document.getElementById("libraryScanBtn"),
+    gamesGrid: document.getElementById("gamesGrid"),
+    emptyLibraryHint: document.getElementById("emptyLibraryHint"),
+    emptyScanBtn: document.getElementById("emptyScanBtn"),
+
+    gameView: document.getElementById("gameView"),
+    heroBgImg: document.getElementById("heroBgImg"),
+    heroLogoImg: document.getElementById("heroLogoImg"),
+    heroTitle: document.getElementById("heroTitle"),
+    heroEngineBadge: document.getElementById("heroEngineBadge"),
+    heroAppIdBadge: document.getElementById("heroAppIdBadge"),
+    heroStackBadge: document.getElementById("heroStackBadge"),
+    heroAntiCheatBadge: document.getElementById("heroAntiCheatBadge"),
+    heroModeLine: document.getElementById("heroModeLine"),
+    useBridgeCheck: document.getElementById("useBridgeCheck"),
+    launchGameBtn: document.getElementById("launchGameBtn"),
+    rescanGameBtn: document.getElementById("rescanGameBtn"),
+    removeGameBtn: document.getElementById("removeGameBtn"),
+
+    tabBtnLobby: document.getElementById("tabBtnLobby"),
+    tabBtnMods: document.getElementById("tabBtnMods"),
+    tabBtnDiag: document.getElementById("tabBtnDiag"),
+    tabModsCount: document.getElementById("tabModsCount"),
+    tabLobby: document.getElementById("tabLobby"),
+    tabMods: document.getElementById("tabMods"),
+    tabDiag: document.getElementById("tabDiag"),
+
+    sessionIdleView: document.getElementById("sessionIdleView"),
+    sessionActiveView: document.getElementById("sessionActiveView"),
+    roomNameInput: document.getElementById("roomNameInput"),
+    maxPlayersInput: document.getElementById("maxPlayersInput"),
+    sessionPortInput: document.getElementById("sessionPortInput"),
+    hostRoomBtn: document.getElementById("hostRoomBtn"),
+    refreshRoomsBtn: document.getElementById("refreshRoomsBtn"),
+    roomsTableBody: document.getElementById("roomsTableBody"),
+    noRoomsHint: document.getElementById("noRoomsHint"),
+    directIpInput: document.getElementById("directIpInput"),
+    directJoinBtn: document.getElementById("directJoinBtn"),
+    portholeCodeInput: document.getElementById("portholeCodeInput"),
+    portholeJoinBtn: document.getElementById("portholeJoinBtn"),
+
+    activeRoomName: document.getElementById("activeRoomName"),
+    activeRoleBadge: document.getElementById("activeRoleBadge"),
+    activeRoomAddr: document.getElementById("activeRoomAddr"),
+    copyAddrBtn: document.getElementById("copyAddrBtn"),
+    portholeExposeBtn: document.getElementById("portholeExposeBtn"),
+    portholeStopBtn: document.getElementById("portholeStopBtn"),
+    leaveOrCloseBtn: document.getElementById("leaveOrCloseBtn"),
+    portholeShareBanner: document.getElementById("portholeShareBanner"),
+    portholeShareCodeText: document.getElementById("portholeShareCodeText"),
+    copyPortholeCodeBtn: document.getElementById("copyPortholeCodeBtn"),
+    modDiffBanner: document.getElementById("modDiffBanner"),
+    modDiffText: document.getElementById("modDiffText"),
+    syncModsBtn: document.getElementById("syncModsBtn"),
+    peersCount: document.getElementById("peersCount"),
+    peersTableBody: document.getElementById("peersTableBody"),
+
+    modLibPathText: document.getElementById("modLibPathText"),
+    importModBtn: document.getElementById("importModBtn"),
+    openModLibBtn: document.getElementById("openModLibBtn"),
+    modsTableBody: document.getElementById("modsTableBody"),
+    noModsHint: document.getElementById("noModsHint"),
+
+    diagDir: document.getElementById("diagDir"),
+    diagExe: document.getElementById("diagExe"),
+    diagEngine: document.getElementById("diagEngine"),
+    diagAppId: document.getElementById("diagAppId"),
+    diagStack: document.getElementById("diagStack"),
+    diagAntiCheat: document.getElementById("diagAntiCheat"),
+    diagManifestHash: document.getElementById("diagManifestHash"),
+    diagBridgeDll: document.getElementById("diagBridgeDll"),
+    diagSteamBridgeDir: document.getElementById("diagSteamBridgeDir"),
+    diagPortholePath: document.getElementById("diagPortholePath"),
+    openSteamBridgeBtn: document.getElementById("openSteamBridgeBtn"),
+    pickPortholeBtn: document.getElementById("pickPortholeBtn"),
+    clearLogBtn: document.getElementById("clearLogBtn"),
+    logOutput: document.getElementById("logOutput"),
+  };
+
+  function appendLog(line) {
+    const ts = new Date().toLocaleTimeString("ru-RU", { hour12: false });
+    const prev = el.logOutput.textContent;
+    const next = prev ? `${prev}\n[${ts}] ${line}` : `[${ts}] ${line}`;
+    const lines = next.split("\n");
+    el.logOutput.textContent = lines.length > 200 ? lines.slice(-200).join("\n") : next;
+    el.logOutput.scrollTop = el.logOutput.scrollHeight;
+  }
+
+  function showError(msg) {
+    if (!msg) {
+      el.errorBanner.classList.add("hidden");
+      el.errorBanner.textContent = "";
+      return;
+    }
+    el.errorBanner.textContent = msg;
+    el.errorBanner.classList.remove("hidden");
+  }
+
+  function showInfo(msg) {
+    if (!msg) {
+      el.infoBanner.classList.add("hidden");
+      el.infoBanner.textContent = "";
+      return;
+    }
+    el.infoBanner.textContent = msg;
+    el.infoBanner.classList.remove("hidden");
+  }
+
+  function setDaemonStatus(ok, text) {
+    el.daemonStatusPill.classList.remove("status-connecting", "status-ok", "status-err");
+    el.daemonStatusPill.classList.add(ok ? "status-ok" : "status-err");
+    el.daemonStatusText.textContent = text;
+  }
+
+  function renderPortholePill() {
+    el.portholePill.classList.remove("status-ok", "status-warn");
+    if (!portholeStatus || !portholeStatus.available) {
+      el.portholeStatusText.textContent = "Porthole: не найден";
+      return;
+    }
+    if (portholeStatus.activeMode) {
+      el.portholePill.classList.add("status-ok");
+      el.portholeStatusText.textContent =
+        portholeStatus.activeMode === "expose" ? "Porthole: хост" : "Porthole: туннель";
+    } else {
+      el.portholePill.classList.add("status-warn");
+      el.portholeStatusText.textContent = "Porthole: готов";
+    }
+  }
+
+  async function loadArtworkInto(imgEl, filePath) {
+    if (!filePath) {
+      imgEl.classList.add("hidden");
+      imgEl.removeAttribute("src");
+      return false;
+    }
+    if (artworkCache.has(filePath)) {
+      const cached = artworkCache.get(filePath);
+      if (cached) {
+        imgEl.src = cached;
+        imgEl.classList.remove("hidden");
+        return true;
+      }
+      imgEl.classList.add("hidden");
+      return false;
+    }
+    try {
+      const dataUrl = await invoke("read_artwork_data_url", { path: filePath });
+      artworkCache.set(filePath, dataUrl);
+      imgEl.src = dataUrl;
+      imgEl.classList.remove("hidden");
+      return true;
+    } catch {
+      artworkCache.set(filePath, null);
+      imgEl.classList.add("hidden");
+      return false;
+    }
+  }
+
+  function populateAdapters(currentBindIp) {
+    while (el.adapterSelect.firstChild) {
+      el.adapterSelect.removeChild(el.adapterSelect.firstChild);
+    }
+
+    const allOpt = document.createElement("option");
+    allOpt.value = "0.0.0.0";
+    allOpt.textContent = "Все LAN/VPN (0.0.0.0)";
+    el.adapterSelect.appendChild(allOpt);
+
+    for (const adapter of adapters) {
+      const opt = document.createElement("option");
+      opt.value = adapter.ip;
+      const tag = adapter.isRecommended ? " [LAN]" : "";
+      opt.textContent = `${adapter.name} (${adapter.ip})${tag}`;
+      el.adapterSelect.appendChild(opt);
+    }
+
+    if (currentBindIp && Array.from(el.adapterSelect.options).some((o) => o.value === currentBindIp)) {
+      el.adapterSelect.value = currentBindIp;
+    } else {
+      el.adapterSelect.value = "0.0.0.0";
+    }
+  }
+
+  function getSelectedGame() {
+    if (!state || !state.games || state.games.length === 0) return null;
+    return state.games.find((g) => g.id === selectedGameId) || null;
+  }
+
+  function setView(viewName) {
+    currentView = viewName;
+    const isGame = viewName === "game" && Boolean(getSelectedGame());
+    el.libraryView.classList.toggle("hidden", isGame);
+    el.gameView.classList.toggle("hidden", !isGame);
+    el.backToLibBtn.classList.toggle("hidden", !isGame);
+    if (!isGame) {
+      currentView = "library";
+    }
+  }
+
+  function setTab(tabName) {
+    activeTab = tabName;
+    el.tabBtnLobby.classList.toggle("active", tabName === "lobby");
+    el.tabBtnMods.classList.toggle("active", tabName === "mods");
+    el.tabBtnDiag.classList.toggle("active", tabName === "diag");
+    el.tabLobby.classList.toggle("hidden", tabName !== "lobby");
+    el.tabMods.classList.toggle("hidden", tabName !== "mods");
+    el.tabDiag.classList.toggle("hidden", tabName !== "diag");
+  }
+
+  function openGamePage(gameId) {
+    selectedGameId = gameId;
+    setView("game");
+    setTab("lobby");
+    refreshModLibraryPath(gameId);
+    renderAll();
+  }
+
+  async function refreshModLibraryPath(gameId) {
+    try {
+      modLibraryDir = await invoke("get_mod_library_dir", { gameId });
+      el.modLibPathText.textContent = modLibraryDir;
+    } catch {
+      modLibraryDir = "";
+      el.modLibPathText.textContent = "";
+    }
+  }
+
+  function renderLibraryGrid() {
+    while (el.gamesGrid.firstChild) {
+      el.gamesGrid.removeChild(el.gamesGrid.firstChild);
+    }
+
+    const games = state?.games || [];
+    const rooms = state?.discoveredRooms || [];
+    const query = (el.librarySearchInput.value || "").trim().toLowerCase();
+    const filtered = query
+      ? games.filter((g) => g.inspection.gameName.toLowerCase().includes(query))
+      : games;
+
+    el.libraryStats.textContent = `Игр: ${games.length} · Комнат в LAN: ${rooms.length}`;
+    el.emptyLibraryHint.classList.toggle("hidden", games.length > 0);
+
+    for (const game of filtered) {
+      const insp = game.inspection;
+      const card = document.createElement("button");
+      card.type = "button";
+      card.className = "game-card";
+      card.addEventListener("click", () => openGamePage(game.id));
+
+      const coverWrap = document.createElement("div");
+      coverWrap.className = "game-cover-wrap";
+
+      const artPath = insp.artwork?.capsulePath || insp.artwork?.headerPath;
+      if (artPath) {
+        const img = document.createElement("img");
+        img.className = "game-cover-img hidden";
+        img.alt = insp.gameName;
+        coverWrap.appendChild(img);
+        loadArtworkInto(img, artPath);
+      } else {
+        const fb = document.createElement("div");
+        fb.className = "game-cover-fallback";
+        const ft = document.createElement("div");
+        ft.className = "game-cover-fallback-title";
+        ft.textContent = insp.gameName;
+        const fe = document.createElement("div");
+        fe.className = "muted";
+        fe.textContent = insp.engine;
+        fb.appendChild(ft);
+        fb.appendChild(fe);
+        coverWrap.appendChild(fb);
+      }
+
+      const activeRoomsCount = rooms.filter(
+        (r) =>
+          r.gameId === game.id ||
+          r.gameName.toLowerCase() === insp.gameName.toLowerCase()
+      ).length;
+      if (activeRoomsCount > 0) {
+        const pill = document.createElement("span");
+        pill.className = "game-room-pill";
+        pill.textContent = `LAN: ${activeRoomsCount}`;
+        coverWrap.appendChild(pill);
+      }
+
+      const body = document.createElement("div");
+      body.className = "game-card-body";
+      const title = document.createElement("div");
+      title.className = "game-card-title";
+      title.textContent = insp.gameName;
+
+      const meta = document.createElement("div");
+      meta.className = "game-card-meta";
+      const eng = document.createElement("span");
+      eng.textContent = insp.engine;
+      const mods = document.createElement("span");
+      mods.textContent = `Моды: ${insp.modManifest.mods.length}`;
+
+      meta.appendChild(eng);
+      meta.appendChild(mods);
+      body.appendChild(title);
+      body.appendChild(meta);
+      card.appendChild(coverWrap);
+      card.appendChild(body);
+      el.gamesGrid.appendChild(card);
+    }
+  }
+
+  function formatBytes(bytes) {
+    if (bytes < 1024) return `${bytes} B`;
+    if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+    return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+  }
+
+  function formatModDiffSummary(diff) {
+    if (!diff) return { text: "Неизвестно", badgeClass: "badge-muted" };
+    if (diff.isCompatible) return { text: "Совпадают", badgeClass: "badge-ok" };
+    const parts = [];
+    if (diff.missingOnClient.length > 0) parts.push(`-${diff.missingOnClient.length}`);
+    if (diff.extraOnClient.length > 0) parts.push(`+${diff.extraOnClient.length}`);
+    if (diff.versionMismatch.length > 0) parts.push(`≠${diff.versionMismatch.length}`);
+    return { text: `Отличия (${parts.join(" ")})`, badgeClass: "badge-warn" };
+  }
+
+  function formatModDiffDetail(diff) {
+    const lines = [];
+    if (diff.missingOnClient.length > 0) {
+      lines.push(`Не хватает: ${diff.missingOnClient.join(", ")}`);
+    }
+    if (diff.extraOnClient.length > 0) {
+      lines.push(`Лишние: ${diff.extraOnClient.join(", ")}`);
+    }
+    if (diff.versionMismatch.length > 0) {
+      lines.push(`Другие версии: ${diff.versionMismatch.join(", ")}`);
+    }
+    return lines.join(" | ");
+  }
+
+  function renderGameDetail() {
+    const game = getSelectedGame();
+    if (!game) {
+      setView("library");
+      return;
+    }
+
+    const insp = game.inspection;
+    const bgPath = insp.artwork?.heroPath || insp.artwork?.headerPath;
+    loadArtworkInto(el.heroBgImg, bgPath);
+
+    if (insp.artwork?.logoPath) {
+      loadArtworkInto(el.heroLogoImg, insp.artwork.logoPath);
+      el.heroTitle.classList.add("hidden");
+    } else {
+      el.heroLogoImg.classList.add("hidden");
+      el.heroTitle.classList.remove("hidden");
+      el.heroTitle.textContent = insp.gameName;
+    }
+
+    el.heroEngineBadge.textContent = insp.engine;
+    if (insp.steamAppId) {
+      el.heroAppIdBadge.textContent = `AppID ${insp.steamAppId}`;
+      el.heroAppIdBadge.classList.remove("hidden");
+    } else {
+      el.heroAppIdBadge.classList.add("hidden");
+    }
+    el.heroStackBadge.textContent =
+      insp.networkingStack.length > 0 ? insp.networkingStack.join(" · ") : "Singleplayer";
+    el.heroAntiCheatBadge.classList.toggle("hidden", !insp.hasAntiCheat);
+    el.heroModeLine.textContent = insp.recommendedMode;
+
+    if (insp.hasAntiCheat) {
+      el.useBridgeCheck.checked = false;
+      el.useBridgeCheck.disabled = true;
+    } else {
+      el.useBridgeCheck.disabled = false;
+    }
+
+    const mods = insp.modManifest.mods || [];
+    el.tabModsCount.textContent = String(mods.length);
+
+    // Mods table
+    while (el.modsTableBody.firstChild) {
+      el.modsTableBody.removeChild(el.modsTableBody.firstChild);
+    }
+    el.noModsHint.classList.toggle("hidden", mods.length > 0);
+    for (const m of mods) {
+      const tr = document.createElement("tr");
+      const tdPath = document.createElement("td");
+      tdPath.className = "mono";
+      tdPath.textContent = m.relativePath;
+
+      const tdSrc = document.createElement("td");
+      const srcBadge = document.createElement("span");
+      srcBadge.className = "badge " + (m.source === "localmulti" ? "badge-ok" : "badge-muted");
+      srcBadge.textContent = m.source === "localmulti" ? "LocalMulti" : "Папка игры";
+      tdSrc.appendChild(srcBadge);
+
+      const tdSize = document.createElement("td");
+      tdSize.textContent = formatBytes(m.sizeBytes || 0);
+
+      const tdHash = document.createElement("td");
+      tdHash.className = "mono muted";
+      tdHash.textContent = m.sha256.slice(0, 16);
+
+      tr.appendChild(tdPath);
+      tr.appendChild(tdSrc);
+      tr.appendChild(tdSize);
+      tr.appendChild(tdHash);
+      el.modsTableBody.appendChild(tr);
+    }
+
+    // Diagnostics
+    el.diagDir.textContent = insp.gameDir;
+    el.diagExe.textContent = insp.executablePath;
+    el.diagEngine.textContent = insp.engine;
+    el.diagAppId.textContent = insp.steamAppId || "Не определён";
+    el.diagStack.textContent =
+      insp.networkingStack.length > 0 ? insp.networkingStack.join(", ") : "Не обнаружен";
+    el.diagAntiCheat.textContent = insp.hasAntiCheat ? "Обнаружен (мост отключён)" : "Не обнаружен";
+    el.diagManifestHash.textContent = insp.modManifest.manifestHash;
+
+    if (bridgesStatus) {
+      el.diagBridgeDll.textContent = bridgesStatus.bridgeDllReady
+        ? bridgesStatus.bridgeDllPath
+        : "Не найден";
+      el.diagSteamBridgeDir.textContent =
+        bridgesStatus.steamBridgeDir +
+        (bridgesStatus.steamBridgePresent ? " (steam_api64.dll готов)" : " (ожидает steam_api64.dll)");
+    }
+    el.diagPortholePath.textContent =
+      portholeStatus?.exePath || "Не найден (можно указать вручную)";
+
+    renderSession(game);
+  }
+
+  function renderSession(game) {
+    const session = state?.session;
+    if (!session) return;
+
+    if (session.errorMessage) {
+      showError(session.errorMessage);
+    }
+
+    const isActive = session.status === "hosting" || session.status === "joined";
+    el.sessionIdleView.classList.toggle("hidden", isActive);
+    el.sessionActiveView.classList.toggle("hidden", !isActive);
+
+    if (!isActive) {
+      el.hostRoomBtn.textContent =
+        session.status === "joining" ? "Подключение…" : "Создать комнату";
+      renderDiscoveredRooms(game);
+      return;
+    }
+
+    el.activeRoomName.textContent = session.roomName || "Комната";
+    let displayAddr = session.hostAddr || "";
+    if (session.status === "hosting" && state.bindIp === "0.0.0.0" && session.sessionPort) {
+      const rec = adapters.find((a) => a.isRecommended);
+      if (rec) {
+        displayAddr = `${rec.ip}:${session.sessionPort}`;
+      }
+    }
+    el.activeRoomAddr.textContent = displayAddr;
+
+    el.activeRoleBadge.className =
+      "badge " + (session.status === "hosting" ? "badge-ok" : "badge-warn");
+    el.activeRoleBadge.textContent = session.status === "hosting" ? "Хост" : "Клиент";
+    el.leaveOrCloseBtn.textContent =
+      session.status === "hosting" ? "Закрыть комнату" : "Выйти из комнаты";
+
+    // Porthole share controls
+    const hasActiveTunnel = Boolean(portholeStatus?.activeMode);
+    el.portholeExposeBtn.classList.toggle(
+      "hidden",
+      session.status !== "hosting" || hasActiveTunnel
+    );
+    el.portholeStopBtn.classList.toggle("hidden", !hasActiveTunnel);
+
+    if (portholeStatus?.activeMode === "expose" && portholeStatus.shareCode) {
+      el.portholeShareCodeText.textContent = portholeStatus.shareCode;
+      el.portholeShareBanner.classList.remove("hidden");
+    } else {
+      el.portholeShareBanner.classList.add("hidden");
+    }
+
+    // ModDiff + Sync button
+    if (session.status === "joined" && session.modDiff) {
+      el.modDiffBanner.classList.remove("hidden", "alert-ok", "alert-warn");
+      if (session.modDiff.isCompatible) {
+        el.modDiffBanner.classList.add("alert-ok");
+        el.modDiffText.textContent = "Список модов полностью совпадает с хостом.";
+        el.syncModsBtn.classList.add("hidden");
+      } else {
+        el.modDiffBanner.classList.add("alert-warn");
+        el.modDiffText.textContent =
+          "Отличия модов: " + formatModDiffDetail(session.modDiff);
+        const canSync =
+          Boolean(session.modSyncPort) &&
+          (session.modDiff.missingOnClient.length > 0 ||
+            session.modDiff.versionMismatch.length > 0);
+        el.syncModsBtn.classList.toggle("hidden", !canSync);
+      }
+    } else {
+      el.modDiffBanner.classList.add("hidden");
+      el.syncModsBtn.classList.add("hidden");
+    }
+
+    // Peers table
+    const peers = session.peers || [];
+    el.peersCount.textContent = `${peers.length}/${session.maxPlayers}`;
+    while (el.peersTableBody.firstChild) {
+      el.peersTableBody.removeChild(el.peersTableBody.firstChild);
+    }
+    for (const p of peers) {
+      const tr = document.createElement("tr");
+      const tdName = document.createElement("td");
+      tdName.textContent = p.playerName;
+      const tdAddr = document.createElement("td");
+      tdAddr.className = "mono";
+      tdAddr.textContent = p.addr;
+      const tdRole = document.createElement("td");
+      tdRole.textContent = p.isHost ? "Хост" : "Игрок";
+      const tdMods = document.createElement("td");
+      if (p.isHost) {
+        const b = document.createElement("span");
+        b.className = "badge badge-ok";
+        b.textContent = "Эталон";
+        tdMods.appendChild(b);
+      } else {
+        const info = formatModDiffSummary(p.modDiff);
+        const b = document.createElement("span");
+        b.className = `badge ${info.badgeClass}`;
+        b.textContent = info.text;
+        tdMods.appendChild(b);
+      }
+      tr.appendChild(tdName);
+      tr.appendChild(tdAddr);
+      tr.appendChild(tdRole);
+      tr.appendChild(tdMods);
+      el.peersTableBody.appendChild(tr);
+    }
+  }
+
+  function renderDiscoveredRooms(selectedGame) {
+    while (el.roomsTableBody.firstChild) {
+      el.roomsTableBody.removeChild(el.roomsTableBody.firstChild);
+    }
+
+    const allRooms = state?.discoveredRooms || [];
+    const rooms = allRooms.filter(
+      (r) =>
+        r.gameId === selectedGame.id ||
+        r.gameName.toLowerCase() === selectedGame.inspection.gameName.toLowerCase()
+    );
+    el.noRoomsHint.classList.toggle("hidden", rooms.length > 0);
+
+    for (const room of rooms) {
+      const tr = document.createElement("tr");
+
+      const tdRoom = document.createElement("td");
+      tdRoom.textContent = `${room.roomName} (${room.hostName})`;
+
+      const tdAddr = document.createElement("td");
+      tdAddr.className = "mono";
+      tdAddr.textContent = `${room.hostIp}:${room.sessionPort}`;
+
+      const tdPlayers = document.createElement("td");
+      tdPlayers.textContent = `${room.currentPlayers}/${room.maxPlayers}`;
+
+      const tdMods = document.createElement("td");
+      const info = formatModDiffSummary(room.modDiff);
+      const b = document.createElement("span");
+      b.className = `badge ${info.badgeClass}`;
+      b.textContent = info.text;
+      tdMods.appendChild(b);
+
+      const tdAction = document.createElement("td");
+      const joinBtn = document.createElement("button");
+      joinBtn.type = "button";
+      joinBtn.className = "btn btn-primary btn-sm";
+      joinBtn.textContent = "Войти";
+      joinBtn.addEventListener("click", async () => {
+        showError("");
+        try {
+          state = await invoke("join_room", {
+            hostIp: room.hostIp,
+            sessionPort: room.sessionPort,
+            gameId: selectedGame.id,
+          });
+          renderAll();
+        } catch (err) {
+          showError(String(err));
+        }
+      });
+      tdAction.appendChild(joinBtn);
+
+      tr.appendChild(tdRoom);
+      tr.appendChild(tdAddr);
+      tr.appendChild(tdPlayers);
+      tr.appendChild(tdMods);
+      tr.appendChild(tdAction);
+      el.roomsTableBody.appendChild(tr);
+    }
+  }
+
+  function renderAll() {
+    if (!state) return;
+    if (document.activeElement !== el.playerNameInput) {
+      el.playerNameInput.value = state.playerName || "";
+    }
+    el.loopbackCheck.checked = Boolean(state.localLoopbackDiscovery);
+    if (state.bindIp && Array.from(el.adapterSelect.options).some((o) => o.value === state.bindIp)) {
+      el.adapterSelect.value = state.bindIp;
+    }
+    renderPortholePill();
+    renderLibraryGrid();
+    if (currentView === "game") {
+      renderGameDetail();
+    }
+  }
+
+  async function applyProfile() {
+    showError("");
+    const bindIp = el.adapterSelect.value || "0.0.0.0";
+    const broadcastAddrs = [];
+    if (bindIp === "0.0.0.0") {
+      for (const a of adapters) {
+        if (a.isRecommended && a.broadcastIp) {
+          broadcastAddrs.push(a.broadcastIp);
+        }
+      }
+    } else {
+      const selected = adapters.find((a) => a.ip === bindIp);
+      if (selected && selected.broadcastIp) {
+        broadcastAddrs.push(selected.broadcastIp);
+      }
+    }
+
+    try {
+      state = await invoke("set_profile", {
+        playerName: el.playerNameInput.value.trim() || "Игрок",
+        bindIp,
+        broadcastAddrs,
+        localLoopbackDiscovery: el.loopbackCheck.checked,
+      });
+      appendLog(`Сетевой профиль обновлён (${bindIp})`);
+      renderAll();
+    } catch (err) {
+      showError(String(err));
+    }
+  }
+
+  async function handleRecursiveScan() {
+    showError("");
+    showInfo("");
+    try {
+      const folder = await invoke("pick_game_folder");
+      if (!folder) return;
+      const res = await invoke("scan_directory", { rootDir: folder, maxDepth: 3 });
+      state = res.state;
+      showInfo(`Сканирование завершено: добавлено игр — ${res.addedCount}`);
+      appendLog(`Рекурсивный скан ${folder}: +${res.addedCount} игр`);
+      renderAll();
+    } catch (err) {
+      showError(String(err));
+    }
+  }
+
+  async function handleAddSingleGame() {
+    showError("");
+    showInfo("");
+    try {
+      const folder = await invoke("pick_game_folder");
+      if (!folder) return;
+      const game = await invoke("add_game", { gameDir: folder });
+      state = await invoke("get_state");
+      openGamePage(game.id);
+      appendLog(`Добавлена игра: ${game.inspection.gameName}`);
+    } catch (err) {
+      showError(String(err));
+    }
+  }
+
+  function parseHostPort(raw) {
+    const trimmed = raw.trim();
+    const parts = trimmed.split(":");
+    if (parts.length !== 2) {
+      throw new Error("Укажите адрес в формате IP:Port, например 192.168.0.15:47821");
+    }
+    const port = Number.parseInt(parts[1], 10);
+    if (!Number.isInteger(port) || port < 1024 || port > 65535) {
+      throw new Error("Порт должен быть числом от 1024 до 65535");
+    }
+    return { hostIp: parts[0].trim(), sessionPort: port };
+  }
+
+  async function init() {
+    el.backToLibBtn.addEventListener("click", () => {
+      setView("library");
+      renderAll();
+    });
+
+    el.tabBtnLobby.addEventListener("click", () => setTab("lobby"));
+    el.tabBtnMods.addEventListener("click", () => setTab("mods"));
+    el.tabBtnDiag.addEventListener("click", () => setTab("diag"));
+
+    el.librarySearchInput.addEventListener("input", renderLibraryGrid);
+    el.scanDirBtn.addEventListener("click", handleRecursiveScan);
+    el.libraryScanBtn.addEventListener("click", handleRecursiveScan);
+    el.emptyScanBtn.addEventListener("click", handleRecursiveScan);
+    el.addSingleGameBtn.addEventListener("click", handleAddSingleGame);
+
+    el.playerNameInput.addEventListener("change", applyProfile);
+    el.adapterSelect.addEventListener("change", applyProfile);
+    el.loopbackCheck.addEventListener("change", applyProfile);
+
+    el.spawnSecondBtn.addEventListener("click", async () => {
+      try {
+        await invoke("spawn_second_instance");
+        appendLog("Запущено второе тестовое окно LocalMulti (#2)");
+      } catch (err) {
+        showError(String(err));
+      }
+    });
+
+    el.launchGameBtn.addEventListener("click", async () => {
+      const game = getSelectedGame();
+      if (!game) return;
+      showError("");
+      try {
+        const useBridge = Boolean(el.useBridgeCheck.checked);
+        await invoke("launch_game", { gameId: game.id, useBridge });
+        appendLog(
+          `Запущена игра "${game.inspection.gameName}" (${useBridge ? "с LAN-мостом" : "обычный режим"})`
+        );
+      } catch (err) {
+        showError(String(err));
+      }
+    });
+
+    el.rescanGameBtn.addEventListener("click", async () => {
+      const game = getSelectedGame();
+      if (!game) return;
+      showError("");
+      try {
+        await invoke("add_game", { gameDir: game.inspection.gameDir });
+        state = await invoke("get_state");
+        appendLog(`Обновлена карточка игры: ${game.inspection.gameName}`);
+        renderAll();
+      } catch (err) {
+        showError(String(err));
+      }
+    });
+
+    el.removeGameBtn.addEventListener("click", async () => {
+      const game = getSelectedGame();
+      if (!game) return;
+      showError("");
+      try {
+        state = await invoke("remove_game", { gameId: game.id });
+        selectedGameId = null;
+        setView("library");
+        renderAll();
+      } catch (err) {
+        showError(String(err));
+      }
+    });
+
+    el.hostRoomBtn.addEventListener("click", async () => {
+      const game = getSelectedGame();
+      if (!game) return;
+      showError("");
+      try {
+        const maxPlayers = Number.parseInt(el.maxPlayersInput.value, 10) || 4;
+        const sessionPort = Number.parseInt(el.sessionPortInput.value, 10) || 47821;
+        state = await invoke("host_room", {
+          gameId: game.id,
+          roomName: el.roomNameInput.value.trim() || "Локальная комната",
+          maxPlayers,
+          sessionPort,
+        });
+        appendLog(`Комната "${el.roomNameInput.value.trim()}" создана`);
+        renderAll();
+      } catch (err) {
+        showError(String(err));
+      }
+    });
+
+    el.refreshRoomsBtn.addEventListener("click", async () => {
+      try {
+        state = await invoke("refresh_discovery");
+        renderAll();
+      } catch (err) {
+        showError(String(err));
+      }
+    });
+
+    el.directJoinBtn.addEventListener("click", async () => {
+      const game = getSelectedGame();
+      if (!game) return;
+      showError("");
+      try {
+        const { hostIp, sessionPort } = parseHostPort(el.directIpInput.value);
+        state = await invoke("join_room", {
+          hostIp,
+          sessionPort,
+          gameId: game.id,
+        });
+        appendLog(`Подключение к ${hostIp}:${sessionPort}`);
+        renderAll();
+      } catch (err) {
+        showError(String(err));
+      }
+    });
+
+    el.portholeJoinBtn.addEventListener("click", async () => {
+      const game = getSelectedGame();
+      if (!game) return;
+      showError("");
+      try {
+        const code = el.portholeCodeInput.value.trim();
+        portholeStatus = await invoke("porthole_connect", { shareCode: code });
+        if (!portholeStatus.localEndpoint) {
+          throw new Error("Porthole не выдал локальный порт туннеля");
+        }
+        const { hostIp, sessionPort } = parseHostPort(portholeStatus.localEndpoint);
+        state = await invoke("join_room", {
+          hostIp,
+          sessionPort,
+          gameId: game.id,
+        });
+        appendLog(`Подключён туннель Porthole -> ${portholeStatus.localEndpoint}`);
+        renderAll();
+      } catch (err) {
+        showError(String(err));
+      }
+    });
+
+    el.portholeExposeBtn.addEventListener("click", async () => {
+      const port = state?.session?.sessionPort;
+      if (!port) return;
+      showError("");
+      try {
+        portholeStatus = await invoke("porthole_expose", { port });
+        appendLog(`Туннель Porthole открыт: код ${portholeStatus.shareCode}`);
+        renderAll();
+      } catch (err) {
+        showError(String(err));
+      }
+    });
+
+    el.portholeStopBtn.addEventListener("click", async () => {
+      portholeStatus = await invoke("porthole_stop");
+      appendLog("Туннель Porthole остановлен");
+      renderAll();
+    });
+
+    el.leaveOrCloseBtn.addEventListener("click", async () => {
+      showError("");
+      try {
+        if (state?.session?.status === "hosting") {
+          state = await invoke("close_room");
+        } else {
+          state = await invoke("leave_room");
+        }
+        portholeStatus = await invoke("get_porthole_status");
+        renderAll();
+      } catch (err) {
+        showError(String(err));
+      }
+    });
+
+    el.copyAddrBtn.addEventListener("click", async () => {
+      const txt = el.activeRoomAddr.textContent;
+      if (txt && navigator.clipboard) {
+        try {
+          await navigator.clipboard.writeText(txt);
+          showInfo(`Скопировано: ${txt}`);
+        } catch {}
+      }
+    });
+
+    el.copyPortholeCodeBtn.addEventListener("click", async () => {
+      const txt = el.portholeShareCodeText.textContent;
+      if (txt && navigator.clipboard) {
+        try {
+          await navigator.clipboard.writeText(txt);
+          showInfo(`Код Porthole скопирован: ${txt}`);
+        } catch {}
+      }
+    });
+
+    el.syncModsBtn.addEventListener("click", async () => {
+      showError("");
+      showInfo("");
+      try {
+        const res = await invoke("sync_mods_from_host");
+        state = res.state;
+        showInfo(`Синхронизировано модов: ${res.syncedFiles.join(", ")}`);
+        appendLog(`Синхронизация с хостом: ${res.syncedFiles.join(", ")}`);
+        renderAll();
+      } catch (err) {
+        showError(String(err));
+      }
+    });
+
+    el.importModBtn.addEventListener("click", async () => {
+      const game = getSelectedGame();
+      if (!game) return;
+      showError("");
+      try {
+        const filePath = await invoke("pick_mod_file");
+        if (!filePath) return;
+        await invoke("import_mod", { gameId: game.id, filePath });
+        state = await invoke("get_state");
+        showInfo("Мод добавлен в изолированную библиотеку LocalMulti");
+        renderAll();
+      } catch (err) {
+        showError(String(err));
+      }
+    });
+
+    el.openModLibBtn.addEventListener("click", async () => {
+      if (!modLibraryDir) return;
+      try {
+        await invoke("open_folder_in_explorer", { path: modLibraryDir });
+      } catch (err) {
+        showError(String(err));
+      }
+    });
+
+    el.openSteamBridgeBtn.addEventListener("click", async () => {
+      if (!bridgesStatus?.steamBridgeDir) return;
+      try {
+        await invoke("open_folder_in_explorer", { path: bridgesStatus.steamBridgeDir });
+      } catch (err) {
+        showError(String(err));
+      }
+    });
+
+    el.pickPortholeBtn.addEventListener("click", async () => {
+      showError("");
+      try {
+        const res = await invoke("pick_porthole_exe");
+        if (res) {
+          portholeStatus = res;
+          showInfo("Путь к porthole.exe сохранён");
+          renderAll();
+        }
+      } catch (err) {
+        showError(String(err));
+      }
+    });
+
+    el.clearLogBtn.addEventListener("click", () => {
+      el.logOutput.textContent = "";
+    });
+
+    await listen("daemon-state", (event) => {
+      state = event.payload;
+      renderAll();
+    });
+
+    await listen("daemon-log", (event) => {
+      if (event.payload && event.payload.message) {
+        appendLog(event.payload.message);
+      }
+    });
+
+    try {
+      const boot = await invoke("get_bootstrap_info");
+      if (boot.instanceId > 1) {
+        el.instanceBadge.textContent = `#${boot.instanceId}`;
+        el.instanceBadge.classList.remove("hidden");
+        document.title = `LocalMulti (#${boot.instanceId})`;
+      }
+      adapters = boot.adapters || [];
+      state = boot.state;
+      portholeStatus = boot.porthole;
+      bridgesStatus = boot.bridges;
+      populateAdapters(state.bindIp);
+
+      if (!state.broadcastAddrs || state.broadcastAddrs.length === 0) {
+        const recommendedBroadcasts = adapters
+          .filter((a) => a.isRecommended && a.broadcastIp)
+          .map((a) => a.broadcastIp);
+        if (recommendedBroadcasts.length > 0) {
+          state = await invoke("set_profile", {
+            playerName: state.playerName || "Игрок",
+            bindIp: state.bindIp || "0.0.0.0",
+            broadcastAddrs: recommendedBroadcasts,
+            localLoopbackDiscovery: Boolean(state.localLoopbackDiscovery),
+          });
+        }
+      }
+
+      setDaemonStatus(true, "Сервис активен");
+      appendLog(`Демон LocalMulti запущен (discovery UDP:${state.discoveryPort})`);
+      renderAll();
+    } catch (err) {
+      setDaemonStatus(false, "Ошибка сервиса");
+      showError(`Не удалось подключиться к localmulti-daemon: ${err}`);
+    }
+  }
+
+  window.addEventListener("DOMContentLoaded", init);
+})();

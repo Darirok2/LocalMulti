@@ -1,0 +1,23 @@
+# LocalMulti build & IDE artifacts
+target/
+dist/
+installer/payload/*.lmpak
+**/bin/
+**/obj/
+**/*.user
+**/*.suo
+.vs/
+data/
+logs/
+*.tmp.*
+
+# Local AI / design workflow files (never commit to Git)
+AGENTS.md
+DESIGN.md
+design-tokens.json
+design/
+references/
+.agents/
+.claude/
+.cursor/
+.gemini/

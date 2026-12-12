@@ -1,0 +1,1227 @@
+use crate::inspector::{
+    hex_encode, inspect_game_dir_with_library, make_game_id, scan_directory_recursive,
+};
+use crate::mod_sync::{
+    build_host_allowlist, game_mod_library_dir, import_mod_file, sync_missing_mods, ModSyncServer,
+};
+use crate::storage::{ConfigStorage, PersistedConfig};
+use localmulti_protocol::net::LanPacket;
+use localmulti_protocol::{
+    compute_mod_diff, validate_max_players, validate_player_name, validate_port,
+    validate_room_name, DaemonStateSnapshot, GameInspection, GameProfile, ModDiff, ModManifest,
+    PeerInfo, RoomSummary, SessionStateSnapshot, PROTOCOL_VERSION,
+};
+use localmulti_transport::lan::LanTransport;
+use localmulti_transport::Transport;
+use rand::RngCore;
+use std::collections::BTreeMap;
+use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
+use std::path::Path;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+const BEACON_INTERVAL: Duration = Duration::from_millis(1500);
+const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(2);
+const ROOM_TTL: Duration = Duration::from_secs(6);
+const PEER_TIMEOUT: Duration = Duration::from_secs(10);
+const JOIN_TIMEOUT: Duration = Duration::from_secs(5);
+
+#[derive(Debug, Clone)]
+struct RemotePeer {
+    info: PeerInfo,
+    sock_addr: SocketAddr,
+    last_seen: Instant,
+}
+
+#[derive(Debug, Clone)]
+struct DiscoveredRoomEntry {
+    summary: RoomSummary,
+    host_manifest: ModManifest,
+    last_seen: Instant,
+}
+
+enum ActiveSession {
+    Idle {
+        error_message: Option<String>,
+    },
+    Hosting {
+        room_id: String,
+        room_name: String,
+        game_id: String,
+        game_name: String,
+        steam_app_id: Option<String>,
+        max_players: u8,
+        host_manifest: ModManifest,
+        mod_sync_server: Option<ModSyncServer>,
+        remote_peers: Vec<RemotePeer>,
+        last_beacon_at: Instant,
+    },
+    Joining {
+        host_addr: SocketAddr,
+        game_id: String,
+        game_name: String,
+        started_at: Instant,
+    },
+    Joined {
+        room_id: String,
+        room_name: String,
+        game_id: String,
+        game_name: String,
+        host_addr: SocketAddr,
+        max_players: u8,
+        peers: Vec<PeerInfo>,
+        mod_diff: Option<ModDiff>,
+        mod_sync_port: Option<u16>,
+        host_manifest: Option<ModManifest>,
+        last_heartbeat_sent: Instant,
+        last_host_seen: Instant,
+    },
+}
+
+pub struct SessionManager {
+    storage: ConfigStorage,
+    transport: LanTransport,
+    peer_id: String,
+    player_name: String,
+    bind_ip: Ipv4Addr,
+    broadcast_addrs: Vec<Ipv4Addr>,
+    local_loopback_discovery: bool,
+    discovery_port: u16,
+    preferred_session_port: u16,
+    games: Vec<GameProfile>,
+    discovered_rooms: BTreeMap<String, DiscoveredRoomEntry>,
+    active: ActiveSession,
+    dirty: bool,
+}
+
+impl SessionManager {
+    pub fn new(
+        storage: ConfigStorage,
+        discovery_port: u16,
+        preferred_session_port: u16,
+    ) -> Result<Self, String> {
+        let cfg = storage.load_or_init()?;
+        let bind_ip = cfg
+            .bind_ip
+            .parse::<Ipv4Addr>()
+            .unwrap_or(Ipv4Addr::UNSPECIFIED);
+        let broadcast_addrs = parse_ipv4_list(&cfg.broadcast_addrs);
+
+        let transport = LanTransport::new(
+            bind_ip,
+            discovery_port,
+            preferred_session_port,
+            broadcast_addrs.clone(),
+            cfg.local_loopback_discovery,
+        )
+        .map_err(|e| format!("Ошибка инициализации LAN-транспорта: {e}"))?;
+
+        let actual_discovery_port = transport.local_discovery_port();
+
+        let mut games = Vec::new();
+        for dir_str in &cfg.game_dirs {
+            let p = Path::new(dir_str);
+            if p.is_dir() {
+                let candidate_id = fs_safe_game_id(p);
+                let lib_dir = candidate_id
+                    .as_deref()
+                    .and_then(|id| game_mod_library_dir(storage.data_dir(), id).ok());
+                if let Ok(inspection) = inspect_game_dir_with_library(p, lib_dir.as_deref()) {
+                    let id = make_game_id(Path::new(&inspection.game_dir));
+                    if !games.iter().any(|g: &GameProfile| g.id == id) {
+                        games.push(GameProfile { id, inspection });
+                    }
+                }
+            }
+        }
+
+        let mut peer_bytes = [0u8; 8];
+        rand::thread_rng().fill_bytes(&mut peer_bytes);
+        let peer_id = hex_encode(&peer_bytes);
+
+        let player_name =
+            validate_player_name(&cfg.player_name).unwrap_or_else(|_| "Игрок".to_string());
+
+        Ok(Self {
+            storage,
+            transport,
+            peer_id,
+            player_name,
+            bind_ip,
+            broadcast_addrs,
+            local_loopback_discovery: cfg.local_loopback_discovery,
+            discovery_port: actual_discovery_port,
+            preferred_session_port,
+            games,
+            discovered_rooms: BTreeMap::new(),
+            active: ActiveSession::Idle {
+                error_message: None,
+            },
+            dirty: false,
+        })
+    }
+
+    pub fn local_session_port(&self) -> u16 {
+        self.transport.local_session_port()
+    }
+
+    pub fn local_discovery_port(&self) -> u16 {
+        self.transport.local_discovery_port()
+    }
+
+    pub fn take_dirty(&mut self) -> bool {
+        let was = self.dirty;
+        self.dirty = false;
+        was
+    }
+
+    pub fn snapshot(&self) -> DaemonStateSnapshot {
+        let session = match &self.active {
+            ActiveSession::Idle { error_message } => SessionStateSnapshot {
+                status: "idle".to_string(),
+                error_message: error_message.clone(),
+                ..SessionStateSnapshot::default()
+            },
+            ActiveSession::Hosting {
+                room_id,
+                room_name,
+                game_id,
+                game_name,
+                max_players,
+                mod_sync_server,
+                remote_peers,
+                ..
+            } => {
+                let mut peers = Vec::with_capacity(1 + remote_peers.len());
+                peers.push(PeerInfo {
+                    peer_id: self.peer_id.clone(),
+                    player_name: self.player_name.clone(),
+                    addr: format!("{}:{}", self.bind_ip, self.transport.local_session_port()),
+                    is_host: true,
+                    mod_diff: None,
+                });
+                for rp in remote_peers {
+                    peers.push(rp.info.clone());
+                }
+                SessionStateSnapshot {
+                    status: "hosting".to_string(),
+                    room_id: Some(room_id.clone()),
+                    room_name: Some(room_name.clone()),
+                    game_id: Some(game_id.clone()),
+                    game_name: Some(game_name.clone()),
+                    host_addr: Some(format!(
+                        "{}:{}",
+                        self.bind_ip,
+                        self.transport.local_session_port()
+                    )),
+                    session_port: Some(self.transport.local_session_port()),
+                    max_players: *max_players,
+                    peers,
+                    mod_diff: None,
+                    error_message: None,
+                    mod_sync_port: mod_sync_server.as_ref().map(|s| s.port()),
+                    host_manifest: None,
+                }
+            }
+            ActiveSession::Joining {
+                host_addr,
+                game_id,
+                game_name,
+                ..
+            } => SessionStateSnapshot {
+                status: "joining".to_string(),
+                room_id: None,
+                room_name: None,
+                game_id: Some(game_id.clone()),
+                game_name: Some(game_name.clone()),
+                host_addr: Some(host_addr.to_string()),
+                session_port: Some(host_addr.port()),
+                max_players: 4,
+                peers: Vec::new(),
+                mod_diff: None,
+                error_message: None,
+                mod_sync_port: None,
+                host_manifest: None,
+            },
+            ActiveSession::Joined {
+                room_id,
+                room_name,
+                game_id,
+                game_name,
+                host_addr,
+                max_players,
+                peers,
+                mod_diff,
+                mod_sync_port,
+                host_manifest,
+                ..
+            } => SessionStateSnapshot {
+                status: "joined".to_string(),
+                room_id: Some(room_id.clone()),
+                room_name: Some(room_name.clone()),
+                game_id: Some(game_id.clone()),
+                game_name: Some(game_name.clone()),
+                host_addr: Some(host_addr.to_string()),
+                session_port: Some(host_addr.port()),
+                max_players: *max_players,
+                peers: peers.clone(),
+                mod_diff: mod_diff.clone(),
+                error_message: None,
+                mod_sync_port: *mod_sync_port,
+                host_manifest: host_manifest.clone(),
+            },
+        };
+
+        let discovered_rooms = self
+            .discovered_rooms
+            .values()
+            .map(|entry| entry.summary.clone())
+            .collect();
+
+        DaemonStateSnapshot {
+            player_name: self.player_name.clone(),
+            bind_ip: self.bind_ip.to_string(),
+            broadcast_addrs: self
+                .broadcast_addrs
+                .iter()
+                .map(ToString::to_string)
+                .collect(),
+            local_loopback_discovery: self.local_loopback_discovery,
+            discovery_port: self.discovery_port,
+            games: self.games.clone(),
+            discovered_rooms,
+            session,
+        }
+    }
+
+    pub fn inspect_game(&self, game_dir: &str) -> Result<GameInspection, String> {
+        let p = Path::new(game_dir);
+        let lib_dir = fs_safe_game_id(p)
+            .and_then(|id| game_mod_library_dir(self.storage.data_dir(), &id).ok());
+        inspect_game_dir_with_library(p, lib_dir.as_deref())
+    }
+
+    pub fn add_game(&mut self, game_dir: &str) -> Result<GameProfile, String> {
+        let p = Path::new(game_dir);
+        let candidate_id = fs_safe_game_id(p);
+        let lib_dir = candidate_id
+            .as_deref()
+            .and_then(|id| game_mod_library_dir(self.storage.data_dir(), id).ok());
+        let inspection = inspect_game_dir_with_library(p, lib_dir.as_deref())?;
+        let id = make_game_id(Path::new(&inspection.game_dir));
+        let profile = GameProfile {
+            id: id.clone(),
+            inspection,
+        };
+
+        if let Some(existing) = self.games.iter_mut().find(|g| g.id == id) {
+            *existing = profile.clone();
+        } else {
+            self.games.push(profile.clone());
+        }
+
+        self.save_config()?;
+        self.recompute_room_mod_diffs();
+        self.dirty = true;
+        Ok(profile)
+    }
+
+    pub fn scan_directory(&mut self, root_dir: &str, max_depth: u8) -> Result<usize, String> {
+        let found = scan_directory_recursive(Path::new(root_dir), max_depth)?;
+        let mut added_count = 0usize;
+        for dir in found {
+            let candidate_id = fs_safe_game_id(&dir);
+            let lib_dir = candidate_id
+                .as_deref()
+                .and_then(|id| game_mod_library_dir(self.storage.data_dir(), id).ok());
+            if let Ok(inspection) = inspect_game_dir_with_library(&dir, lib_dir.as_deref()) {
+                let id = make_game_id(Path::new(&inspection.game_dir));
+                let profile = GameProfile {
+                    id: id.clone(),
+                    inspection,
+                };
+                if let Some(existing) = self.games.iter_mut().find(|g| g.id == id) {
+                    *existing = profile;
+                } else {
+                    self.games.push(profile);
+                    added_count += 1;
+                }
+            }
+        }
+        self.save_config()?;
+        self.recompute_room_mod_diffs();
+        self.dirty = true;
+        Ok(added_count)
+    }
+
+    pub fn import_mod(&mut self, game_id: &str, file_path: &str) -> Result<GameProfile, String> {
+        let game_dir = self
+            .games
+            .iter()
+            .find(|g| g.id == game_id)
+            .map(|g| g.inspection.game_dir.clone())
+            .ok_or_else(|| "Игра с таким ID не найдена".to_string())?;
+        let _imported_name =
+            import_mod_file(self.storage.data_dir(), game_id, Path::new(file_path))?;
+        self.add_game(&game_dir)
+    }
+
+    pub fn get_mod_library_dir(&self, game_id: &str) -> Result<String, String> {
+        let dir = game_mod_library_dir(self.storage.data_dir(), game_id)?;
+        Ok(crate::inspector::clean_display_path(&dir))
+    }
+
+    pub fn sync_mods_from_host(&mut self) -> Result<Vec<String>, String> {
+        let (host_ip, game_id, mod_diff, sync_port, host_manifest) = match &self.active {
+            ActiveSession::Joined {
+                host_addr,
+                game_id,
+                mod_diff,
+                mod_sync_port,
+                host_manifest,
+                ..
+            } => (
+                host_addr.ip().to_string(),
+                game_id.clone(),
+                mod_diff.clone(),
+                *mod_sync_port,
+                host_manifest.clone(),
+            ),
+            _ => return Err("Синхронизация доступна только при подключении к комнате".to_string()),
+        };
+
+        let sync_port =
+            sync_port.ok_or_else(|| "Хост не открыл канал синхронизации модов".to_string())?;
+        let host_manifest =
+            host_manifest.ok_or_else(|| "Манифест модов хоста отсутствует".to_string())?;
+        let diff = mod_diff.ok_or_else(|| "Нет отличий модов для синхронизации".to_string())?;
+
+        if diff.missing_on_client.is_empty() && diff.version_mismatch.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let dest_dir = game_mod_library_dir(self.storage.data_dir(), &game_id)?;
+        let synced = sync_missing_mods(&host_ip, sync_port, &host_manifest, &diff, &dest_dir)?;
+
+        let game_dir = self
+            .games
+            .iter()
+            .find(|g| g.id == game_id)
+            .map(|g| g.inspection.game_dir.clone())
+            .ok_or_else(|| "Локальный профиль игры не найден".to_string())?;
+
+        let updated = self.add_game(&game_dir)?;
+        let new_diff = compute_mod_diff(&host_manifest, &updated.inspection.mod_manifest);
+        if let ActiveSession::Joined { mod_diff, .. } = &mut self.active {
+            *mod_diff = Some(new_diff);
+        }
+        self.dirty = true;
+        Ok(synced)
+    }
+
+    pub fn remove_game(&mut self, game_id: &str) -> Result<(), String> {
+        let before = self.games.len();
+        self.games.retain(|g| g.id != game_id);
+        if self.games.len() == before {
+            return Err("Игра с таким ID не найдена".to_string());
+        }
+        self.save_config()?;
+        self.dirty = true;
+        Ok(())
+    }
+
+    pub fn set_profile(
+        &mut self,
+        player_name: String,
+        bind_ip: String,
+        broadcast_addrs: Vec<String>,
+        local_loopback_discovery: bool,
+    ) -> Result<(), String> {
+        let valid_name = validate_player_name(&player_name)?;
+        let parsed_ip = bind_ip
+            .trim()
+            .parse::<Ipv4Addr>()
+            .map_err(|_| format!("Некорректный IPv4-адрес интерфейса: {bind_ip}"))?;
+        let parsed_bcast = parse_ipv4_list(&broadcast_addrs);
+
+        self.transport
+            .update_network(
+                parsed_ip,
+                self.preferred_session_port,
+                parsed_bcast.clone(),
+                local_loopback_discovery,
+            )
+            .map_err(|e| format!("Не удалось обновить сетевой интерфейс: {e}"))?;
+
+        self.player_name = valid_name;
+        self.bind_ip = parsed_ip;
+        self.broadcast_addrs = parsed_bcast;
+        self.local_loopback_discovery = local_loopback_discovery;
+        self.save_config()?;
+        self.dirty = true;
+        Ok(())
+    }
+
+    pub fn host_room(
+        &mut self,
+        game_id: &str,
+        room_name: String,
+        max_players: u8,
+        session_port: u16,
+    ) -> Result<(), String> {
+        let valid_room = validate_room_name(&room_name)?;
+        let valid_max = validate_max_players(max_players)?;
+        validate_port(session_port)?;
+
+        let game = self
+            .games
+            .iter()
+            .find(|g| g.id == game_id)
+            .cloned()
+            .ok_or_else(|| "Сначала выберите добавленную игру".to_string())?;
+
+        self.leave_or_close_internal();
+
+        if session_port != self.transport.local_session_port() {
+            self.preferred_session_port = session_port;
+            self.transport
+                .update_network(
+                    self.bind_ip,
+                    session_port,
+                    self.broadcast_addrs.clone(),
+                    self.local_loopback_discovery,
+                )
+                .map_err(|e| format!("Не удалось открыть порт сессии: {e}"))?;
+        }
+
+        let mut room_bytes = [0u8; 6];
+        rand::thread_rng().fill_bytes(&mut room_bytes);
+        let room_id = hex_encode(&room_bytes);
+
+        let local_lib = game_mod_library_dir(self.storage.data_dir(), &game.id).ok();
+        let allowlist = build_host_allowlist(
+            Path::new(&game.inspection.game_dir),
+            local_lib.as_deref(),
+            &game.inspection.mod_manifest,
+        );
+        let mod_sync_server = ModSyncServer::start(self.bind_ip, allowlist).ok();
+
+        self.active = ActiveSession::Hosting {
+            room_id,
+            room_name: valid_room,
+            game_id: game.id,
+            game_name: game.inspection.game_name,
+            steam_app_id: game.inspection.steam_app_id,
+            max_players: valid_max,
+            host_manifest: game.inspection.mod_manifest,
+            mod_sync_server,
+            remote_peers: Vec::new(),
+            last_beacon_at: Instant::now() - BEACON_INTERVAL,
+        };
+        self.send_beacon_if_hosting();
+        self.dirty = true;
+        Ok(())
+    }
+
+    pub fn close_room(&mut self) {
+        self.leave_or_close_internal();
+        self.dirty = true;
+    }
+
+    pub fn join_room(
+        &mut self,
+        host_ip: &str,
+        session_port: u16,
+        game_id: &str,
+    ) -> Result<(), String> {
+        validate_port(session_port)?;
+        let parsed_ip = host_ip
+            .trim()
+            .parse::<Ipv4Addr>()
+            .map_err(|_| format!("Некорректный IPv4-адрес хоста: {host_ip}"))?;
+
+        let game = self
+            .games
+            .iter()
+            .find(|g| g.id == game_id)
+            .cloned()
+            .ok_or_else(|| "Выберите игру для подключения к комнате".to_string())?;
+
+        self.leave_or_close_internal();
+
+        let host_addr = SocketAddr::V4(SocketAddrV4::new(parsed_ip, session_port));
+        let req = LanPacket::JoinRequest {
+            protocol_version: PROTOCOL_VERSION,
+            peer_id: self.peer_id.clone(),
+            player_name: self.player_name.clone(),
+            game_id: game.id.clone(),
+            game_name: game.inspection.game_name.clone(),
+            steam_app_id: game.inspection.steam_app_id.clone(),
+            client_manifest: game.inspection.mod_manifest.clone(),
+        };
+        self.transport
+            .send_packet(host_addr, &req)
+            .map_err(|e| format!("Не удалось отправить запрос подключения: {e}"))?;
+
+        self.active = ActiveSession::Joining {
+            host_addr,
+            game_id: game.id,
+            game_name: game.inspection.game_name,
+            started_at: Instant::now(),
+        };
+        self.dirty = true;
+        Ok(())
+    }
+
+    pub fn leave_room(&mut self) {
+        self.leave_or_close_internal();
+        self.dirty = true;
+    }
+
+    pub fn refresh_discovery(&mut self) {
+        self.discovered_rooms.clear();
+        self.dirty = true;
+    }
+
+    pub fn tick(&mut self) -> Vec<String> {
+        let mut logs = Vec::new();
+        let now = Instant::now();
+
+        while let Ok(Some(msg)) = self.transport.poll_discovery() {
+            self.handle_discovery_packet(msg.from, msg.packet, now);
+        }
+
+        while let Ok(Some(msg)) = self.transport.poll_packet() {
+            self.handle_session_packet(msg.from, msg.packet, now, &mut logs);
+        }
+
+        let prev_room_count = self.discovered_rooms.len();
+        self.discovered_rooms
+            .retain(|_, entry| now.duration_since(entry.last_seen) <= ROOM_TTL);
+        if self.discovered_rooms.len() != prev_room_count {
+            self.dirty = true;
+        }
+
+        match &mut self.active {
+            ActiveSession::Hosting {
+                last_beacon_at,
+                remote_peers,
+                room_id,
+                ..
+            } => {
+                if now.duration_since(*last_beacon_at) >= BEACON_INTERVAL {
+                    *last_beacon_at = now;
+                    self.send_beacon_if_hosting();
+                } else {
+                    let before = remote_peers.len();
+                    remote_peers.retain(|p| now.duration_since(p.last_seen) <= PEER_TIMEOUT);
+                    if remote_peers.len() != before {
+                        let room_id_cloned = room_id.clone();
+                        logs.push("Отключён неактивный игрок по таймауту".to_string());
+                        self.broadcast_peer_list(&room_id_cloned);
+                        self.dirty = true;
+                    }
+                }
+            }
+            ActiveSession::Joining { started_at, .. } => {
+                if now.duration_since(*started_at) >= JOIN_TIMEOUT {
+                    self.active = ActiveSession::Idle {
+                        error_message: Some("Таймаут подключения к комнате".to_string()),
+                    };
+                    logs.push("Таймаут подключения к комнате".to_string());
+                    self.dirty = true;
+                }
+            }
+            ActiveSession::Joined {
+                room_id,
+                host_addr,
+                last_heartbeat_sent,
+                last_host_seen,
+                ..
+            } => {
+                if now.duration_since(*last_host_seen) >= PEER_TIMEOUT {
+                    self.active = ActiveSession::Idle {
+                        error_message: Some("Потеряна связь с хостом комнаты".to_string()),
+                    };
+                    logs.push("Потеряна связь с хостом комнаты".to_string());
+                    self.dirty = true;
+                } else if now.duration_since(*last_heartbeat_sent) >= HEARTBEAT_INTERVAL {
+                    *last_heartbeat_sent = now;
+                    let hb = LanPacket::Heartbeat {
+                        room_id: room_id.clone(),
+                        peer_id: self.peer_id.clone(),
+                    };
+                    let _ = self.transport.send_packet(*host_addr, &hb);
+                }
+            }
+            ActiveSession::Idle { .. } => {}
+        }
+
+        logs
+    }
+
+    fn handle_discovery_packet(&mut self, from: SocketAddr, packet: LanPacket, now: Instant) {
+        if let LanPacket::DiscoveryBeacon {
+            room_id,
+            room_name,
+            game_id,
+            game_name,
+            host_name,
+            session_port,
+            current_players,
+            max_players,
+            host_manifest,
+            ..
+        } = packet
+        {
+            if let ActiveSession::Hosting {
+                room_id: own_room_id,
+                ..
+            } = &self.active
+            {
+                if own_room_id == &room_id {
+                    return;
+                }
+            }
+
+            let mod_diff = self
+                .find_local_manifest(&game_id, &game_name)
+                .map(|local| compute_mod_diff(&host_manifest, local));
+
+            let epoch_ms = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_millis() as u64)
+                .unwrap_or(0);
+
+            let summary = RoomSummary {
+                room_id: room_id.clone(),
+                room_name,
+                game_id,
+                game_name,
+                host_name,
+                host_ip: from.ip().to_string(),
+                session_port,
+                current_players,
+                max_players,
+                host_manifest_hash: host_manifest.manifest_hash.clone(),
+                mod_diff,
+                last_seen_epoch_ms: epoch_ms,
+            };
+
+            let changed = match self.discovered_rooms.get(&room_id) {
+                Some(prev) => {
+                    prev.summary.current_players != summary.current_players
+                        || prev.summary.room_name != summary.room_name
+                        || prev.summary.host_ip != summary.host_ip
+                        || prev.summary.session_port != summary.session_port
+                        || prev.summary.mod_diff != summary.mod_diff
+                }
+                None => true,
+            };
+
+            self.discovered_rooms.insert(
+                room_id,
+                DiscoveredRoomEntry {
+                    summary,
+                    host_manifest,
+                    last_seen: now,
+                },
+            );
+
+            if changed {
+                self.dirty = true;
+            }
+        }
+    }
+
+    fn handle_session_packet(
+        &mut self,
+        from: SocketAddr,
+        packet: LanPacket,
+        now: Instant,
+        logs: &mut Vec<String>,
+    ) {
+        match packet {
+            LanPacket::JoinRequest {
+                peer_id,
+                player_name,
+                game_id,
+                game_name: client_game_name,
+                steam_app_id: client_app_id,
+                client_manifest,
+                ..
+            } => {
+                if let ActiveSession::Hosting {
+                    room_id,
+                    room_name,
+                    game_id: hosted_game_id,
+                    game_name,
+                    steam_app_id: hosted_app_id,
+                    max_players,
+                    host_manifest,
+                    mod_sync_server,
+                    remote_peers,
+                    ..
+                } = &mut self.active
+                {
+                    let same_app_id = match (hosted_app_id.as_deref(), client_app_id.as_deref()) {
+                        (Some(a), Some(b)) => a == b,
+                        _ => false,
+                    };
+                    let same_game = *hosted_game_id == game_id
+                        || same_app_id
+                        || game_name.eq_ignore_ascii_case(&client_game_name);
+
+                    if !same_game {
+                        let _ = self.transport.send_packet(
+                            from,
+                            &LanPacket::JoinReject {
+                                reason: format!("Несовпадение игры: хост запустил \"{game_name}\""),
+                            },
+                        );
+                        return;
+                    }
+
+                    let mod_diff = compute_mod_diff(host_manifest, &client_manifest);
+
+                    if let Some(existing) =
+                        remote_peers.iter_mut().find(|p| p.info.peer_id == peer_id)
+                    {
+                        existing.sock_addr = from;
+                        existing.last_seen = now;
+                        existing.info.player_name = player_name.clone();
+                        existing.info.addr = from.to_string();
+                        existing.info.mod_diff = Some(mod_diff.clone());
+                    } else {
+                        if 1 + remote_peers.len() >= *max_players as usize {
+                            let _ = self.transport.send_packet(
+                                from,
+                                &LanPacket::JoinReject {
+                                    reason: "Комната заполнена".to_string(),
+                                },
+                            );
+                            return;
+                        }
+                        remote_peers.push(RemotePeer {
+                            info: PeerInfo {
+                                peer_id: peer_id.clone(),
+                                player_name: player_name.clone(),
+                                addr: from.to_string(),
+                                is_host: false,
+                                mod_diff: Some(mod_diff.clone()),
+                            },
+                            sock_addr: from,
+                            last_seen: now,
+                        });
+                    }
+
+                    let mut all_peers = Vec::with_capacity(1 + remote_peers.len());
+                    all_peers.push(PeerInfo {
+                        peer_id: self.peer_id.clone(),
+                        player_name: self.player_name.clone(),
+                        addr: format!("{}:{}", self.bind_ip, self.transport.local_session_port()),
+                        is_host: true,
+                        mod_diff: None,
+                    });
+                    for rp in remote_peers.iter() {
+                        all_peers.push(rp.info.clone());
+                    }
+
+                    let mod_sync_port = mod_sync_server.as_ref().map(|s| s.port());
+                    let accept = LanPacket::JoinAccept {
+                        room_id: room_id.clone(),
+                        room_name: room_name.clone(),
+                        game_id: hosted_game_id.clone(),
+                        game_name: game_name.clone(),
+                        max_players: *max_players,
+                        mod_diff,
+                        peers: all_peers,
+                        mod_sync_port,
+                        host_manifest: host_manifest.clone(),
+                    };
+                    let _ = self.transport.send_packet(from, &accept);
+
+                    let room_id_cloned = room_id.clone();
+                    logs.push(format!("Игрок \"{player_name}\" подключился ({from})"));
+                    self.broadcast_peer_list(&room_id_cloned);
+                    self.send_beacon_if_hosting();
+                    self.dirty = true;
+                }
+            }
+            LanPacket::JoinAccept {
+                room_id,
+                room_name,
+                game_id,
+                game_name,
+                max_players,
+                mod_diff,
+                peers,
+                mod_sync_port,
+                host_manifest,
+            } => {
+                if let ActiveSession::Joining { host_addr, .. } = &self.active {
+                    if *host_addr == from {
+                        self.active = ActiveSession::Joined {
+                            room_id,
+                            room_name: room_name.clone(),
+                            game_id,
+                            game_name,
+                            host_addr: from,
+                            max_players,
+                            peers,
+                            mod_diff: Some(mod_diff),
+                            mod_sync_port,
+                            host_manifest: Some(host_manifest),
+                            last_heartbeat_sent: now,
+                            last_host_seen: now,
+                        };
+                        logs.push(format!("Подключено к комнате \"{room_name}\" ({from})"));
+                        self.dirty = true;
+                    }
+                }
+            }
+            LanPacket::JoinReject { reason } => {
+                if let ActiveSession::Joining { host_addr, .. } = &self.active {
+                    if *host_addr == from {
+                        logs.push(format!("Отклонено хостом: {reason}"));
+                        self.active = ActiveSession::Idle {
+                            error_message: Some(reason),
+                        };
+                        self.dirty = true;
+                    }
+                }
+            }
+            LanPacket::PeerListSync { room_id, peers } => {
+                if let ActiveSession::Joined {
+                    room_id: active_room,
+                    host_addr,
+                    peers: active_peers,
+                    last_host_seen,
+                    ..
+                } = &mut self.active
+                {
+                    if *host_addr == from && *active_room == room_id {
+                        *active_peers = peers;
+                        *last_host_seen = now;
+                        self.dirty = true;
+                    }
+                }
+            }
+            LanPacket::Heartbeat { room_id, peer_id } => match &mut self.active {
+                ActiveSession::Hosting {
+                    room_id: active_room,
+                    remote_peers,
+                    ..
+                } => {
+                    if *active_room == room_id {
+                        if let Some(p) = remote_peers.iter_mut().find(|p| p.info.peer_id == peer_id)
+                        {
+                            p.last_seen = now;
+                        }
+                    }
+                }
+                ActiveSession::Joined {
+                    room_id: active_room,
+                    host_addr,
+                    last_host_seen,
+                    ..
+                } if *host_addr == from && *active_room == room_id => {
+                    *last_host_seen = now;
+                }
+                _ => {}
+            },
+            LanPacket::Leave { room_id, peer_id } => match &mut self.active {
+                ActiveSession::Hosting {
+                    room_id: active_room,
+                    remote_peers,
+                    ..
+                } => {
+                    if *active_room == room_id {
+                        let before = remote_peers.len();
+                        remote_peers.retain(|p| p.info.peer_id != peer_id);
+                        if remote_peers.len() != before {
+                            let cloned_id = active_room.clone();
+                            logs.push("Игрок вышел из комнаты".to_string());
+                            self.broadcast_peer_list(&cloned_id);
+                            self.dirty = true;
+                        }
+                    }
+                }
+                ActiveSession::Joined {
+                    room_id: active_room,
+                    host_addr,
+                    ..
+                } if *host_addr == from && *active_room == room_id => {
+                    logs.push("Хост закрыл комнату".to_string());
+                    self.active = ActiveSession::Idle {
+                        error_message: Some("Хост закрыл комнату".to_string()),
+                    };
+                    self.dirty = true;
+                }
+                _ => {}
+            },
+            LanPacket::DiscoveryBeacon { .. } => {}
+        }
+    }
+
+    fn send_beacon_if_hosting(&self) {
+        if let ActiveSession::Hosting {
+            room_id,
+            room_name,
+            game_id,
+            game_name,
+            max_players,
+            host_manifest,
+            remote_peers,
+            ..
+        } = &self.active
+        {
+            let beacon = LanPacket::DiscoveryBeacon {
+                protocol_version: PROTOCOL_VERSION,
+                room_id: room_id.clone(),
+                room_name: room_name.clone(),
+                game_id: game_id.clone(),
+                game_name: game_name.clone(),
+                host_name: self.player_name.clone(),
+                session_port: self.transport.local_session_port(),
+                current_players: (1 + remote_peers.len()).min(u8::MAX as usize) as u8,
+                max_players: *max_players,
+                host_manifest: host_manifest.clone(),
+            };
+            let _ = self.transport.send_discovery(&beacon);
+        }
+    }
+
+    fn broadcast_peer_list(&self, room_id: &str) {
+        if let ActiveSession::Hosting { remote_peers, .. } = &self.active {
+            let mut all_peers = Vec::with_capacity(1 + remote_peers.len());
+            all_peers.push(PeerInfo {
+                peer_id: self.peer_id.clone(),
+                player_name: self.player_name.clone(),
+                addr: format!("{}:{}", self.bind_ip, self.transport.local_session_port()),
+                is_host: true,
+                mod_diff: None,
+            });
+            for rp in remote_peers {
+                all_peers.push(rp.info.clone());
+            }
+            let sync_pkt = LanPacket::PeerListSync {
+                room_id: room_id.to_string(),
+                peers: all_peers,
+            };
+            for rp in remote_peers {
+                let _ = self.transport.send_packet(rp.sock_addr, &sync_pkt);
+            }
+        }
+    }
+
+    fn leave_or_close_internal(&mut self) {
+        match &self.active {
+            ActiveSession::Hosting {
+                room_id,
+                remote_peers,
+                ..
+            } => {
+                let leave = LanPacket::Leave {
+                    room_id: room_id.clone(),
+                    peer_id: self.peer_id.clone(),
+                };
+                for rp in remote_peers {
+                    let _ = self.transport.send_packet(rp.sock_addr, &leave);
+                }
+            }
+            ActiveSession::Joined {
+                room_id, host_addr, ..
+            } => {
+                let leave = LanPacket::Leave {
+                    room_id: room_id.clone(),
+                    peer_id: self.peer_id.clone(),
+                };
+                let _ = self.transport.send_packet(*host_addr, &leave);
+            }
+            _ => {}
+        }
+        self.active = ActiveSession::Idle {
+            error_message: None,
+        };
+    }
+
+    fn find_local_manifest(&self, game_id: &str, game_name: &str) -> Option<&ModManifest> {
+        self.games
+            .iter()
+            .find(|g| g.id == game_id)
+            .or_else(|| {
+                self.games
+                    .iter()
+                    .find(|g| g.inspection.game_name.eq_ignore_ascii_case(game_name))
+            })
+            .map(|g| &g.inspection.mod_manifest)
+    }
+
+    fn recompute_room_mod_diffs(&mut self) {
+        for entry in self.discovered_rooms.values_mut() {
+            let local = self
+                .games
+                .iter()
+                .find(|g| g.id == entry.summary.game_id)
+                .or_else(|| {
+                    self.games.iter().find(|g| {
+                        g.inspection
+                            .game_name
+                            .eq_ignore_ascii_case(&entry.summary.game_name)
+                    })
+                })
+                .map(|g| &g.inspection.mod_manifest);
+            entry.summary.mod_diff = local.map(|m| compute_mod_diff(&entry.host_manifest, m));
+        }
+    }
+
+    fn save_config(&self) -> Result<(), String> {
+        let cfg = PersistedConfig {
+            player_name: self.player_name.clone(),
+            bind_ip: self.bind_ip.to_string(),
+            broadcast_addrs: self
+                .broadcast_addrs
+                .iter()
+                .map(ToString::to_string)
+                .collect(),
+            local_loopback_discovery: self.local_loopback_discovery,
+            game_dirs: self
+                .games
+                .iter()
+                .map(|g| g.inspection.game_dir.clone())
+                .collect(),
+            initialized: true,
+        };
+        self.storage.save(&cfg)
+    }
+}
+
+fn fs_safe_game_id(dir: &Path) -> Option<String> {
+    std::fs::canonicalize(dir)
+        .ok()
+        .map(|canon| make_game_id(&canon))
+}
+
+fn parse_ipv4_list(raw: &[String]) -> Vec<Ipv4Addr> {
+    raw.iter()
+        .filter_map(|s| s.trim().parse::<Ipv4Addr>().ok())
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::path::PathBuf;
+
+    fn temp_dir(label: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("localmulti_session_{label}_{nanos}"));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn host_discovery_join_and_mod_diff_over_loopback() {
+        let root_a = temp_dir("host");
+        let root_b = temp_dir("client");
+        let game_a = root_a.join("SynthCoopGame");
+        let game_b = root_b.join("SynthCoopGame");
+        fs::create_dir_all(game_a.join("BepInEx").join("plugins")).unwrap();
+        fs::create_dir_all(game_b.join("BepInEx").join("plugins")).unwrap();
+        fs::write(game_a.join("SynthCoopGame.exe"), b"exe").unwrap();
+        fs::write(game_b.join("SynthCoopGame.exe"), b"exe").unwrap();
+        fs::write(
+            game_a.join("BepInEx").join("plugins").join("SharedMod.dll"),
+            b"v1",
+        )
+        .unwrap();
+        fs::write(
+            game_b.join("BepInEx").join("plugins").join("SharedMod.dll"),
+            b"v1",
+        )
+        .unwrap();
+        fs::write(
+            game_a.join("BepInEx").join("plugins").join("HostOnly.dll"),
+            b"h",
+        )
+        .unwrap();
+
+        let storage_a = ConfigStorage::new(root_a.join("data")).unwrap();
+        let storage_b = ConfigStorage::new(root_b.join("data")).unwrap();
+
+        let discovery_port = 47950;
+        let mut mgr_a = SessionManager::new(storage_a, discovery_port, 47951).unwrap();
+        let mut mgr_b = SessionManager::new(storage_b, discovery_port, 47952).unwrap();
+
+        mgr_a
+            .set_profile("HostPlayer".into(), "127.0.0.1".into(), vec![], true)
+            .unwrap();
+        mgr_b
+            .set_profile("ClientPlayer".into(), "127.0.0.1".into(), vec![], true)
+            .unwrap();
+
+        let profile_a = mgr_a.add_game(game_a.to_str().unwrap()).unwrap();
+        let profile_b = mgr_b.add_game(game_b.to_str().unwrap()).unwrap();
+
+        mgr_a
+            .host_room(&profile_a.id, "Тестовая комната".into(), 4, 47951)
+            .unwrap();
+
+        for _ in 0..15 {
+            mgr_a.tick();
+            mgr_b.tick();
+            if !mgr_b.snapshot().discovered_rooms.is_empty() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+
+        let snap_b = mgr_b.snapshot();
+        assert_eq!(snap_b.discovered_rooms.len(), 1);
+        let room = &snap_b.discovered_rooms[0];
+        assert_eq!(room.room_name, "Тестовая комната");
+        let diff = room.mod_diff.as_ref().unwrap();
+        assert!(!diff.is_compatible);
+        assert_eq!(diff.missing_on_client, vec!["HostOnly.dll"]);
+
+        mgr_b
+            .join_room("127.0.0.1", room.session_port, &profile_b.id)
+            .unwrap();
+
+        for _ in 0..15 {
+            mgr_a.tick();
+            mgr_b.tick();
+            if mgr_b.snapshot().session.status == "joined" {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+
+        let joined_b = mgr_b.snapshot().session;
+        assert_eq!(joined_b.status, "joined");
+        assert_eq!(joined_b.peers.len(), 2);
+        assert_eq!(
+            joined_b.mod_diff.as_ref().unwrap().missing_on_client,
+            vec!["HostOnly.dll"]
+        );
+        assert_eq!(mgr_a.snapshot().session.peers.len(), 2);
+
+        mgr_b.leave_room();
+        for _ in 0..10 {
+            mgr_a.tick();
+            mgr_b.tick();
+            if mgr_a.snapshot().session.peers.len() == 1 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        assert_eq!(mgr_a.snapshot().session.peers.len(), 1);
+
+        let _ = fs::remove_dir_all(&root_a);
+        let _ = fs::remove_dir_all(&root_b);
+    }
+}
