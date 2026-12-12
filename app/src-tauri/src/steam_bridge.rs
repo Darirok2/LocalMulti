@@ -14,7 +14,7 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const GBE_LATEST_RELEASE_API: &str =
     "https://api.github.com/repos/Detanup01/gbe_fork/releases/latest";
 const MIN_VALID_DLL_BYTES: u64 = 32 * 1024;
-const MAX_VALID_DLL_BYTES: u64 = 32 * 1024 * 1024;
+const MAX_VALID_DLL_BYTES: u64 = 64 * 1024 * 1024;
 
 pub const STEAM_LAN_DEFAULT_PORT: u16 = 47584;
 pub const STEAM_LAN_PORTHOLE_CLIENT_PORT: u16 = 47586;
@@ -71,7 +71,7 @@ pub fn deterministic_steam_id64(player_name: &str, instance_id: u32) -> u64 {
     76_561_198_000_000_000u64 + (hash % 999_999_999u64)
 }
 
-fn sanitize_game_slug(game_id: &str) -> String {
+pub(crate) fn sanitize_game_slug(game_id: &str) -> String {
     let slug: String = game_id
         .chars()
         .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
@@ -136,7 +136,7 @@ pub fn collect_broadcast_lists(
     (targets, ipv4s)
 }
 
-fn ensure_regular_file(path: &Path) -> Result<(), String> {
+pub(crate) fn ensure_regular_file(path: &Path) -> Result<(), String> {
     let meta = fs::symlink_metadata(path)
         .map_err(|e| format!("Не удалось проверить файл {}: {e}", path.display()))?;
     if meta.file_type().is_symlink() || !meta.is_file() {
@@ -148,7 +148,7 @@ fn ensure_regular_file(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn sync_dll_if_needed(src: &Path, dst: &Path) -> Result<(), String> {
+pub(crate) fn sync_dll_if_needed(src: &Path, dst: &Path) -> Result<(), String> {
     ensure_regular_file(src)?;
     let src_meta = fs::metadata(src)
         .map_err(|e| format!("Ошибка чтения метаданных {}: {e}", src.display()))?;
@@ -297,8 +297,8 @@ pub fn prepare_steam_bridge_runtime(
     })
 }
 
-struct TempDirGuard {
-    path: PathBuf,
+pub(crate) struct TempDirGuard {
+    pub(crate) path: PathBuf,
 }
 
 impl Drop for TempDirGuard {
@@ -389,7 +389,7 @@ pub fn select_gbe_release_asset(release_json: &str) -> Result<(String, String, S
     Ok((tag_name, asset_name, download_url))
 }
 
-fn validate_pe_dll_file(path: &Path) -> Result<(), String> {
+pub(crate) fn validate_pe_dll_file(path: &Path) -> Result<(), String> {
     ensure_regular_file(path)?;
     let meta =
         fs::metadata(path).map_err(|e| format!("Ошибка чтения размера {}: {e}", path.display()))?;
@@ -525,15 +525,12 @@ fn sanitize_archive_name(raw: &str) -> String {
     }
 }
 
-fn extract_and_install_archive(
-    tmp_root: &Path,
+pub(crate) fn extract_archive_to_dir(
     archive_path: &Path,
     asset_name: &str,
-    steam_bridge_dir: &Path,
-    tag_name: String,
-) -> Result<SteamBridgeInstallResult, String> {
-    let extract_dir = tmp_root.join("extracted");
-    fs::create_dir_all(&extract_dir)
+    extract_dir: &Path,
+) -> Result<(), String> {
+    fs::create_dir_all(extract_dir)
         .map_err(|e| format!("Не удалось создать папку распаковки: {e}"))?;
 
     let tar = system32_tool("tar.exe");
@@ -579,6 +576,18 @@ fn extract_and_install_archive(
             return Err(format!("Ошибка распаковки {asset_name}: {err_tail}"));
         }
     }
+    Ok(())
+}
+
+fn extract_and_install_archive(
+    tmp_root: &Path,
+    archive_path: &Path,
+    asset_name: &str,
+    steam_bridge_dir: &Path,
+    tag_name: String,
+) -> Result<SteamBridgeInstallResult, String> {
+    let extract_dir = tmp_root.join("extracted");
+    extract_archive_to_dir(archive_path, asset_name, &extract_dir)?;
 
     let (api64_src, api32_src_opt, variant) = find_extracted_steam_dlls(&extract_dir)?;
 

@@ -40,6 +40,7 @@ type FileRedirectEntry = (String, Vec<u16>, Vec<u8>);
 
 static PATCHED_MODULES: OnceLock<Mutex<HashSet<usize>>> = OnceLock::new();
 static STEAM_BRIDGE_PATH_UTF16: OnceLock<Vec<u16>> = OnceLock::new();
+static EOS_BRIDGE_PATH_UTF16: OnceLock<Vec<u16>> = OnceLock::new();
 static FILE_REDIRECTS: OnceLock<Vec<FileRedirectEntry>> = OnceLock::new();
 static LAN_BROADCAST_TARGETS: OnceLock<Vec<u32>> = OnceLock::new();
 static BRIDGE_LOG_PATH: OnceLock<Mutex<String>> = OnceLock::new();
@@ -117,6 +118,15 @@ pub fn should_redirect_steam_dll(path_str: &str) -> bool {
         || file_name.eq_ignore_ascii_case("steam_api.dll")
 }
 
+pub fn should_redirect_eos_dll(path_str: &str) -> bool {
+    let file_name = Path::new(path_str)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(path_str);
+    file_name.eq_ignore_ascii_case("eossdk-win64-shipping.dll")
+        || file_name.eq_ignore_ascii_case("eossdk-win32-shipping.dll")
+}
+
 pub fn is_system_module_path(path_lower: &str) -> bool {
     path_lower.contains(r"\windows\system32\")
         || path_lower.contains(r"\windows\syswow64\")
@@ -191,23 +201,45 @@ fn to_utf16_nul(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
-unsafe fn load_steam_bridge_redirect(requested_path: &str, via: &str) -> Option<HMODULE> {
-    if !should_redirect_steam_dll(requested_path) {
-        return None;
-    }
-    let redirect = STEAM_BRIDGE_PATH_UTF16.get()?;
-    log_bridge(&format!(
-        "Redirecting {via}({requested_path}) -> Steam LAN bridge"
-    ));
+unsafe fn load_dll_bridge_redirect(
+    requested_path: &str,
+    via: &str,
+    label: &str,
+    redirect: &[u16],
+) -> HMODULE {
+    log_bridge(&format!("Redirecting {via}({requested_path}) -> {label}"));
     let orig_ex_w = ORIG_LOAD_LIBRARY_EX_W.load(Ordering::Acquire);
-    let hmod = if orig_ex_w != 0 {
+    if orig_ex_w != 0 {
         // SAFETY: `ORIG_LOAD_LIBRARY_EX_W` holds kernel32!LoadLibraryExW.
         let f: FnLoadLibraryExW = std::mem::transmute(orig_ex_w);
         f(redirect.as_ptr(), 0, LOAD_WITH_ALTERED_SEARCH_PATH)
     } else {
         LoadLibraryExW(redirect.as_ptr(), 0, LOAD_WITH_ALTERED_SEARCH_PATH)
-    };
-    Some(hmod)
+    }
+}
+
+unsafe fn load_steam_bridge_redirect(requested_path: &str, via: &str) -> Option<HMODULE> {
+    if should_redirect_steam_dll(requested_path) {
+        if let Some(redirect) = STEAM_BRIDGE_PATH_UTF16.get() {
+            return Some(load_dll_bridge_redirect(
+                requested_path,
+                via,
+                "Steam LAN bridge",
+                redirect,
+            ));
+        }
+    }
+    if should_redirect_eos_dll(requested_path) {
+        if let Some(redirect) = EOS_BRIDGE_PATH_UTF16.get() {
+            return Some(load_dll_bridge_redirect(
+                requested_path,
+                via,
+                "EOS LAN bridge",
+                redirect,
+            ));
+        }
+    }
+    None
 }
 
 unsafe fn find_file_redirect_w(requested_path: &str) -> Option<(&'static str, *const u16)> {
@@ -662,6 +694,7 @@ unsafe fn patch_module_if_needed(module_base: usize, label: &str) {
     }
 
     let need_loader_hooks = STEAM_BRIDGE_PATH_UTF16.get().is_some()
+        || EOS_BRIDGE_PATH_UTF16.get().is_some()
         || FILE_REDIRECTS.get().is_some_and(|v| !v.is_empty());
 
     let mut loader_hits = 0usize;
@@ -851,6 +884,22 @@ pub unsafe extern "system" fn localmulti_bridge_init(_param: *mut c_void) -> u32
         }
     }
 
+    if let Ok(eos_bridge) = std::env::var("LOCALMULTI_EOS_BRIDGE_DLL") {
+        let p = Path::new(&eos_bridge);
+        if p.is_file()
+            && fs::symlink_metadata(p)
+                .map(|m| !m.file_type().is_symlink())
+                .unwrap_or(false)
+        {
+            let _ = EOS_BRIDGE_PATH_UTF16.set(to_utf16_nul(&eos_bridge));
+            log_bridge(&format!("EOS bridge DLL configured: {eos_bridge}"));
+        } else {
+            log_bridge(&format!(
+                "EOS bridge DLL path invalid or missing: {eos_bridge}"
+            ));
+        }
+    }
+
     let targets = std::env::var("LOCALMULTI_LAN_BROADCAST_TARGETS")
         .ok()
         .map(|raw| parse_broadcast_targets(&raw))
@@ -923,6 +972,12 @@ mod tests {
         ));
         assert!(should_redirect_steam_dll("STEAM_API.DLL"));
         assert!(!should_redirect_steam_dll("UnityPlayer.dll"));
+
+        assert!(should_redirect_eos_dll(
+            r"Solarpunk\Binaries\Win64\RedpointEOS\EOSSDK-Win64-Shipping.dll"
+        ));
+        assert!(should_redirect_eos_dll("EOSSDK-Win32-Shipping.dll"));
+        assert!(!should_redirect_eos_dll("steam_api64.dll"));
 
         assert!(is_system_module_path(r"c:\windows\system32\kernel32.dll"));
         assert!(is_system_module_path(r"c:\tools\localmulti_bridge.dll"));

@@ -107,9 +107,18 @@ fn table_idx_size(rows: &[u32; 64], tid: usize) -> usize {
     }
 }
 
-/// Parses ECMA-335 PE/CLI metadata in memory and resolves the `FieldDef` metadata token
-/// (`0x0400_0000 | rid`) matching `field_name`.
-pub fn find_cli_field_token(pe: &[u8], field_name: &str) -> Option<u32> {
+struct ParsedCliMeta {
+    sections: Vec<PeSection>,
+    strings_off: usize,
+    str_idx: usize,
+    guid_idx: usize,
+    blob_idx: usize,
+    valid_mask: u64,
+    rows: [u32; 64],
+    tables_start: usize,
+}
+
+fn parse_cli_meta(pe: &[u8]) -> Option<ParsedCliMeta> {
     let (sections, opt) = parse_sections(pe)?;
     let magic = read_u16(pe, opt)?;
     let dir_base = match magic {
@@ -178,48 +187,252 @@ pub fn find_cli_field_token(pe: &[u8], field_name: &str) -> Option<u32> {
         }
     }
 
-    let mut table_off = counts_pos;
+    Some(ParsedCliMeta {
+        sections,
+        strings_off,
+        str_idx,
+        guid_idx,
+        blob_idx,
+        valid_mask,
+        rows,
+        tables_start: counts_pos,
+    })
+}
 
-    // Table 0: Module
-    if (valid_mask & (1 << 0)) != 0 {
-        let row_sz = 2 + str_idx + 3 * guid_idx;
-        table_off = table_off.checked_add(rows[0] as usize * row_sz)?;
-    }
-    // Table 1: TypeRef
-    if (valid_mask & (1 << 1)) != 0 {
-        let res_scope = coded_idx_size(&rows, 2, &[0x00, 0x1A, 0x23, 0x01]);
-        let row_sz = res_scope + 2 * str_idx;
-        table_off = table_off.checked_add(rows[1] as usize * row_sz)?;
-    }
-    // Table 2: TypeDef
-    if (valid_mask & (1 << 2)) != 0 {
-        let td_or_ref = coded_idx_size(&rows, 2, &[0x02, 0x01, 0x1B]);
-        let row_sz =
-            4 + 2 * str_idx + td_or_ref + table_idx_size(&rows, 4) + table_idx_size(&rows, 6);
-        table_off = table_off.checked_add(rows[2] as usize * row_sz)?;
-    }
-    // Table 3: FieldPtr
-    if (valid_mask & (1 << 3)) != 0 {
-        let row_sz = table_idx_size(&rows, 4);
-        table_off = table_off.checked_add(rows[3] as usize * row_sz)?;
-    }
+fn table_offsets(meta: &ParsedCliMeta) -> Option<[usize; 12]> {
+    let mut offs = [0usize; 12];
+    let mut cur = meta.tables_start;
+    let r = &meta.rows;
+    let m = meta.valid_mask;
+    let s = meta.str_idx;
+    let g = meta.guid_idx;
+    let b = meta.blob_idx;
 
-    // Table 4: Field
-    if (valid_mask & (1 << 4)) == 0 {
+    let row_sizes = [
+        2 + s + 3 * g,                                           // 0: Module
+        coded_idx_size(r, 2, &[0x00, 0x1A, 0x23, 0x01]) + 2 * s, // 1: TypeRef
+        4 + 2 * s
+            + coded_idx_size(r, 2, &[0x02, 0x01, 0x1B])
+            + table_idx_size(r, 4)
+            + table_idx_size(r, 6), // 2: TypeDef
+        table_idx_size(r, 4),                                    // 3: FieldPtr
+        2 + s + b,                                               // 4: Field
+        table_idx_size(r, 6),                                    // 5: MethodPtr
+        4 + 2 + 2 + s + b + table_idx_size(r, 8),                // 6: MethodDef
+        table_idx_size(r, 8),                                    // 7: ParamPtr
+        2 + 2 + s,                                               // 8: Param
+        table_idx_size(r, 2) + coded_idx_size(r, 2, &[0x02, 0x01, 0x1B]), // 9: InterfaceImpl
+        coded_idx_size(r, 3, &[0x02, 0x01, 0x1A, 0x06, 0x1B]) + s + b, // 10: MemberRef
+    ];
+
+    for (tid, sz) in row_sizes.iter().enumerate() {
+        offs[tid] = cur;
+        if (m & (1 << tid)) != 0 {
+            cur = cur.checked_add((r[tid] as usize).checked_mul(*sz)?)?;
+        }
+    }
+    offs[11] = cur;
+    Some(offs)
+}
+
+/// Parses ECMA-335 PE/CLI metadata in memory and resolves the `FieldDef` metadata token
+/// (`0x0400_0000 | rid`) matching `field_name`.
+pub fn find_cli_field_token(pe: &[u8], field_name: &str) -> Option<u32> {
+    let meta = parse_cli_meta(pe)?;
+    if (meta.valid_mask & (1 << 4)) == 0 {
         return None;
     }
-    let field_row_sz = 2 + str_idx + blob_idx;
-    for i in 0..rows[4] as usize {
-        let row_off = table_off.checked_add(i * field_row_sz)?;
-        let str_rel = read_idx(pe, row_off + 2, str_idx)?;
-        if let Some(name) = read_cstr(pe, strings_off.checked_add(str_rel)?, 256) {
+    let offs = table_offsets(&meta)?;
+    let field_row_sz = 2 + meta.str_idx + meta.blob_idx;
+    for i in 0..meta.rows[4] as usize {
+        let row_off = offs[4].checked_add(i * field_row_sz)?;
+        let str_rel = read_idx(pe, row_off + 2, meta.str_idx)?;
+        if let Some(name) = read_cstr(pe, meta.strings_off.checked_add(str_rel)?, 256) {
             if name == field_name {
                 return Some(0x0400_0000u32 | ((i + 1) as u32));
             }
         }
     }
-
     None
+}
+
+fn stub_cil_method_body(
+    pe: &mut [u8],
+    sections: &[PeSection],
+    rva: usize,
+    stub_bytes: &[u8],
+) -> bool {
+    let Some(body_off) = rva_to_offset(sections, rva) else {
+        return false;
+    };
+    let Some(&b0) = pe.get(body_off) else {
+        return false;
+    };
+    let (il_start, code_size) = match b0 & 0x03 {
+        0x02 => (body_off + 1, (b0 >> 2) as usize),
+        0x03 => {
+            let Some(hdr_words) = read_u16(pe, body_off) else {
+                return false;
+            };
+            let hdr_bytes = ((hdr_words >> 12) as usize) * 4;
+            let Some(csz) = read_u32(pe, body_off + 4) else {
+                return false;
+            };
+            // Clear CorILMethod_MoreSects (0x08) so orphaned EH clauses are skipped.
+            pe[body_off] &= !0x08;
+            (body_off + hdr_bytes.max(12), csz as usize)
+        }
+        _ => return false,
+    };
+
+    if code_size < stub_bytes.len() || il_start.saturating_add(code_size) > pe.len() {
+        return false;
+    }
+    pe[il_start..il_start + stub_bytes.len()].copy_from_slice(stub_bytes);
+    for byte in &mut pe[il_start + stub_bytes.len()..il_start + code_size] {
+        *byte = 0x00;
+    }
+    true
+}
+
+/// Universally patches `Unity.Services.Authentication.dll` in memory so `AuthenticationServiceInternal`
+/// reports signed-in/authorized locally and resolves async sign-in / name-update calls immediately.
+pub fn patch_unity_services_auth_in_memory(pe_bytes: &mut [u8]) -> Result<usize, String> {
+    if !bytes_contains_ascii(pe_bytes, b"AuthenticationServiceInternal")
+        || !bytes_contains_ascii(pe_bytes, b"get_CompletedTask")
+    {
+        return Ok(0);
+    }
+
+    let Some(meta) = parse_cli_meta(pe_bytes) else {
+        return Ok(0);
+    };
+    if (meta.valid_mask & (1 << 2)) == 0
+        || (meta.valid_mask & (1 << 6)) == 0
+        || (meta.valid_mask & (1 << 10)) == 0
+    {
+        return Ok(0);
+    }
+    let Some(offs) = table_offsets(&meta) else {
+        return Ok(0);
+    };
+
+    let s = meta.str_idx;
+    let b = meta.blob_idx;
+
+    // Collect TypeRef names to match `Task.get_CompletedTask` cleanly.
+    let res_scope = coded_idx_size(&meta.rows, 2, &[0x00, 0x1A, 0x23, 0x01]);
+    let tr_row_sz = res_scope + 2 * s;
+    let mut type_ref_names = Vec::with_capacity(meta.rows[1] as usize);
+    if (meta.valid_mask & (1 << 1)) != 0 {
+        for i in 0..meta.rows[1] as usize {
+            let row_off = offs[1] + i * tr_row_sz;
+            let str_rel = read_idx(pe_bytes, row_off + res_scope, s).unwrap_or(0);
+            let name = read_cstr(pe_bytes, meta.strings_off + str_rel, 128).unwrap_or("");
+            type_ref_names.push(name.to_string());
+        }
+    }
+
+    // Find MemberRef token for `Task.get_CompletedTask`.
+    let mr_parent_sz = coded_idx_size(&meta.rows, 3, &[0x02, 0x01, 0x1A, 0x06, 0x1B]);
+    let mr_row_sz = mr_parent_sz + s + b;
+    let mut completed_task_tok: Option<u32> = None;
+    let mut fallback_tok: Option<u32> = None;
+    for i in 0..meta.rows[10] as usize {
+        let row_off = offs[10] + i * mr_row_sz;
+        let parent_coded = read_idx(pe_bytes, row_off, mr_parent_sz).unwrap_or(0);
+        let name_rel = read_idx(pe_bytes, row_off + mr_parent_sz, s).unwrap_or(0);
+        if let Some(mname) = read_cstr(pe_bytes, meta.strings_off + name_rel, 128) {
+            if mname == "get_CompletedTask" {
+                let tok = 0x0A00_0000u32 | ((i + 1) as u32);
+                if fallback_tok.is_none() {
+                    fallback_tok = Some(tok);
+                }
+                let tag = parent_coded & 0x07;
+                let tr_rid = parent_coded >> 3;
+                if tag == 1 && tr_rid > 0 {
+                    if let Some(tname) = type_ref_names.get(tr_rid - 1) {
+                        if tname == "Task" {
+                            completed_task_tok = Some(tok);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let Some(task_tok) = completed_task_tok.or(fallback_tok) else {
+        return Ok(0);
+    };
+
+    // Find MethodDef range for `AuthenticationServiceInternal`.
+    let td_or_ref = coded_idx_size(&meta.rows, 2, &[0x02, 0x01, 0x1B]);
+    let fld_idx_sz = table_idx_size(&meta.rows, 4);
+    let mth_idx_sz = table_idx_size(&meta.rows, 6);
+    let td_row_sz = 4 + 2 * s + td_or_ref + fld_idx_sz + mth_idx_sz;
+    let mth_list_off = 4 + 2 * s + td_or_ref + fld_idx_sz;
+
+    let mut method_range: Option<(usize, usize)> = None;
+    for i in 0..meta.rows[2] as usize {
+        let row_off = offs[2] + i * td_row_sz;
+        let name_rel = read_idx(pe_bytes, row_off + 4, s).unwrap_or(0);
+        if let Some(tname) = read_cstr(pe_bytes, meta.strings_off + name_rel, 128) {
+            if tname == "AuthenticationServiceInternal" {
+                let start_rid = read_idx(pe_bytes, row_off + mth_list_off, mth_idx_sz).unwrap_or(1);
+                let end_rid = if i + 1 < meta.rows[2] as usize {
+                    let next_off = offs[2] + (i + 1) * td_row_sz;
+                    read_idx(pe_bytes, next_off + mth_list_off, mth_idx_sz)
+                        .unwrap_or(meta.rows[6] as usize + 1)
+                } else {
+                    meta.rows[6] as usize + 1
+                };
+                method_range = Some((start_rid, end_rid));
+                break;
+            }
+        }
+    }
+    let Some((m_start, m_end)) = method_range else {
+        return Ok(0);
+    };
+
+    let param_idx_sz = table_idx_size(&meta.rows, 8);
+    let mdef_row_sz = 4 + 2 + 2 + s + b + param_idx_sz;
+    let tk = task_tok.to_le_bytes();
+    let completed_task_stub = [0x28u8, tk[0], tk[1], tk[2], tk[3], 0x2A];
+    let return_true_stub = [0x17u8, 0x2A];
+
+    let mut plan = Vec::new();
+    for rid in m_start..m_end.min(meta.rows[6] as usize + 1) {
+        if rid == 0 {
+            continue;
+        }
+        let row_off = offs[6] + (rid - 1) * mdef_row_sz;
+        let rva = read_u32(pe_bytes, row_off).unwrap_or(0) as usize;
+        let name_rel = read_idx(pe_bytes, row_off + 8, s).unwrap_or(0);
+        if rva == 0 {
+            continue;
+        }
+        if let Some(mname) = read_cstr(pe_bytes, meta.strings_off + name_rel, 128) {
+            match mname {
+                "get_IsSignedIn" | "get_IsAuthorized" => {
+                    plan.push((rva, return_true_stub.to_vec()));
+                }
+                "HandleSignInRequestAsync" | "SignInAnonymouslyAsync" | "UpdatePlayerNameAsync" => {
+                    plan.push((rva, completed_task_stub.to_vec()));
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let sections = meta.sections;
+    let mut patched = 0usize;
+    for (rva, stub) in plan {
+        if stub_cil_method_body(pe_bytes, &sections, rva, &stub) {
+            patched += 1;
+        }
+    }
+    Ok(patched)
 }
 
 fn bytes_contains_ascii(haystack: &[u8], needle: &[u8]) -> bool {
@@ -294,9 +507,9 @@ fn sanitize_slug(raw: &str) -> String {
     }
 }
 
-fn locate_assembly_csharp_read_only(game_dir: &Path) -> Option<PathBuf> {
-    let direct = game_dir.join("Managed").join("Assembly-CSharp.dll");
-    if direct.is_file() {
+fn locate_managed_dir_read_only(game_dir: &Path) -> Option<PathBuf> {
+    let direct = game_dir.join("Managed");
+    if direct.is_dir() {
         return Some(direct);
     }
     let entries = fs::read_dir(game_dir).ok()?;
@@ -307,8 +520,8 @@ fn locate_assembly_csharp_read_only(game_dir: &Path) -> Option<PathBuf> {
                 .and_then(|n| n.to_str())
                 .is_some_and(|n| n.ends_with("_Data"))
         {
-            let nested = p.join("Managed").join("Assembly-CSharp.dll");
-            if nested.is_file() {
+            let nested = p.join("Managed");
+            if nested.is_dir() {
                 return Some(nested);
             }
         }
@@ -316,42 +529,70 @@ fn locate_assembly_csharp_read_only(game_dir: &Path) -> Option<PathBuf> {
     None
 }
 
-/// Reads the game's `Assembly-CSharp.dll` read-only and writes an isolated offline-cloud-patched
-/// copy into `<data_root>/runtime/<game_id>/Assembly-CSharp.dll` if applicable.
-/// Never modifies any file inside `game_dir`.
-pub fn prepare_offline_cloud_patch(
-    data_root: &Path,
-    game_id: &str,
-    game_dir: &Path,
+fn try_prepare_dll_patch(
+    src_dll: &Path,
+    dst_dir: &Path,
+    file_name: &str,
+    patcher: fn(&mut [u8]) -> Result<usize, String>,
 ) -> Result<Option<(String, PathBuf, usize)>, String> {
-    let Some(src_asm) = locate_assembly_csharp_read_only(game_dir) else {
+    if !src_dll.is_file() {
         return Ok(None);
-    };
-    let meta = fs::symlink_metadata(&src_asm)
-        .map_err(|e| format!("Ошибка чтения метаданных {}: {e}", src_asm.display()))?;
+    }
+    let meta = fs::symlink_metadata(src_dll)
+        .map_err(|e| format!("Ошибка чтения метаданных {}: {e}", src_dll.display()))?;
     if meta.file_type().is_symlink() || !meta.is_file() {
         return Ok(None);
     }
 
-    let mut bytes = fs::read(&src_asm)
-        .map_err(|e| format!("Не удалось прочитать {}: {e}", src_asm.display()))?;
-    let patch_count = patch_unity_is_local_save_in_memory(&mut bytes)?;
+    let mut bytes = fs::read(src_dll)
+        .map_err(|e| format!("Не удалось прочитать {}: {e}", src_dll.display()))?;
+    let patch_count = patcher(&mut bytes)?;
     if patch_count == 0 {
         return Ok(None);
     }
 
-    let runtime_dir = data_root.join("runtime").join(sanitize_slug(game_id));
-    fs::create_dir_all(&runtime_dir)
+    fs::create_dir_all(dst_dir)
         .map_err(|e| format!("Не удалось создать runtime-папку для патча: {e}"))?;
-    let dst_asm = runtime_dir.join("Assembly-CSharp.dll");
-    fs::write(&dst_asm, &bytes)
-        .map_err(|e| format!("Не удалось сохранить изолированный патч Assembly-CSharp.dll: {e}"))?;
+    let dst = dst_dir.join(file_name);
+    fs::write(&dst, &bytes)
+        .map_err(|e| format!("Не удалось сохранить изолированный патч {file_name}: {e}"))?;
 
-    Ok(Some((
-        "Assembly-CSharp.dll".to_string(),
-        dst_asm,
-        patch_count,
-    )))
+    Ok(Some((file_name.to_string(), dst, patch_count)))
+}
+
+/// Reads managed assemblies in `game_dir` read-only and generates universal Zero-Overwrite
+/// offline cloud patches (`Unity.Services.Authentication.dll` and `Assembly-CSharp.dll`)
+/// strictly under `<data_root>/runtime/<game_id>/`.
+pub fn prepare_offline_cloud_patches(
+    data_root: &Path,
+    game_id: &str,
+    game_dir: &Path,
+) -> Result<Vec<(String, PathBuf, usize)>, String> {
+    let Some(managed_dir) = locate_managed_dir_read_only(game_dir) else {
+        return Ok(Vec::new());
+    };
+    let runtime_dir = data_root.join("runtime").join(sanitize_slug(game_id));
+    let mut results = Vec::new();
+
+    if let Some(hit) = try_prepare_dll_patch(
+        &managed_dir.join("Unity.Services.Authentication.dll"),
+        &runtime_dir,
+        "Unity.Services.Authentication.dll",
+        patch_unity_services_auth_in_memory,
+    )? {
+        results.push(hit);
+    }
+
+    if let Some(hit) = try_prepare_dll_patch(
+        &managed_dir.join("Assembly-CSharp.dll"),
+        &runtime_dir,
+        "Assembly-CSharp.dll",
+        patch_unity_is_local_save_in_memory,
+    )? {
+        results.push(hit);
+    }
+
+    Ok(results)
 }
 
 #[cfg(test)]
@@ -363,6 +604,7 @@ mod tests {
         assert!(find_cli_field_token(&[], "IsLocalSave").is_none());
         let mut junk = b"MZ_NOT_A_CLI_BINARY".to_vec();
         assert_eq!(patch_unity_is_local_save_in_memory(&mut junk).unwrap(), 0);
+        assert_eq!(patch_unity_services_auth_in_memory(&mut junk).unwrap(), 0);
     }
 
     #[test]
@@ -381,5 +623,31 @@ mod tests {
         let count = patch_unity_is_local_save_in_memory(&mut patched).unwrap();
         assert_eq!(count, 5);
         assert_eq!(patched.len(), orig.len());
+    }
+
+    #[test]
+    fn patches_unity_services_authentication_universally_if_present() {
+        for path in [
+            Path::new(
+                r"C:\Program Files (x86)\Steam\steamapps\common\Love Locks\Managed\Unity.Services.Authentication.dll",
+            ),
+            Path::new(
+                r"C:\Program Files (x86)\Steam\steamapps\common\NeedleInAHaystack\NeedleInAHaystack_Data\Managed\Unity.Services.Authentication.dll",
+            ),
+        ] {
+            if !path.is_file() {
+                continue;
+            }
+            let orig = fs::read(path).unwrap();
+            let mut patched = orig.clone();
+            let count = patch_unity_services_auth_in_memory(&mut patched).unwrap();
+            assert_eq!(
+                count,
+                5,
+                "Expected 5 stubbed auth methods in {}",
+                path.display()
+            );
+            assert_eq!(patched.len(), orig.len());
+        }
     }
 }

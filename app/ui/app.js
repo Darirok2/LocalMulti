@@ -112,11 +112,13 @@
     diagManifestHash: document.getElementById("diagManifestHash"),
     diagBridgeDll: document.getElementById("diagBridgeDll"),
     diagSteamBridgeDir: document.getElementById("diagSteamBridgeDir"),
+    diagEosBridgeDir: document.getElementById("diagEosBridgeDir"),
     diagPortholePath: document.getElementById("diagPortholePath"),
     steamOverlayCheck: document.getElementById("steamOverlayCheck"),
     offlineCloudPatchCheck: document.getElementById("offlineCloudPatchCheck"),
     installSteamBridgeBtn: document.getElementById("installSteamBridgeBtn"),
     importSteamBridgeBtn: document.getElementById("importSteamBridgeBtn"),
+    importEosBridgeBtn: document.getElementById("importEosBridgeBtn"),
     openSteamBridgeBtn: document.getElementById("openSteamBridgeBtn"),
     openPortholeGuiBtn: document.getElementById("openPortholeGuiBtn"),
     pickPortholeBtn: document.getElementById("pickPortholeBtn"),
@@ -423,7 +425,12 @@
       if (steamOpt) steamOpt.disabled = !insp.steamAppId;
       if (bridgeOpt) bridgeOpt.disabled = Boolean(insp.hasAntiCheat);
 
-      if (insp.steamAppId && !bridgesStatus?.steamBridgePresent) {
+      const isEosGame = (insp.networkingStack || []).some(
+        (s) => s.toLowerCase() === "epic online services"
+      );
+      if (isEosGame && bridgesStatus?.eosBridgePresent && !insp.hasAntiCheat) {
+        el.launchModeSelect.value = "bridge";
+      } else if (insp.steamAppId && !bridgesStatus?.steamBridgePresent) {
         el.launchModeSelect.value = "steam";
       } else if (!insp.hasAntiCheat) {
         el.launchModeSelect.value = "bridge";
@@ -483,10 +490,15 @@
       el.diagSteamBridgeDir.textContent =
         bridgesStatus.steamBridgeDir +
         (bridgesStatus.steamBridgePresent ? " (готов)" : " (не установлен)");
+      if (el.diagEosBridgeDir) {
+        el.diagEosBridgeDir.textContent =
+          (bridgesStatus.eosBridgeDir || "") +
+          (bridgesStatus.eosBridgePresent ? " (готов)" : " (не установлен)");
+      }
       if (el.installSteamBridgeBtn && !el.installSteamBridgeBtn.disabled) {
         el.installSteamBridgeBtn.textContent = bridgesStatus.steamBridgePresent
-          ? "Обновить мост"
-          : "Установить мост";
+          ? "Обновить Steam"
+          : "Авто Steam";
       }
     }
     el.diagPortholePath.textContent =
@@ -1061,8 +1073,8 @@
         } finally {
           el.installSteamBridgeBtn.disabled = false;
           el.installSteamBridgeBtn.textContent = bridgesStatus?.steamBridgePresent
-            ? "Обновить мост"
-            : "Установить мост";
+            ? "Обновить Steam"
+            : "Авто Steam";
         }
       });
     }
@@ -1086,7 +1098,31 @@
           showError(String(err));
         } finally {
           el.importSteamBridgeBtn.disabled = false;
-          el.importSteamBridgeBtn.textContent = "Импорт .7z/.dll";
+          el.importSteamBridgeBtn.textContent = "Импорт Steam";
+        }
+      });
+    }
+
+    if (el.importEosBridgeBtn) {
+      el.importEosBridgeBtn.addEventListener("click", async () => {
+        showError("");
+        try {
+          const filePath = await invoke("pick_bridge_file");
+          if (!filePath) return;
+          el.importEosBridgeBtn.disabled = true;
+          el.importEosBridgeBtn.textContent = "Импорт…";
+          const res = await invoke("import_eos_bridge", { filePath });
+          bridgesStatus = await invoke("get_bridges_status");
+          const filesList = (res.installedFiles || []).join(", ");
+          const msg = `EOS-мост импортирован (${res.variant}): ${filesList}`;
+          showInfo(msg);
+          appendLog(msg);
+          renderAll();
+        } catch (err) {
+          showError(String(err));
+        } finally {
+          el.importEosBridgeBtn.disabled = false;
+          el.importEosBridgeBtn.textContent = "Импорт EOS";
         }
       });
     }

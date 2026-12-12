@@ -1,4 +1,5 @@
 mod daemon_client;
+mod eos_bridge;
 mod http_client;
 mod injector;
 mod network;
@@ -57,6 +58,8 @@ struct BridgesStatus {
     bridge_dll_path: Option<String>,
     steam_bridge_dir: String,
     steam_bridge_present: bool,
+    eos_bridge_dir: String,
+    eos_bridge_present: bool,
 }
 
 fn expect_state(payload: Option<IpcPayload>) -> Result<DaemonStateSnapshot, String> {
@@ -110,13 +113,18 @@ fn local_data_root() -> PathBuf {
 
 fn compute_bridges_status() -> BridgesStatus {
     let bridge_dll = find_bridge_dll();
-    let steam_dir = local_data_root().join("bridges").join("steamworks");
+    let root = local_data_root().join("bridges");
+    let steam_dir = root.join("steamworks");
     let steam_dll = steam_dir.join("steam_api64.dll");
+    let eos_dir = root.join("eos");
+    let eos_dll = eos_dir.join("EOSSDK-Win64-Shipping.dll");
     BridgesStatus {
         bridge_dll_ready: bridge_dll.is_some(),
         bridge_dll_path: bridge_dll.map(|p| p.to_string_lossy().to_string()),
         steam_bridge_dir: steam_dir.to_string_lossy().to_string(),
         steam_bridge_present: steam_dll.is_file(),
+        eos_bridge_dir: eos_dir.to_string_lossy().to_string(),
+        eos_bridge_present: eos_dll.is_file(),
     }
 }
 
@@ -181,7 +189,7 @@ fn pick_bridge_file() -> Option<String> {
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         let ps = network::powershell_path();
-        let script = "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; Add-Type -AssemblyName System.Windows.Forms; $d = New-Object System.Windows.Forms.OpenFileDialog; $d.Title = 'Выберите архив gbe_fork (.7z, .zip) или steam_api64.dll'; $d.Filter = 'Мост Steamworks (*.7z;*.zip;*.dll)|*.7z;*.zip;*.dll|Все файлы (*.*)|*.*'; if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { Write-Output $d.FileName }";
+        let script = "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; Add-Type -AssemblyName System.Windows.Forms; $d = New-Object System.Windows.Forms.OpenFileDialog; $d.Title = 'Выберите архив (.7z, .zip) или DLL моста (steam_api64.dll / EOSSDK)'; $d.Filter = 'Файлы мостов (*.7z;*.zip;*.dll)|*.7z;*.zip;*.dll|Все файлы (*.*)|*.*'; if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { Write-Output $d.FileName }";
         let out = Command::new(ps)
             .args(["-NoProfile", "-STA", "-Command", script])
             .creation_flags(CREATE_NO_WINDOW)
@@ -555,6 +563,60 @@ async fn import_steam_bridge(
 }
 
 #[tauri::command]
+async fn import_eos_bridge(
+    file_path: String,
+) -> Result<eos_bridge::EosBridgeInstallResult, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let data_root = local_data_root();
+        let eos_dir = data_root.join("bridges").join("eos");
+        eos_bridge::import_eos_bridge_from_path(&data_root, &eos_dir, Path::new(&file_path))
+    })
+    .await
+    .map_err(|e| format!("Ошибка фоновой задачи импорта EOS-моста: {e}"))?
+}
+
+fn resolve_unreal_shipping_exe(game_dir: &Path, fallback_exe: &Path) -> PathBuf {
+    let mut best: Option<(u64, PathBuf)> = None;
+    if let Ok(entries) = std::fs::read_dir(game_dir) {
+        for entry in entries.flatten() {
+            let sub = entry.path();
+            if !sub.is_dir() {
+                continue;
+            }
+            if sub
+                .file_name()
+                .and_then(|s| s.to_str())
+                .is_some_and(|n| n.eq_ignore_ascii_case("Engine"))
+            {
+                continue;
+            }
+            let win64 = sub.join("Binaries").join("Win64");
+            if let Ok(bins) = std::fs::read_dir(&win64) {
+                for b in bins.flatten() {
+                    let bp = b.path();
+                    if !bp.is_file() {
+                        continue;
+                    }
+                    if let Some(fname) = bp.file_name().and_then(|s| s.to_str()) {
+                        let lower = fname.to_ascii_lowercase();
+                        if lower.ends_with("-win64-shipping.exe")
+                            || lower.ends_with("-win64-test.exe")
+                        {
+                            let sz = b.metadata().map(|m| m.len()).unwrap_or(0);
+                            if best.as_ref().is_none_or(|(bsz, _)| sz > *bsz) {
+                                best = Some((sz, bp));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    best.map(|(_, p)| p)
+        .unwrap_or_else(|| fallback_exe.to_path_buf())
+}
+
+#[tauri::command]
 fn launch_game(
     app: State<'_, AppState>,
     game_id: String,
@@ -643,34 +705,51 @@ fn launch_game(
         let porthole_status = app.porthole.status();
         let peer_addrs: Vec<String> = state.session.peers.iter().map(|p| p.addr.clone()).collect();
 
-        let offline_patch = if enable_offline_cloud_patch.unwrap_or(true) {
-            unity_patcher::prepare_offline_cloud_patch(
+        let offline_patches = if enable_offline_cloud_patch.unwrap_or(true) {
+            unity_patcher::prepare_offline_cloud_patches(
                 &local_data_root(),
                 &game.id,
                 Path::new(&game.inspection.game_dir),
             )?
         } else {
-            None
+            Vec::new()
         };
 
-        if let Some((ref target_name, ref patched_path, _count)) = offline_patch {
-            extra_env.push((
-                "LOCALMULTI_FILE_REDIRECTS".to_string(),
-                format!("{target_name}={}", patched_path.to_string_lossy()),
-            ));
+        if !offline_patches.is_empty() {
+            let joined: Vec<String> = offline_patches
+                .iter()
+                .map(|(target_name, patched_path, _)| {
+                    format!("{target_name}={}", patched_path.to_string_lossy())
+                })
+                .collect();
+            extra_env.push(("LOCALMULTI_FILE_REDIRECTS".to_string(), joined.join(";")));
         }
 
+        let has_eos_stack = game
+            .inspection
+            .networking_stack
+            .iter()
+            .any(|s| s.eq_ignore_ascii_case("Epic Online Services"));
+
         if !bridges.steam_bridge_present
-            && offline_patch.is_none()
-            && game.inspection.steam_app_id.is_some()
+            && !(has_eos_stack && bridges.eos_bridge_present)
+            && offline_patches.is_empty()
+            && (game.inspection.steam_app_id.is_some() || has_eos_stack)
         {
+            if has_eos_stack && !bridges.eos_bridge_present {
+                return Err(
+                    "EOS LAN-мост (EOSSDK-Win64-Shipping.dll) не установлен. Откройте «Диагностика и Мост» и импортируйте архив/DLL через «Импорт EOS»."
+                        .to_string(),
+                );
+            }
             return Err(
-                "Steam LAN-мост (steam_api64.dll) не установлен. Откройте «Диагностика и Мост» и нажмите «Установить Steam-мост» или «Импорт .7z/.dll»."
+                "Steam LAN-мост (steam_api64.dll) не установлен. Откройте «Диагностика и Мост» и нажмите «Установить Steam» или «Импорт Steam»."
                     .to_string(),
             );
         }
 
-        let broadcast_ipv4s = if bridges.steam_bridge_present {
+        let mut broadcast_ipv4s = Vec::new();
+        if bridges.steam_bridge_present {
             let params = steam_bridge::SteamBridgeLaunchParams {
                 game_id: game.id.clone(),
                 steam_app_id: game.inspection.steam_app_id.clone(),
@@ -678,7 +757,7 @@ fn launch_game(
                 instance_id: app.instance_id,
                 session_role: state.session.status.clone(),
                 host_addr: state.session.host_addr.clone(),
-                peer_addrs,
+                peer_addrs: peer_addrs.clone(),
                 porthole_game_endpoint: porthole_status.game_endpoint.clone(),
                 custom_game_port: game_port,
                 overlay_enabled: enable_overlay.unwrap_or(true),
@@ -692,15 +771,47 @@ fn launch_game(
                 "LOCALMULTI_STEAM_BRIDGE_DLL".to_string(),
                 prepared.steam_api64_path.to_string_lossy().to_string(),
             ));
-            prepared.broadcast_ipv4s
-        } else {
-            steam_bridge::collect_broadcast_lists(
+            for ip in prepared.broadcast_ipv4s {
+                if !broadcast_ipv4s.contains(&ip) {
+                    broadcast_ipv4s.push(ip);
+                }
+            }
+        }
+
+        if bridges.eos_bridge_present {
+            let eos_params = eos_bridge::EosBridgeLaunchParams {
+                game_id: game.id.clone(),
+                player_name: state.player_name.clone(),
+                instance_id: app.instance_id,
+                host_addr: state.session.host_addr.clone(),
+                peer_addrs: peer_addrs.clone(),
+                porthole_game_endpoint: porthole_status.game_endpoint.clone(),
+                overlay_enabled: enable_overlay.unwrap_or(true),
+            };
+            let prepared_eos = eos_bridge::prepare_eos_bridge_runtime(
+                &local_data_root(),
+                Path::new(&bridges.eos_bridge_dir),
+                &eos_params,
+            )?;
+            extra_env.push((
+                "LOCALMULTI_EOS_BRIDGE_DLL".to_string(),
+                prepared_eos.eos_dll_path.to_string_lossy().to_string(),
+            ));
+            for ip in prepared_eos.broadcast_ipv4s {
+                if !broadcast_ipv4s.contains(&ip) {
+                    broadcast_ipv4s.push(ip);
+                }
+            }
+        }
+
+        if broadcast_ipv4s.is_empty() {
+            broadcast_ipv4s = steam_bridge::collect_broadcast_lists(
                 state.session.host_addr.as_deref(),
                 &peer_addrs,
                 porthole_status.game_endpoint.as_deref(),
             )
-            .1
-        };
+            .1;
+        }
 
         if !broadcast_ipv4s.is_empty() {
             extra_env.push((
@@ -723,8 +834,14 @@ fn launch_game(
             log_path.to_string_lossy().to_string(),
         ));
 
+        let launch_exe = if game.inspection.engine == "Unreal Engine" {
+            resolve_unreal_shipping_exe(Path::new(&game.inspection.game_dir), exe_path)
+        } else {
+            exe_path.to_path_buf()
+        };
+
         injector::launch_game_with_bridge(
-            exe_path,
+            &launch_exe,
             Path::new(&game.inspection.game_dir),
             &bridge_dll,
             &extra_env,
@@ -816,6 +933,7 @@ pub fn run() {
             read_bridge_log,
             install_steam_bridge,
             import_steam_bridge,
+            import_eos_bridge,
             launch_game,
             spawn_second_instance
         ])

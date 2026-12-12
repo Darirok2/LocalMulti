@@ -329,7 +329,10 @@
           </div>
 
           <div class="card">
-            <h3>Универсальные мосты и Porthole CLI</h3>
+            <div class="card-header-row">
+              <h3>Универсальные мосты и Porthole CLI</h3>
+              <button id="openSteamBridgeBtn" class="btn btn-secondary btn-sm" type="button">Папки мостов</button>
+            </div>
             <div class="kv-list">
               <div class="kv-row">
                 <span class="muted">Модуль моста (localmulti_bridge.dll)</span>
@@ -338,6 +341,10 @@
               <div class="kv-row">
                 <span class="muted">Папка внешнего Steam-моста</span>
                 <span id="diagSteamBridgeDir" class="mono"></span>
+              </div>
+              <div class="kv-row">
+                <span class="muted">EOS LAN-мост (Epic Online Services)</span>
+                <span id="diagEosBridgeDir" class="mono"></span>
               </div>
               <div class="kv-row">
                 <span class="muted">Porthole CLI</span>
@@ -358,12 +365,12 @@
                 </label>
               </div>
             </div>
-            <div class="btn-row" style="margin-top: 10px;">
-              <button id="installSteamBridgeBtn" class="btn btn-primary btn-sm" type="button">Установить мост</button>
-              <button id="importSteamBridgeBtn" class="btn btn-secondary btn-sm" type="button">Импорт .7z/.dll</button>
-              <button id="openSteamBridgeBtn" class="btn btn-secondary btn-sm" type="button">Папка</button>
+            <div class="btn-row diag-actions" style="margin-top: 10px;">
+              <button id="installSteamBridgeBtn" class="btn btn-primary btn-sm" type="button">Авто Steam</button>
+              <button id="importSteamBridgeBtn" class="btn btn-secondary btn-sm" type="button">Импорт Steam</button>
+              <button id="importEosBridgeBtn" class="btn btn-secondary btn-sm" type="button">Импорт EOS</button>
               <button id="openPortholeGuiBtn" class="btn btn-secondary btn-sm" type="button">Porthole</button>
-              <button id="pickPortholeBtn" class="btn btn-secondary btn-sm" type="button">porthole.exe</button>
+              <button id="pickPortholeBtn" class="btn btn-secondary btn-sm" type="button">Путь CLI</button>
             </div>
           </div>
         </div>
