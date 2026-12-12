@@ -878,7 +878,16 @@ select:focus {
 
 .kv-row span:last-child {
   text-align: right;
-  word-break: break-all;
+  overflow-wrap: anywhere;
+  word-break: normal;
+}
+
+.checkbox-inline {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12.5px;
+  cursor: pointer;
 }
 
 .alert {

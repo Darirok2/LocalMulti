@@ -113,6 +113,8 @@
     diagBridgeDll: document.getElementById("diagBridgeDll"),
     diagSteamBridgeDir: document.getElementById("diagSteamBridgeDir"),
     diagPortholePath: document.getElementById("diagPortholePath"),
+    steamOverlayCheck: document.getElementById("steamOverlayCheck"),
+    installSteamBridgeBtn: document.getElementById("installSteamBridgeBtn"),
     openSteamBridgeBtn: document.getElementById("openSteamBridgeBtn"),
     openPortholeGuiBtn: document.getElementById("openPortholeGuiBtn"),
     pickPortholeBtn: document.getElementById("pickPortholeBtn"),
@@ -478,9 +480,12 @@
         : "Не найден";
       el.diagSteamBridgeDir.textContent =
         bridgesStatus.steamBridgeDir +
-        (bridgesStatus.steamBridgePresent
-          ? " (готов к Zero-Overwrite запуску)"
-          : " (положите внешний steam_api64.dll)");
+        (bridgesStatus.steamBridgePresent ? " (готов)" : " (не установлен)");
+      if (el.installSteamBridgeBtn && !el.installSteamBridgeBtn.disabled) {
+        el.installSteamBridgeBtn.textContent = bridgesStatus.steamBridgePresent
+          ? "Обновить Steam-мост"
+          : "Установить Steam-мост";
+      }
     }
     el.diagPortholePath.textContent =
       portholeStatus?.exePath || "Не найден (можно указать вручную)";
@@ -810,7 +815,13 @@
         const gamePort = el.gamePortInput
           ? Number.parseInt(el.gamePortInput.value, 10) || 47584
           : 47584;
-        await invoke("launch_game", { gameId: game.id, launchMode, gamePort });
+        const enableOverlay = el.steamOverlayCheck ? el.steamOverlayCheck.checked : true;
+        await invoke("launch_game", {
+          gameId: game.id,
+          launchMode,
+          gamePort,
+          enableOverlay,
+        });
         const label =
           launchMode === "steam"
             ? "через Steam"
@@ -1024,6 +1035,31 @@
         showError(String(err));
       }
     });
+
+    if (el.installSteamBridgeBtn) {
+      el.installSteamBridgeBtn.addEventListener("click", async () => {
+        showError("");
+        el.installSteamBridgeBtn.disabled = true;
+        el.installSteamBridgeBtn.textContent = "Скачивание…";
+        showInfo("Загрузка Steam LAN-моста (gbe_fork) с GitHub…");
+        try {
+          const res = await invoke("install_steam_bridge");
+          bridgesStatus = await invoke("get_bridges_status");
+          const filesList = (res.installedFiles || []).join(", ");
+          const msg = `Steam-мост установлен (${res.tagName}, ${res.variant}): ${filesList}`;
+          showInfo(msg);
+          appendLog(msg);
+          renderAll();
+        } catch (err) {
+          showError(String(err));
+        } finally {
+          el.installSteamBridgeBtn.disabled = false;
+          el.installSteamBridgeBtn.textContent = bridgesStatus?.steamBridgePresent
+            ? "Обновить Steam-мост"
+            : "Установить Steam-мост";
+        }
+      });
+    }
 
     el.openSteamBridgeBtn.addEventListener("click", async () => {
       if (!bridgesStatus?.steamBridgeDir) return;

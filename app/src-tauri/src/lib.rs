@@ -500,12 +500,24 @@ fn read_bridge_log() -> Result<String, String> {
 }
 
 #[tauri::command]
+async fn install_steam_bridge() -> Result<steam_bridge::SteamBridgeInstallResult, String> {
+    tauri::async_runtime::spawn_blocking(|| {
+        let data_root = local_data_root();
+        let steam_dir = data_root.join("bridges").join("steamworks");
+        steam_bridge::install_gbe_fork_steam_bridge(&data_root, &steam_dir)
+    })
+    .await
+    .map_err(|e| format!("Ошибка фоновой задачи установки Steam-моста: {e}"))?
+}
+
+#[tauri::command]
 fn launch_game(
     app: State<'_, AppState>,
     game_id: String,
     use_bridge: Option<bool>,
     launch_mode: Option<String>,
     game_port: Option<u16>,
+    enable_overlay: Option<bool>,
 ) -> Result<(), String> {
     let state = expect_state(app.daemon.send_command(IpcCommand::GetState)?)?;
     let game = state
@@ -597,6 +609,7 @@ fn launch_game(
                 peer_addrs,
                 porthole_game_endpoint: porthole_status.game_endpoint.clone(),
                 custom_game_port: game_port,
+                overlay_enabled: enable_overlay.unwrap_or(true),
             };
             let prepared = steam_bridge::prepare_steam_bridge_runtime(
                 &local_data_root(),
@@ -728,6 +741,7 @@ pub fn run() {
             porthole_stop,
             open_porthole_gui,
             read_bridge_log,
+            install_steam_bridge,
             launch_game,
             spawn_second_instance
         ])

@@ -1,6 +1,20 @@
+use serde::Serialize;
+use serde_json::Value;
 use std::fs;
+use std::io::Read;
 use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
+use std::process::Command;
+
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
+
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+const GBE_LATEST_RELEASE_API: &str =
+    "https://api.github.com/repos/Detanup01/gbe_fork/releases/latest";
+const MIN_VALID_DLL_BYTES: u64 = 32 * 1024;
+const MAX_VALID_DLL_BYTES: u64 = 32 * 1024 * 1024;
 
 pub const STEAM_LAN_DEFAULT_PORT: u16 = 47584;
 pub const STEAM_LAN_PORTHOLE_CLIENT_PORT: u16 = 47586;
@@ -16,6 +30,16 @@ pub struct SteamBridgeLaunchParams {
     pub peer_addrs: Vec<String>,
     pub porthole_game_endpoint: Option<String>,
     pub custom_game_port: Option<u16>,
+    pub overlay_enabled: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SteamBridgeInstallResult {
+    pub tag_name: String,
+    pub variant: String,
+    pub installed_files: Vec<String>,
+    pub steam_bridge_dir: String,
 }
 
 #[derive(Debug, Clone)]
@@ -258,6 +282,11 @@ pub fn prepare_steam_bridge_runtime(
     fs::write(settings_dir.join("configs.main.ini"), main_ini)
         .map_err(|e| format!("Ошибка записи configs.main.ini: {e}"))?;
 
+    let overlay_flag = if params.overlay_enabled { 1 } else { 0 };
+    let overlay_ini = format!("[overlay::general]\nenable_experimental_overlay={overlay_flag}\n");
+    fs::write(settings_dir.join("configs.overlay.ini"), overlay_ini)
+        .map_err(|e| format!("Ошибка записи configs.overlay.ini: {e}"))?;
+
     Ok(PreparedSteamBridge {
         steam_api64_path: dst_api64,
         runtime_dir,
@@ -265,6 +294,378 @@ pub fn prepare_steam_bridge_runtime(
         listen_port,
         broadcast_targets,
         broadcast_ipv4s,
+    })
+}
+
+struct TempDirGuard {
+    path: PathBuf,
+}
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+/// Validates that a release/asset download URL uses HTTPS on trusted GitHub hosts.
+pub fn validate_github_release_url(url: &str) -> Result<(), String> {
+    let trimmed = url.trim();
+    if trimmed.is_empty() || trimmed.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err("URL релиза содержит недопустимые символы".to_string());
+    }
+    let rest = trimmed
+        .strip_prefix("https://")
+        .ok_or_else(|| "Разрешены только HTTPS-ссылки GitHub".to_string())?;
+    let authority = rest.split('/').next().unwrap_or("");
+    if authority.is_empty() || authority.contains('@') {
+        return Err("Некорректный хост в URL релиза".to_string());
+    }
+    let host = authority
+        .split(':')
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let trusted = host == "github.com"
+        || host == "api.github.com"
+        || host.ends_with(".githubusercontent.com");
+    if !trusted {
+        return Err(format!("Недоверенный хост загрузки: {host}"));
+    }
+    Ok(())
+}
+
+/// Parses GitHub release JSON and selects the official Windows archive asset (`emu-win-release`).
+pub fn select_gbe_release_asset(release_json: &str) -> Result<(String, String, String), String> {
+    let root: Value = serde_json::from_str(release_json)
+        .map_err(|e| format!("Некорректный ответ GitHub Releases API: {e}"))?;
+
+    let tag_name = root
+        .get("tag_name")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("latest")
+        .to_string();
+
+    let assets = root
+        .get("assets")
+        .and_then(|v| v.as_array())
+        .ok_or_else(|| "В ответе GitHub Releases отсутствует список файлов (assets)".to_string())?;
+
+    let mut best: Option<(i32, String, String)> = None;
+    for asset in assets {
+        let Some(name) = asset.get("name").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let Some(url) = asset.get("browser_download_url").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let lower = name.to_ascii_lowercase();
+        let is_archive = lower.ends_with(".7z") || lower.ends_with(".zip");
+        let is_win_release = lower.contains("emu-win-release")
+            || (lower.contains("win") && lower.contains("release"));
+        if !is_archive || !is_win_release {
+            continue;
+        }
+        if validate_github_release_url(url).is_err() {
+            continue;
+        }
+        let mut score = 1;
+        if lower.contains("emu-win-release") {
+            score += 10;
+        }
+        if lower.ends_with(".zip") {
+            score += 2;
+        }
+        if best.as_ref().is_none_or(|(b_score, _, _)| score > *b_score) {
+            best = Some((score, name.to_string(), url.trim().to_string()));
+        }
+    }
+
+    let (_, asset_name, download_url) = best.ok_or_else(|| {
+        "Не найден архив Windows-релиза gbe_fork (emu-win-release*.7z/.zip)".to_string()
+    })?;
+
+    Ok((tag_name, asset_name, download_url))
+}
+
+fn validate_pe_dll_file(path: &Path) -> Result<(), String> {
+    ensure_regular_file(path)?;
+    let meta =
+        fs::metadata(path).map_err(|e| format!("Ошибка чтения размера {}: {e}", path.display()))?;
+    let size = meta.len();
+    if !(MIN_VALID_DLL_BYTES..=MAX_VALID_DLL_BYTES).contains(&size) {
+        return Err(format!(
+            "Неожиданный размер DLL {}: {} байт",
+            path.display(),
+            size
+        ));
+    }
+    let mut f =
+        fs::File::open(path).map_err(|e| format!("Не удалось открыть {}: {e}", path.display()))?;
+    let mut magic = [0u8; 2];
+    f.read_exact(&mut magic)
+        .map_err(|e| format!("Не удалось прочитать заголовок {}: {e}", path.display()))?;
+    if magic != [0x4D, 0x5A] {
+        return Err(format!(
+            "Файл {} не является валидной PE DLL",
+            path.display()
+        ));
+    }
+    Ok(())
+}
+
+fn collect_dll_candidates(
+    dir: &Path,
+    depth: usize,
+    out_64: &mut Vec<PathBuf>,
+    out_32: &mut Vec<PathBuf>,
+) {
+    if depth > 6 {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        if meta.is_dir() {
+            collect_dll_candidates(&path, depth + 1, out_64, out_32);
+        } else if meta.is_file() {
+            if let Some(name) = path.file_name().and_then(|s| s.to_str()) {
+                if name.eq_ignore_ascii_case("steam_api64.dll") {
+                    out_64.push(path);
+                } else if name.eq_ignore_ascii_case("steam_api.dll") {
+                    out_32.push(path);
+                }
+            }
+        }
+    }
+}
+
+fn score_dll_path(path: &Path, expect_arch: &str) -> i32 {
+    let lower = path
+        .to_string_lossy()
+        .to_ascii_lowercase()
+        .replace('\\', "/");
+    let mut score = 0;
+    if lower.contains("experimental") {
+        score += 100;
+    } else if lower.contains("regular") {
+        score += 50;
+    }
+    if lower.contains(expect_arch) {
+        score += 20;
+    }
+    score
+}
+
+/// Locates extracted `steam_api64.dll` (and optional 32-bit `steam_api.dll`), preferring
+/// the `experimental` build with built-in LAN overlay support, and validates PE headers.
+pub fn find_extracted_steam_dlls(
+    extract_root: &Path,
+) -> Result<(PathBuf, Option<PathBuf>, String), String> {
+    let mut cands_64 = Vec::new();
+    let mut cands_32 = Vec::new();
+    collect_dll_candidates(extract_root, 0, &mut cands_64, &mut cands_32);
+
+    cands_64.sort_by_key(|p| -score_dll_path(p, "/x64/"));
+    cands_32.sort_by_key(|p| -score_dll_path(p, "/x86/"));
+
+    let api64 = cands_64
+        .into_iter()
+        .next()
+        .ok_or_else(|| "В распакованном архиве не найден steam_api64.dll".to_string())?;
+    validate_pe_dll_file(&api64)?;
+
+    let api32 = match cands_32.into_iter().next() {
+        Some(p) => {
+            validate_pe_dll_file(&p)?;
+            Some(p)
+        }
+        None => None,
+    };
+
+    let lower = api64.to_string_lossy().to_ascii_lowercase();
+    let variant = if lower.contains("experimental") {
+        "experimental (с LAN-оверлеем)".to_string()
+    } else {
+        "regular".to_string()
+    };
+
+    Ok((api64, api32, variant))
+}
+
+fn system32_tool(tool_name: &str) -> PathBuf {
+    if let Ok(sys_root) = std::env::var("SystemRoot") {
+        let p = Path::new(&sys_root).join("System32").join(tool_name);
+        if p.is_file() {
+            return p;
+        }
+    }
+    PathBuf::from(tool_name)
+}
+
+fn sanitize_archive_name(raw: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '.' || *c == '_' || *c == '-')
+        .take(96)
+        .collect();
+    if cleaned.is_empty() {
+        "gbe_release.7z".to_string()
+    } else {
+        cleaned
+    }
+}
+
+/// Downloads the latest official `Detanup01/gbe_fork` Windows release from GitHub on user request,
+/// extracts `steam_api64.dll` / `steam_api.dll` into `steam_bridge_dir`, and cleans temporary files.
+pub fn install_gbe_fork_steam_bridge(
+    data_root: &Path,
+    steam_bridge_dir: &Path,
+) -> Result<SteamBridgeInstallResult, String> {
+    let tmp_root = data_root
+        .join("tmp")
+        .join(format!("gbe_install_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp_root);
+    fs::create_dir_all(&tmp_root)
+        .map_err(|e| format!("Не удалось создать временную папку установки: {e}"))?;
+    let _cleanup = TempDirGuard {
+        path: tmp_root.clone(),
+    };
+
+    let curl = system32_tool("curl.exe");
+    let mut meta_cmd = Command::new(&curl);
+    meta_cmd.args([
+        "-fsSL",
+        "--connect-timeout",
+        "15",
+        "--max-time",
+        "60",
+        "-H",
+        "User-Agent: LocalMulti",
+        "-H",
+        "Accept: application/vnd.github+json",
+        GBE_LATEST_RELEASE_API,
+    ]);
+    #[cfg(windows)]
+    meta_cmd.creation_flags(CREATE_NO_WINDOW);
+
+    let meta_out = meta_cmd
+        .output()
+        .map_err(|e| format!("Не удалось запустить curl.exe для запроса GitHub: {e}"))?;
+    if !meta_out.status.success() {
+        let err_tail = String::from_utf8_lossy(&meta_out.stderr).trim().to_string();
+        return Err(format!("Ошибка запроса GitHub Releases API: {err_tail}"));
+    }
+
+    let release_json = String::from_utf8_lossy(&meta_out.stdout);
+    let (tag_name, asset_name, download_url) = select_gbe_release_asset(&release_json)?;
+    validate_github_release_url(&download_url)?;
+
+    let archive_path = tmp_root.join(sanitize_archive_name(&asset_name));
+    let mut dl_cmd = Command::new(&curl);
+    dl_cmd.args([
+        "-fsSL",
+        "--connect-timeout",
+        "15",
+        "--max-time",
+        "180",
+        "-H",
+        "User-Agent: LocalMulti",
+        "-o",
+        &archive_path.to_string_lossy(),
+        &download_url,
+    ]);
+    #[cfg(windows)]
+    dl_cmd.creation_flags(CREATE_NO_WINDOW);
+
+    let dl_out = dl_cmd
+        .output()
+        .map_err(|e| format!("Не удалось скачать архив {asset_name}: {e}"))?;
+    if !dl_out.status.success() {
+        let err_tail = String::from_utf8_lossy(&dl_out.stderr).trim().to_string();
+        return Err(format!("Ошибка скачивания {asset_name}: {err_tail}"));
+    }
+
+    let extract_dir = tmp_root.join("extracted");
+    fs::create_dir_all(&extract_dir)
+        .map_err(|e| format!("Не удалось создать папку распаковки: {e}"))?;
+
+    let tar = system32_tool("tar.exe");
+    let mut tar_cmd = Command::new(&tar);
+    tar_cmd.args([
+        "-xf",
+        &archive_path.to_string_lossy(),
+        "-C",
+        &extract_dir.to_string_lossy(),
+    ]);
+    #[cfg(windows)]
+    tar_cmd.creation_flags(CREATE_NO_WINDOW);
+
+    let tar_out = tar_cmd
+        .output()
+        .map_err(|e| format!("Не удалось запустить tar.exe для распаковки: {e}"))?;
+
+    if !tar_out.status.success() {
+        let is_zip = asset_name.to_ascii_lowercase().ends_with(".zip");
+        if is_zip {
+            let ps = system32_tool(r"WindowsPowerShell\v1.0\powershell.exe");
+            let mut ps_cmd = Command::new(ps);
+            ps_cmd.args([
+                "-NoProfile",
+                "-Command",
+                &format!(
+                    "Expand-Archive -LiteralPath '{}' -DestinationPath '{}' -Force",
+                    archive_path.to_string_lossy().replace('\'', "''"),
+                    extract_dir.to_string_lossy().replace('\'', "''")
+                ),
+            ]);
+            #[cfg(windows)]
+            ps_cmd.creation_flags(CREATE_NO_WINDOW);
+            let ps_out = ps_cmd
+                .output()
+                .map_err(|e| format!("Не удалось распаковать ZIP через PowerShell: {e}"))?;
+            if !ps_out.status.success() {
+                let err_tail = String::from_utf8_lossy(&tar_out.stderr).trim().to_string();
+                return Err(format!("Ошибка распаковки архива {asset_name}: {err_tail}"));
+            }
+        } else {
+            let err_tail = String::from_utf8_lossy(&tar_out.stderr).trim().to_string();
+            return Err(format!("Ошибка распаковки {asset_name}: {err_tail}"));
+        }
+    }
+
+    let (api64_src, api32_src_opt, variant) = find_extracted_steam_dlls(&extract_dir)?;
+
+    fs::create_dir_all(steam_bridge_dir)
+        .map_err(|e| format!("Не удалось создать папку Steam-моста: {e}"))?;
+
+    let mut installed_files = Vec::new();
+    let dst64 = steam_bridge_dir.join("steam_api64.dll");
+    fs::copy(&api64_src, &dst64)
+        .map_err(|e| format!("Не удалось скопировать steam_api64.dll: {e}"))?;
+    installed_files.push("steam_api64.dll".to_string());
+
+    if let Some(api32_src) = api32_src_opt {
+        let dst32 = steam_bridge_dir.join("steam_api.dll");
+        fs::copy(&api32_src, &dst32)
+            .map_err(|e| format!("Не удалось скопировать steam_api.dll: {e}"))?;
+        installed_files.push("steam_api.dll".to_string());
+    }
+
+    Ok(SteamBridgeInstallResult {
+        tag_name,
+        variant,
+        installed_files,
+        steam_bridge_dir: steam_bridge_dir.to_string_lossy().to_string(),
     })
 }
 
@@ -304,6 +705,7 @@ mod tests {
             peer_addrs: vec!["10.8.0.2:47821".to_string(), "10.8.0.1:47821".to_string()],
             porthole_game_endpoint: Some("127.0.0.1:47584".to_string()),
             custom_game_port: None,
+            overlay_enabled: true,
         };
 
         let prep = prepare_steam_bridge_runtime(&data_root, &bridge_src, &params).unwrap();
@@ -326,8 +728,84 @@ mod tests {
         assert!(user_ini.contains(&format!("account_steamid={}", prep.steam_id64)));
         let main_ini = fs::read_to_string(settings.join("configs.main.ini")).unwrap();
         assert!(main_ini.contains("listen_port=47586"));
+        let overlay_ini = fs::read_to_string(settings.join("configs.overlay.ini")).unwrap();
+        assert!(overlay_ini.contains("enable_experimental_overlay=1"));
         let broadcasts = fs::read_to_string(settings.join("custom_broadcasts.txt")).unwrap();
         assert!(broadcasts.contains("127.0.0.1:47584"));
+
+        let _ = fs::remove_dir_all(&temp_root);
+    }
+
+    #[test]
+    fn selects_gbe_win_release_asset_and_rejects_untrusted_urls() {
+        assert!(validate_github_release_url(
+            "https://github.com/Detanup01/gbe_fork/releases/download/v1/emu-win-release.7z"
+        )
+        .is_ok());
+        assert!(
+            validate_github_release_url("https://objects.githubusercontent.com/some/file.7z")
+                .is_ok()
+        );
+        assert!(validate_github_release_url("http://github.com/file.7z").is_err());
+        assert!(validate_github_release_url("https://github.com@evil.example/file.7z").is_err());
+        assert!(validate_github_release_url("https://evil.example/emu-win-release.7z").is_err());
+
+        let sample = r#"{
+            "tag_name": "release-2026-01",
+            "assets": [
+                {
+                    "name": "emu-linux-release.tar.bz2",
+                    "browser_download_url": "https://github.com/Detanup01/gbe_fork/releases/download/release-2026-01/emu-linux-release.tar.bz2"
+                },
+                {
+                    "name": "emu-win-release-untrusted.7z",
+                    "browser_download_url": "https://untrusted.example/emu-win-release.7z"
+                },
+                {
+                    "name": "emu-win-release.7z",
+                    "browser_download_url": "https://github.com/Detanup01/gbe_fork/releases/download/release-2026-01/emu-win-release.7z"
+                }
+            ]
+        }"#;
+
+        let (tag, name, url) = select_gbe_release_asset(sample).unwrap();
+        assert_eq!(tag, "release-2026-01");
+        assert_eq!(name, "emu-win-release.7z");
+        assert!(url.starts_with("https://github.com/"));
+    }
+
+    #[test]
+    fn finds_experimental_dlls_preferentially_over_regular() {
+        let temp_root =
+            std::env::temp_dir().join(format!("localmulti_gbe_extract_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&temp_root);
+
+        let reg64 = temp_root.join("release/regular/x64");
+        let exp64 = temp_root.join("release/experimental/x64");
+        let exp86 = temp_root.join("release/experimental/x86");
+        fs::create_dir_all(&reg64).unwrap();
+        fs::create_dir_all(&exp64).unwrap();
+        fs::create_dir_all(&exp86).unwrap();
+
+        let mut fake_dll = vec![0u8; 40 * 1024];
+        fake_dll[0] = b'M';
+        fake_dll[1] = b'Z';
+
+        fs::write(reg64.join("steam_api64.dll"), &fake_dll).unwrap();
+        fs::write(exp64.join("steam_api64.dll"), &fake_dll).unwrap();
+        fs::write(exp86.join("steam_api.dll"), &fake_dll).unwrap();
+
+        let (api64, api32, variant) = find_extracted_steam_dlls(&temp_root).unwrap();
+        assert!(api64
+            .to_string_lossy()
+            .to_ascii_lowercase()
+            .contains("experimental"));
+        assert!(api32
+            .unwrap()
+            .to_string_lossy()
+            .to_ascii_lowercase()
+            .contains("experimental"));
+        assert!(variant.contains("experimental"));
 
         let _ = fs::remove_dir_all(&temp_root);
     }
