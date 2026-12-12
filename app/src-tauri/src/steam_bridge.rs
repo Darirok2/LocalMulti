@@ -312,6 +312,26 @@ pub fn prepare_steam_bridge_runtime(
     fs::write(settings_dir.join("configs.overlay.ini"), overlay_ini)
         .map_err(|e| format!("Ошибка записи configs.overlay.ini: {e}"))?;
 
+    // Automatic lobby invitations without requiring manual Shift+Tab interaction
+    let auto_send_path = settings_dir.join("auto_send_invite.txt");
+    let auto_accept_path = settings_dir.join("auto_accept_invite.txt");
+    match params.session_role.as_str() {
+        "hosting" => {
+            fs::write(&auto_send_path, "")
+                .map_err(|e| format!("Ошибка записи auto_send_invite.txt: {e}"))?;
+            let _ = fs::remove_file(&auto_accept_path);
+        }
+        "joined" | "client" => {
+            fs::write(&auto_accept_path, "")
+                .map_err(|e| format!("Ошибка записи auto_accept_invite.txt: {e}"))?;
+            let _ = fs::remove_file(&auto_send_path);
+        }
+        _ => {
+            let _ = fs::remove_file(&auto_send_path);
+            let _ = fs::remove_file(&auto_accept_path);
+        }
+    }
+
     Ok(PreparedSteamBridge {
         steam_api64_path: dst_api64,
         runtime_dir,
@@ -1081,6 +1101,20 @@ mod tests {
         assert!(overlay_ini.contains("enable_experimental_overlay=1"));
         let broadcasts = fs::read_to_string(settings.join("custom_broadcasts.txt")).unwrap();
         assert!(broadcasts.contains("127.0.0.1:47584"));
+        assert!(settings.join("auto_accept_invite.txt").is_file());
+        assert!(!settings.join("auto_send_invite.txt").exists());
+
+        let mut host_params = params.clone();
+        host_params.session_role = "hosting".to_string();
+        prepare_steam_bridge_runtime(&data_root, &bridge_src, &host_params).unwrap();
+        assert!(settings.join("auto_send_invite.txt").is_file());
+        assert!(!settings.join("auto_accept_invite.txt").exists());
+
+        let mut idle_params = params;
+        idle_params.session_role = "idle".to_string();
+        prepare_steam_bridge_runtime(&data_root, &bridge_src, &idle_params).unwrap();
+        assert!(!settings.join("auto_send_invite.txt").exists());
+        assert!(!settings.join("auto_accept_invite.txt").exists());
 
         let _ = fs::remove_dir_all(&temp_root);
     }
