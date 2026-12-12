@@ -832,16 +832,35 @@
         setView("game");
 
         if (payload.portholeCode) {
-          portholeStatus = await invoke("porthole_connect", { shareCode: payload.portholeCode });
-          if (!portholeStatus.localEndpoint) {
-            throw new Error("Porthole не выдал локальный порт туннеля");
+          try {
+            portholeStatus = await invoke("porthole_connect", { shareCode: payload.portholeCode });
+            if (!portholeStatus.localEndpoint) {
+              throw new Error("Porthole не выдал локальный порт туннеля");
+            }
+            const { hostIp, sessionPort } = parseHostPort(portholeStatus.localEndpoint);
+            state = await invoke("join_room", {
+              hostIp,
+              sessionPort,
+              gameId: matchedGame.id,
+            });
+          } catch (portholeErr) {
+            if (payload.directAddr) {
+              appendLog(`Туннель Porthole недоступен (${portholeErr}) — пробую прямой адрес ${payload.directAddr}`);
+              showInfo("Туннель Porthole недоступен, пробую прямое подключение по LAN / Radmin VPN…");
+              try {
+                const { hostIp, sessionPort } = parseHostPort(payload.directAddr);
+                state = await invoke("join_room", {
+                  hostIp,
+                  sessionPort,
+                  gameId: matchedGame.id,
+                });
+              } catch {
+                throw portholeErr;
+              }
+            } else {
+              throw portholeErr;
+            }
           }
-          const { hostIp, sessionPort } = parseHostPort(portholeStatus.localEndpoint);
-          state = await invoke("join_room", {
-            hostIp,
-            sessionPort,
-            gameId: matchedGame.id,
-          });
         } else if (payload.directAddr) {
           const { hostIp, sessionPort } = parseHostPort(payload.directAddr);
           state = await invoke("join_room", {

@@ -118,6 +118,9 @@ impl PortholeManager {
         let effective_game_port = game_port.filter(|&gp| gp >= 1024 && gp != port);
         let target = build_expose_backends(port, effective_game_port);
         let mut cmd = Command::new(&exe);
+        if let Some(dir) = exe.parent() {
+            cmd.current_dir(dir);
+        }
         cmd.args([
             "--json",
             "--config",
@@ -169,6 +172,9 @@ impl PortholeManager {
 
         let cfg_path = ensure_isolated_config_file()?;
         let mut cmd = Command::new(&exe);
+        if let Some(dir) = exe.parent() {
+            cmd.current_dir(dir);
+        }
         cmd.args([
             "--json",
             "--config",
@@ -384,6 +390,9 @@ pub fn validate_share_code(code: &str) -> Result<String, String> {
 
 pub fn parse_share_code_from_line(line: &str) -> Option<String> {
     let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
     if trimmed.starts_with('{') {
         if let Ok(v) = serde_json::from_str::<Value>(trimmed) {
             let ev = v.get("event").and_then(|x| x.as_str()).unwrap_or("");
@@ -407,9 +416,17 @@ pub fn parse_share_code_from_line(line: &str) -> Option<String> {
         }
     }
 
+    if trimmed.contains("Setting breakpad")
+        || trimmed.contains("SteamInternal_")
+        || trimmed.contains("Caching Steam ID")
+        || trimmed.contains("AppID =")
+    {
+        return None;
+    }
+
     for token in line.split(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ',' | ';')) {
         let cleaned = token.trim();
-        if cleaned.starts_with('-') {
+        if cleaned.starts_with('-') || cleaned.chars().all(|c| c.is_ascii_digit()) {
             continue;
         }
         if cleaned.len() >= 6
@@ -428,36 +445,55 @@ pub fn parse_share_code_from_line(line: &str) -> Option<String> {
     None
 }
 
-fn find_loopback_endpoint_in_value(val: &Value) -> Option<String> {
+fn collect_loopback_endpoints_in_value(val: &Value, out: &mut Vec<String>) {
     match val {
-        Value::String(s) => parse_local_endpoint_from_line(s),
+        Value::String(s) => {
+            for ep in extract_loopback_endpoints_from_line(s) {
+                if !out.contains(&ep) {
+                    out.push(ep);
+                }
+            }
+        }
         Value::Object(map) => {
             for key in ["local_endpoint", "local_addr", "endpoint", "bind", "addr"] {
                 if let Some(v) = map.get(key) {
-                    if let Some(hit) = find_loopback_endpoint_in_value(v) {
-                        return Some(hit);
-                    }
+                    collect_loopback_endpoints_in_value(v, out);
                 }
             }
-            for key in ["local_port", "bind_port", "port"] {
+            for key in ["local_port", "bind_port", "listen_port", "port"] {
                 if let Some(p) = map.get(key).and_then(|x| x.as_u64()) {
                     if (1024..=65535).contains(&p) {
-                        return Some(format!("127.0.0.1:{p}"));
+                        let ep = format!("127.0.0.1:{p}");
+                        if !out.contains(&ep) {
+                            out.push(ep);
+                        }
                     }
                 }
             }
-            None
+            for key in [
+                "ports", "forwards", "tunnels", "bindings", "local", "listen",
+            ] {
+                if let Some(v) = map.get(key) {
+                    collect_loopback_endpoints_in_value(v, out);
+                }
+            }
         }
-        Value::Array(arr) => arr.iter().find_map(find_loopback_endpoint_in_value),
-        _ => None,
+        Value::Array(arr) => {
+            for item in arr {
+                collect_loopback_endpoints_in_value(item, out);
+            }
+        }
+        _ => {}
     }
 }
 
-pub fn parse_local_endpoint_from_line(line: &str) -> Option<String> {
+pub fn extract_loopback_endpoints_from_line(line: &str) -> Vec<String> {
     let trimmed = line.trim();
+    let mut out = Vec::new();
     if trimmed.starts_with('{') {
         if let Ok(v) = serde_json::from_str::<Value>(trimmed) {
-            return find_loopback_endpoint_in_value(&v);
+            collect_loopback_endpoints_in_value(&v, &mut out);
+            return out;
         }
     }
 
@@ -467,17 +503,33 @@ pub fn parse_local_endpoint_from_line(line: &str) -> Option<String> {
         if let Some(rest) = candidate.strip_prefix("127.0.0.1:") {
             if let Ok(port) = rest.parse::<u16>() {
                 if port >= 1024 {
-                    return Some(format!("127.0.0.1:{port}"));
+                    let ep = format!("127.0.0.1:{port}");
+                    if !out.contains(&ep) {
+                        out.push(ep);
+                    }
                 }
             }
         }
     }
-    None
+    out
+}
+
+#[cfg(test)]
+pub fn parse_local_endpoint_from_line(line: &str) -> Option<String> {
+    extract_loopback_endpoints_from_line(line)
+        .into_iter()
+        .next()
+}
+
+enum PipeLine {
+    Stdout(String),
+    Stderr(String),
 }
 
 fn spawn_pipe_collector(
     pipe: Option<impl std::io::Read + Send + 'static>,
-    tx: mpsc::Sender<String>,
+    tx: mpsc::Sender<PipeLine>,
+    is_stderr: bool,
 ) {
     if let Some(p) = pipe {
         std::thread::spawn(move || {
@@ -487,11 +539,29 @@ fn spawn_pipe_collector(
                 if n == 0 {
                     break;
                 }
-                let _ = tx.send(line.trim().to_string());
+                let cleaned = line.trim().to_string();
+                let msg = if is_stderr {
+                    PipeLine::Stderr(cleaned)
+                } else {
+                    PipeLine::Stdout(cleaned)
+                };
+                let _ = tx.send(msg);
                 line.clear();
             }
         });
     }
+}
+
+pub fn format_porthole_error(default_prefix: &str, lines: &[String]) -> String {
+    let joined = lines.join(" | ");
+    if joined.contains("We're not logged into Steam") || joined.contains("Cert failure") {
+        return "Porthole: Steam не в сети (ошибка сертификата 5005 — клиент Steam в автономном режиме или нет связи с серверами Steam). Переведите Steam в статус «В сети» и повторите попытку.".to_string();
+    }
+    if joined.contains("Steam is not running") || joined.contains("SteamAPI_Init") {
+        return "Porthole: клиент Steam не запущен. Откройте Steam (онлайн) и повторите попытку."
+            .to_string();
+    }
+    format!("{default_prefix} ({joined})")
 }
 
 fn wait_for_share_code(
@@ -499,25 +569,31 @@ fn wait_for_share_code(
     stderr: Option<std::process::ChildStderr>,
 ) -> Result<String, String> {
     let (tx, rx) = mpsc::channel();
-    spawn_pipe_collector(stdout, tx.clone());
-    spawn_pipe_collector(stderr, tx);
+    spawn_pipe_collector(stdout, tx.clone(), false);
+    spawn_pipe_collector(stderr, tx, true);
 
     let deadline = std::time::Instant::now() + Duration::from_secs(12);
     let mut last_lines = Vec::new();
     while std::time::Instant::now() < deadline {
-        if let Ok(line) = rx.recv_timeout(Duration::from_millis(200)) {
-            if let Some(code) = parse_share_code_from_line(&line) {
-                return Ok(code);
-            }
-            if !line.is_empty() && !line.starts_with("{\"event\":\"tick\"") && last_lines.len() < 5
+        if let Ok(item) = rx.recv_timeout(Duration::from_millis(200)) {
+            let line = match item {
+                PipeLine::Stdout(s) => {
+                    if let Some(code) = parse_share_code_from_line(&s) {
+                        return Ok(code);
+                    }
+                    s
+                }
+                PipeLine::Stderr(s) => s,
+            };
+            if !line.is_empty() && !line.starts_with("{\"event\":\"tick\"") && last_lines.len() < 8
             {
                 last_lines.push(line);
             }
         }
     }
-    Err(format!(
-        "Не удалось получить SHARE_CODE от Porthole ({})",
-        last_lines.join(" | ")
+    Err(format_porthole_error(
+        "Не удалось получить SHARE_CODE от Porthole",
+        &last_lines,
     ))
 }
 
@@ -539,11 +615,11 @@ fn wait_for_local_endpoints(
     stderr: Option<std::process::ChildStderr>,
 ) -> Result<Vec<String>, String> {
     let (tx, rx) = mpsc::channel();
-    spawn_pipe_collector(stdout, tx.clone());
-    spawn_pipe_collector(stderr, tx);
+    spawn_pipe_collector(stdout, tx.clone(), false);
+    spawn_pipe_collector(stderr, tx, true);
 
     let mut endpoints = Vec::new();
-    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
     let mut drain_deadline: Option<std::time::Instant> = None;
     let mut last_lines = Vec::new();
 
@@ -554,17 +630,27 @@ fn wait_for_local_endpoints(
             break;
         }
         let wait_ms = (active_deadline - now).min(Duration::from_millis(200));
-        if let Ok(line) = rx.recv_timeout(wait_ms) {
-            if let Some(ep) = parse_local_endpoint_from_line(&line) {
-                if !endpoints.contains(&ep) {
-                    endpoints.push(ep);
+        if let Ok(item) = rx.recv_timeout(wait_ms) {
+            let line = match item {
+                PipeLine::Stdout(s) => {
+                    let parsed = extract_loopback_endpoints_from_line(&s);
+                    if !parsed.is_empty() {
+                        for ep in parsed {
+                            if !endpoints.contains(&ep) {
+                                endpoints.push(ep);
+                            }
+                        }
+                        if drain_deadline.is_none() {
+                            drain_deadline =
+                                Some(std::time::Instant::now() + Duration::from_millis(450));
+                        }
+                        continue;
+                    }
+                    s
                 }
-                if drain_deadline.is_none() {
-                    drain_deadline = Some(std::time::Instant::now() + Duration::from_millis(450));
-                }
-            } else if !line.is_empty()
-                && !line.starts_with("{\"event\":\"tick\"")
-                && last_lines.len() < 5
+                PipeLine::Stderr(s) => s,
+            };
+            if !line.is_empty() && !line.starts_with("{\"event\":\"tick\"") && last_lines.len() < 8
             {
                 last_lines.push(line);
             }
@@ -572,9 +658,9 @@ fn wait_for_local_endpoints(
     }
 
     if endpoints.is_empty() {
-        Err(format!(
-            "Не удалось получить локальный адрес туннеля Porthole ({})",
-            last_lines.join(" | ")
+        Err(format_porthole_error(
+            "Не удалось получить локальный адрес туннеля Porthole",
+            &last_lines,
         ))
     } else {
         Ok(endpoints)
@@ -636,5 +722,26 @@ mod tests {
             parse_local_endpoint_from_line("Tunnel listening on udp/127.0.0.1:51234 -> peer"),
             Some("127.0.0.1:51234".to_string())
         );
+        assert_eq!(
+            parse_share_code_from_line("Setting breakpad minidump AppID = 4963920"),
+            None
+        );
+        assert_eq!(
+            parse_share_code_from_line(
+                "SteamInternal_SetMinidumpSteamID:  Caching Steam ID:  76561198000000000 [API loaded no]"
+            ),
+            None
+        );
+        assert_eq!(
+            extract_loopback_endpoints_from_line(
+                r#"{"event":"connected","ports":[{"bind_port":51234},{"bind_port":51235}]}"#
+            ),
+            vec!["127.0.0.1:51234".to_string(), "127.0.0.1:51235".to_string()]
+        );
+        assert!(format_porthole_error(
+            "Err",
+            &["(5005) Cert failure: We're not logged into Steam".to_string()]
+        )
+        .contains("Steam не в сети"));
     }
 }
