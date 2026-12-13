@@ -52,6 +52,8 @@ static ORIG_STEAM_INVITE_DIALOG: AtomicUsize = AtomicUsize::new(0);
 static ORIG_STEAM_SET_LOBBY_DATA: AtomicUsize = AtomicUsize::new(0);
 static ORIG_STEAM_GET_LOBBY_OWNER: AtomicUsize = AtomicUsize::new(0);
 static ORIG_STEAM_SET_LOBBY_JOINABLE: AtomicUsize = AtomicUsize::new(0);
+static ORIG_STEAM_SET_LOBBY_TYPE: AtomicUsize = AtomicUsize::new(0);
+static ORIG_STEAM_GET_NUM_LOBBY_MEMBERS: AtomicUsize = AtomicUsize::new(0);
 
 static STEAM_BRIDGE_HMODULE: AtomicUsize = AtomicUsize::new(0);
 static EOS_BRIDGE_HMODULE: AtomicUsize = AtomicUsize::new(0);
@@ -104,13 +106,15 @@ type FnSteamInviteDialog = unsafe extern "system" fn(*mut c_void, u64);
 type FnSteamSetLobbyData = unsafe extern "system" fn(*mut c_void, u64, *const u8, *const u8) -> u8;
 type FnSteamGetLobbyOwner = unsafe extern "system" fn(*mut c_void, u64) -> u64;
 type FnSteamSetLobbyJoinable = unsafe extern "system" fn(*mut c_void, u64, u8) -> u8;
+type FnSteamSetLobbyType = unsafe extern "system" fn(*mut c_void, u64, i32) -> u8;
+type FnSteamGetNumLobbyMembers = unsafe extern "system" fn(*mut c_void, u64) -> i32;
 
-/// Returns true when `steam_id` matches a valid Steamworks Lobby `CSteamID`
-/// (Universe=Public(1), AccountType=Chat(8), Instance flag `k_EChatInstanceFlagLobby`).
+/// Returns true when `steam_id` matches a Steamworks Lobby `CSteamID`
+/// (Universe=Public(1), AccountType=Chat(8), non-zero account ID — accepts any
+/// instance flag combination used by Valve or `gbe_fork`, e.g. Lobby / MMSLobby / 0).
 pub fn is_valid_steam_lobby_id(steam_id: u64) -> bool {
     let universe_and_type = steam_id >> 52;
-    let instance_flags = (steam_id >> 32) & 0x000F_FFFF;
-    universe_and_type == 0x018 && (instance_flags & 0x0004_0000) != 0 && (steam_id as u32) != 0
+    universe_and_type == 0x018 && (steam_id as u32) != 0
 }
 
 fn record_captured_steam_lobby(steam_id_lobby: u64) {
@@ -181,6 +185,35 @@ unsafe extern "system" fn hooked_steam_set_lobby_joinable(
     }
 }
 
+unsafe extern "system" fn hooked_steam_set_lobby_type(
+    this: *mut c_void,
+    steam_id_lobby: u64,
+    e_lobby_type: i32,
+) -> u8 {
+    record_captured_steam_lobby(steam_id_lobby);
+    let orig = ORIG_STEAM_SET_LOBBY_TYPE.load(Ordering::Acquire);
+    if orig != 0 {
+        let f: FnSteamSetLobbyType = std::mem::transmute(orig);
+        f(this, steam_id_lobby, e_lobby_type)
+    } else {
+        0
+    }
+}
+
+unsafe extern "system" fn hooked_steam_get_num_lobby_members(
+    this: *mut c_void,
+    steam_id_lobby: u64,
+) -> i32 {
+    record_captured_steam_lobby(steam_id_lobby);
+    let orig = ORIG_STEAM_GET_NUM_LOBBY_MEMBERS.load(Ordering::Acquire);
+    if orig != 0 {
+        let f: FnSteamGetNumLobbyMembers = std::mem::transmute(orig);
+        f(this, steam_id_lobby)
+    } else {
+        0
+    }
+}
+
 unsafe extern "system" fn hooked_get_proc_address(
     h_module: HMODULE,
     lp_proc_name: *const u8,
@@ -205,20 +238,40 @@ unsafe extern "system" fn hooked_get_proc_address(
     if let Some(name) = ansi_ptr_to_string(lp_proc_name) {
         match name.as_str() {
             "SteamAPI_ISteamFriends_ActivateGameOverlayInviteDialog" => {
-                ORIG_STEAM_INVITE_DIALOG.store(real_ptr as usize, Ordering::Release);
+                if ORIG_STEAM_INVITE_DIALOG.swap(real_ptr as usize, Ordering::AcqRel) == 0 {
+                    log_bridge(&format!("Hooked Steam lobby export: {name}"));
+                }
                 return hooked_steam_invite_dialog as *const () as *const c_void;
             }
             "SteamAPI_ISteamMatchmaking_SetLobbyData" => {
-                ORIG_STEAM_SET_LOBBY_DATA.store(real_ptr as usize, Ordering::Release);
+                if ORIG_STEAM_SET_LOBBY_DATA.swap(real_ptr as usize, Ordering::AcqRel) == 0 {
+                    log_bridge(&format!("Hooked Steam lobby export: {name}"));
+                }
                 return hooked_steam_set_lobby_data as *const () as *const c_void;
             }
             "SteamAPI_ISteamMatchmaking_GetLobbyOwner" => {
-                ORIG_STEAM_GET_LOBBY_OWNER.store(real_ptr as usize, Ordering::Release);
+                if ORIG_STEAM_GET_LOBBY_OWNER.swap(real_ptr as usize, Ordering::AcqRel) == 0 {
+                    log_bridge(&format!("Hooked Steam lobby export: {name}"));
+                }
                 return hooked_steam_get_lobby_owner as *const () as *const c_void;
             }
             "SteamAPI_ISteamMatchmaking_SetLobbyJoinable" => {
-                ORIG_STEAM_SET_LOBBY_JOINABLE.store(real_ptr as usize, Ordering::Release);
+                if ORIG_STEAM_SET_LOBBY_JOINABLE.swap(real_ptr as usize, Ordering::AcqRel) == 0 {
+                    log_bridge(&format!("Hooked Steam lobby export: {name}"));
+                }
                 return hooked_steam_set_lobby_joinable as *const () as *const c_void;
+            }
+            "SteamAPI_ISteamMatchmaking_SetLobbyType" => {
+                if ORIG_STEAM_SET_LOBBY_TYPE.swap(real_ptr as usize, Ordering::AcqRel) == 0 {
+                    log_bridge(&format!("Hooked Steam lobby export: {name}"));
+                }
+                return hooked_steam_set_lobby_type as *const () as *const c_void;
+            }
+            "SteamAPI_ISteamMatchmaking_GetNumLobbyMembers" => {
+                if ORIG_STEAM_GET_NUM_LOBBY_MEMBERS.swap(real_ptr as usize, Ordering::AcqRel) == 0 {
+                    log_bridge(&format!("Hooked Steam lobby export: {name}"));
+                }
+                return hooked_steam_get_num_lobby_members as *const () as *const c_void;
             }
             _ => {}
         }
@@ -580,6 +633,8 @@ unsafe fn patch_newly_loaded_module(hmod: HMODULE) {
         return;
     }
     patch_module_if_needed(hmod as usize, &mod_path);
+    // Also patch static DLL dependencies brought in by `hmod` (e.g. Unity IL2CPP `baselib.dll`).
+    patch_all_loaded_modules();
 }
 
 unsafe fn is_datafile_flags(dw_flags: LOAD_LIBRARY_FLAGS) -> bool {
@@ -1330,6 +1385,11 @@ unsafe fn patch_iat_slot<F: Fn(&str) -> bool>(
 
 unsafe fn patch_module_if_needed(module_base: usize, label: &str) {
     if module_base == 0 || (module_base & 3) != 0 {
+        return;
+    }
+    if module_base == STEAM_BRIDGE_HMODULE.load(Ordering::Acquire)
+        || module_base == EOS_BRIDGE_HMODULE.load(Ordering::Acquire)
+    {
         return;
     }
     let mut pinned: HMODULE = 0;
