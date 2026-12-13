@@ -91,6 +91,14 @@ impl LanTransport {
             IpAddr::V6(_) => Ipv4Addr::UNSPECIFIED,
         };
         if current_ip != bind_ip || preferred_session_port != self.session_port {
+            // Rebinding the same port on another address (e.g. adapter IP -> 0.0.0.0) while
+            // our own socket still holds it fails with WSAEADDRINUSE on Windows, and the
+            // fallback would silently move the session to a different port that invites and
+            // tunnels do not know about. Release the old socket first in that case.
+            let old_addr = self.session_socket.local_addr()?;
+            if preferred_session_port == self.session_port {
+                self.session_socket = bind_reusable_udp(Ipv4Addr::LOCALHOST, 0, false)?;
+            }
             let (new_session, effective_ip) = match bind_session_with_fallback(
                 bind_ip,
                 preferred_session_port,
@@ -106,7 +114,14 @@ impl LanTransport {
                         Ipv4Addr::UNSPECIFIED,
                     )
                 }
-                Err(e) => return Err(e),
+                Err(e) => {
+                    if let Ok(restored) = UdpSocket::bind(old_addr) {
+                        let _ = restored.set_nonblocking(true);
+                        let _ = restored.set_broadcast(true);
+                        self.session_socket = restored;
+                    }
+                    return Err(e);
+                }
             };
             self.session_port = new_session.local_addr()?.port();
             self.session_socket = new_session;
@@ -283,6 +298,16 @@ fn bind_session_with_fallback(
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn rebinding_to_wildcard_keeps_the_session_port() {
+        let mut t = LanTransport::new(Ipv4Addr::LOCALHOST, 48040, 48041, vec![], false).unwrap();
+        let port = t.local_session_port();
+        t.update_network(Ipv4Addr::UNSPECIFIED, port, vec![], false)
+            .unwrap();
+        assert_eq!(t.local_session_port(), port);
+        assert_eq!(t.effective_bind_ip(), Ipv4Addr::UNSPECIFIED);
+    }
     use super::*;
     use localmulti_protocol::{ModManifest, PROTOCOL_VERSION};
 

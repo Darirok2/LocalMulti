@@ -80,8 +80,8 @@
           <input id="playerNameInput" type="text" maxlength="32" placeholder="Игрок" />
         </label>
 
-        <label class="field-inline pro-only">
-          <span class="field-label">Сеть</span>
+        <label class="field-inline pro-only" title="Дополнительная привязка сокета. Основной способ игры выбирается в лобби: Porthole / Radmin / LAN.">
+          <span class="field-label">Привязка</span>
           <select id="adapterSelect"></select>
         </label>
 
@@ -204,6 +204,17 @@
                 </div>
               </div>
 
+              <div id="sgSteamLaunchBlock" class="side-block sg-steam-launch hidden">
+                <div class="side-block-head">
+                  <span>Запуск Steam-игры</span>
+                </div>
+                <div class="segmented sg-steam-launch-seg" role="group" aria-label="Запуск Steam-игры">
+                  <button id="sgSteamOnlineBtn" class="seg-btn" type="button" title="Запуск через Steam (steam://) с лицензией">онлайн игра (лицензия)</button>
+                  <button id="sgSteamLanBtn" class="seg-btn" type="button" title="Запуск с LAN-мостом без Steam (Zero-Overwrite)">офлайн игра (LAN)</button>
+                </div>
+                <div id="sgSteamLaunchNote" class="side-note muted"></div>
+              </div>
+
               <div class="side-divider"></div>
 
               <div class="side-block">
@@ -248,7 +259,12 @@
               <div class="sg-idle-split">
                 <div class="sg-idle-col">
                   <h3>Создать игру с друзьями</h3>
-                  <p class="muted sg-help-text">Создайте комнату и отправьте другу один код приглашения.</p>
+                  <p class="muted sg-help-text">Выберите, через что играть, создайте комнату и отправьте другу один код.</p>
+                  <div class="transport-block">
+                    <span class="field-label">Через что играть</span>
+                    <div id="sgTransportList" class="transport-list" role="listbox" aria-label="Способ подключения"></div>
+                    <p id="sgTransportHint" class="muted sg-help-text"></p>
+                  </div>
                   <label class="field-stack">
                     <span class="field-label">Название комнаты</span>
                     <input id="sgRoomNameInput" type="text" maxlength="48" value="Локальная комната" />
@@ -382,7 +398,7 @@
 
         <!-- Tabs Bar -->
         <nav class="tabs-bar">
-          <button id="tabBtnLobby" class="tab-btn active" type="button">Лобби LAN / Porthole</button>
+          <button id="tabBtnLobby" class="tab-btn active" type="button">Лобби</button>
           <button id="tabBtnMods" class="tab-btn" type="button">Моды и хранилище (<span id="tabModsCount">0</span>)</button>
           <button id="tabBtnDiag" class="tab-btn" type="button">Диагностика и Мост</button>
         </nav>
@@ -394,6 +410,11 @@
             <div class="card">
               <h3>Создать комнату (Хост)</h3>
               <div class="form-stack">
+                <div class="transport-block">
+                  <span class="field-label">Через что играть</span>
+                  <div id="proTransportList" class="transport-list" role="listbox" aria-label="Способ подключения"></div>
+                  <p id="proTransportHint" class="muted sg-help-text"></p>
+                </div>
                 <label class="field-stack">
                   <span class="field-label">Название комнаты</span>
                   <input id="roomNameInput" type="text" maxlength="48" value="Локальная комната" />
@@ -853,6 +874,20 @@
                 </div>
               </div>
             </div>
+
+            <div class="card av-card">
+              <div>
+                <h3>Исключения антивируса</h3>
+                <span class="muted">Если антивирус удаляет или блокирует LocalMulti, добавьте его папки в исключения Защитника Windows. Только по кнопке: Windows попросит подтвердить права администратора (окно UAC может мигать на панели задач). Защиту это не отключает. Сторонние антивирусы общего способа не имеют — их настраивают вручную.</span>
+              </div>
+              <div id="avPathsList" class="kv-list"></div>
+              <div class="btn-row">
+                <button id="avAddExclusionsBtn" class="btn btn-primary btn-sm" type="button">Добавить в исключения Защитника</button>
+                <button id="avOpenDefenderBtn" class="btn btn-secondary btn-sm" type="button">Открыть настройки Защитника</button>
+                <button id="avCopyPathsBtn" class="btn btn-secondary btn-sm" type="button">Копировать пути</button>
+              </div>
+              <div id="avStatusText" class="mode-desc av-status hidden"></div>
+            </div>
           </section>
 
           <!-- Settings Tab 3: Network & Bridges Overview -->
@@ -890,6 +925,17 @@
             <button id="saveSettingsBtn" class="btn btn-primary btn-sm" type="button">Сохранить и применить</button>
           </div>
         </footer>
+      </div>
+    </div>
+
+    <!-- BLOCKING OPERATION OVERLAY -->
+    <div id="busyOverlay" class="busy-backdrop hidden" role="status" aria-live="polite" aria-busy="true">
+      <div class="busy-card">
+        <div class="busy-spinner" aria-hidden="true"></div>
+        <div class="busy-text">
+          <div id="busyOverlayTitle" class="busy-title">Создание комнаты…</div>
+          <div id="busyOverlayDetail" class="busy-detail">Подготовка локальной сессии…</div>
+        </div>
       </div>
     </div>
   </div>

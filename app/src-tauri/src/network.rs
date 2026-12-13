@@ -48,7 +48,13 @@ pub fn is_recommended_adapter(name: &str, ip: Ipv4Addr) -> bool {
     !(lower.contains("vethernet")
         || lower.contains("wsl")
         || lower.contains("hyper-v")
-        || lower.contains("bluetooth"))
+        || lower.contains("bluetooth")
+        || lower.contains("happ")
+        || lower.contains("sing-tun")
+        || lower.contains("outline")
+        || lower.contains("wireguard")
+        || lower.contains("wintun")
+        || lower.contains("tap-windows"))
 }
 
 pub fn list_network_adapters() -> Vec<NetAdapterOption> {
@@ -163,6 +169,10 @@ mod tests {
         assert!(!is_recommended_adapter(
             "vEthernet (WSL (Hyper-V firewall))",
             Ipv4Addr::new(172, 20, 16, 1)
+        ));
+        assert!(!is_recommended_adapter(
+            "happ-tun",
+            Ipv4Addr::new(198, 18, 0, 1)
         ));
     }
 }

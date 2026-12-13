@@ -1,0 +1,10 @@
+[package]
+name = "nt-time"
+version = "0.8.1"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "Minimal stub of nt-time for LocalMulti offline builds"
+
+[lib]
+test = false
+bench = false

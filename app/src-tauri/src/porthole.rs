@@ -26,6 +26,8 @@ pub struct PortholeStatus {
     pub local_endpoint: Option<String>,
     pub game_port: Option<u16>,
     pub game_endpoint: Option<String>,
+    /// Local TCP endpoint for mod/world/bridge sync through the tunnel.
+    pub transfer_endpoint: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -44,6 +46,7 @@ struct PortholeState {
     local_endpoint: Option<String>,
     game_port: Option<u16>,
     game_endpoint: Option<String>,
+    transfer_endpoint: Option<String>,
 }
 
 impl PortholeState {
@@ -57,6 +60,7 @@ impl PortholeState {
         self.local_endpoint = None;
         self.game_port = None;
         self.game_endpoint = None;
+        self.transfer_endpoint = None;
     }
 }
 
@@ -103,6 +107,7 @@ impl PortholeManager {
             local_endpoint: st.local_endpoint.clone(),
             game_port: st.game_port,
             game_endpoint: st.game_endpoint.clone(),
+            transfer_endpoint: st.transfer_endpoint.clone(),
         }
     }
 
@@ -142,70 +147,95 @@ impl PortholeManager {
         session_host: &str,
         port: u16,
         game_port: Option<u16>,
+        transfer_port: Option<u16>,
         include_photon_ports: bool,
     ) -> Result<PortholeStatus, String> {
         if port < 1024 {
             return Err("Некорректный порт для Porthole".to_string());
         }
-        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        let exe =
-            Self::find_porthole_exe_with_custom(st.custom_exe.as_deref()).ok_or_else(|| {
-                "porthole.exe не найден. Укажите его путь во вкладке «Диагностика и Мост»"
-                    .to_string()
-            })?;
 
-        st.clear_active();
+        // Hold the mutex only around state mutation and process spawn. Waiting for
+        // share_code can take up to ~12s; blocking status()/stop() that long freezes
+        // the UI and prevents cancel. Child is stored before the wait so stop() can
+        // kill it mid-startup.
+        let (resolved_host, effective_game_port, effective_transfer_port, stdout, stderr) = {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let exe =
+                Self::find_porthole_exe_with_custom(st.custom_exe.as_deref()).ok_or_else(|| {
+                    "porthole.exe не найден. Укажите его путь во вкладке «Диагностика и Мост»"
+                        .to_string()
+                })?;
 
-        let cfg_path = ensure_isolated_config_file()?;
-        let effective_game_port = game_port.filter(|&gp| gp >= 1024 && gp != port);
-        let resolved_host = resolve_session_host(session_host);
-        let target = build_expose_backends(
-            &resolved_host,
-            port,
-            effective_game_port,
-            include_photon_ports,
-        );
-        let mut cmd = Command::new(&exe);
-        if let Some(dir) = exe.parent() {
-            cmd.current_dir(dir);
-        }
-        cmd.args([
-            "--json",
-            "--config",
-            &cfg_path.to_string_lossy(),
-            "expose",
-            "--visibility",
-            "friends",
-            &target,
-        ])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-        #[cfg(windows)]
-        cmd.creation_flags(CREATE_NO_WINDOW);
+            st.clear_active();
 
-        let mut child = cmd
-            .spawn()
-            .map_err(|e| format!("Не удалось запустить Porthole: {e}"))?;
-        self.job.assign_child(&child);
+            let cfg_path = ensure_isolated_config_file()?;
+            let effective_game_port = game_port.filter(|&gp| gp >= 1024 && gp != port);
+            let effective_transfer_port = transfer_port
+                .filter(|&tp| tp >= 1024 && tp != port && effective_game_port != Some(tp));
+            let resolved_host = resolve_session_host(session_host);
+            let target = build_expose_backends(
+                &resolved_host,
+                port,
+                effective_game_port,
+                effective_transfer_port,
+                include_photon_ports,
+            );
+            let mut cmd = Command::new(&exe);
+            if let Some(dir) = exe.parent() {
+                cmd.current_dir(dir);
+            }
+            cmd.args([
+                "--json",
+                "--config",
+                &cfg_path.to_string_lossy(),
+                "expose",
+                "--visibility",
+                "friends",
+                &target,
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+            #[cfg(windows)]
+            cmd.creation_flags(CREATE_NO_WINDOW);
 
-        let stdout = child.stdout.take();
-        let stderr = child.stderr.take();
+            let mut child = cmd
+                .spawn()
+                .map_err(|e| format!("Не удалось запустить Porthole: {e}"))?;
+            self.job.assign_child(&child);
+
+            let stdout = child.stdout.take();
+            let stderr = child.stderr.take();
+            st.active_child = Some(child);
+            st.active_mode = Some("expose".to_string());
+            (
+                resolved_host,
+                effective_game_port,
+                effective_transfer_port,
+                stdout,
+                stderr,
+            )
+        };
+
         let code = match wait_for_share_code(stdout, stderr) {
             Ok(code) => code,
             Err(err) => {
-                let _ = child.kill();
-                let _ = child.wait();
+                let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                st.clear_active();
                 return Err(err);
             }
         };
 
-        st.active_child = Some(child);
-        st.active_mode = Some("expose".to_string());
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if st.active_child.is_none() || st.active_mode.as_deref() != Some("expose") {
+            st.clear_active();
+            return Err("Porthole был остановлен во время открытия туннеля".to_string());
+        }
         st.share_code = Some(code);
         st.local_endpoint = Some(format!("{resolved_host}:{port}"));
         st.game_port = effective_game_port;
         st.game_endpoint = effective_game_port.map(|gp| format!("127.0.0.1:{gp}"));
+        st.transfer_endpoint = effective_transfer_port.map(|tp| format!("127.0.0.1:{tp}"));
 
         Ok(Self::build_status(&st))
     }
@@ -216,64 +246,80 @@ impl PortholeManager {
         expected_session_port: Option<u16>,
     ) -> Result<PortholeStatus, String> {
         let valid_code = validate_share_code(share_code)?;
-        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        let exe =
-            Self::find_porthole_exe_with_custom(st.custom_exe.as_deref()).ok_or_else(|| {
-                "porthole.exe не найден. Укажите его путь во вкладке «Диагностика и Мост»"
-                    .to_string()
-            })?;
 
-        st.clear_active();
+        // Same lock discipline as expose_udp: do not hold state across the multi-second
+        // wait_for_local_endpoints so status()/stop() stay responsive.
+        let (target_session_port, stdout, stderr) = {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let exe =
+                Self::find_porthole_exe_with_custom(st.custom_exe.as_deref()).ok_or_else(|| {
+                    "porthole.exe не найден. Укажите его путь во вкладке «Диагностика и Мост»"
+                        .to_string()
+                })?;
 
-        let target_session_port = expected_session_port.unwrap_or(47821);
-        let remap_arg = format!("{target_session_port}:0");
-        let cfg_path = ensure_isolated_config_file()?;
-        let mut cmd = Command::new(&exe);
-        if let Some(dir) = exe.parent() {
-            cmd.current_dir(dir);
-        }
-        cmd.args([
-            "--json",
-            "--config",
-            &cfg_path.to_string_lossy(),
-            "connect",
-            "--auto-approve",
-            "--remap",
-            &remap_arg,
-            &valid_code,
-        ])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-        #[cfg(windows)]
-        cmd.creation_flags(CREATE_NO_WINDOW);
+            st.clear_active();
 
-        let mut child = cmd
-            .spawn()
-            .map_err(|e| format!("Не удалось запустить Porthole connect: {e}"))?;
-        self.job.assign_child(&child);
-
-        let stdout = child.stdout.take();
-        let stderr = child.stderr.take();
-        let (ready_ports, fallback_endpoints) = match wait_for_local_endpoints(stdout, stderr) {
-            Ok(res) => res,
-            Err(err) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(err);
+            let target_session_port = expected_session_port.unwrap_or(47821);
+            let remap_arg = format!("{target_session_port}:0");
+            let cfg_path = ensure_isolated_config_file()?;
+            let mut cmd = Command::new(&exe);
+            if let Some(dir) = exe.parent() {
+                cmd.current_dir(dir);
             }
+            cmd.args([
+                "--json",
+                "--config",
+                &cfg_path.to_string_lossy(),
+                "connect",
+                "--auto-approve",
+                "--remap",
+                &remap_arg,
+                &valid_code,
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+            #[cfg(windows)]
+            cmd.creation_flags(CREATE_NO_WINDOW);
+
+            let mut child = cmd
+                .spawn()
+                .map_err(|e| format!("Не удалось запустить Porthole connect: {e}"))?;
+            self.job.assign_child(&child);
+
+            let stdout = child.stdout.take();
+            let stderr = child.stderr.take();
+            st.active_child = Some(child);
+            st.active_mode = Some("connect".to_string());
+            (target_session_port, stdout, stderr)
         };
+
+        let (ready_ports, fallback_endpoints) =
+            match wait_for_local_endpoints(stdout, stderr, Some(target_session_port)) {
+                Ok(res) => res,
+                Err(err) => {
+                    let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                    st.clear_active();
+                    return Err(err);
+                }
+            };
 
         let (primary_ep, secondary_ep) =
             select_ready_ports(&ready_ports, &fallback_endpoints, expected_session_port);
         let secondary_port = secondary_ep.as_deref().and_then(extract_endpoint_port);
+        let transfer_ep =
+            select_transfer_endpoint(&ready_ports, expected_session_port, secondary_port);
 
-        st.active_child = Some(child);
-        st.active_mode = Some("connect".to_string());
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if st.active_child.is_none() || st.active_mode.as_deref() != Some("connect") {
+            st.clear_active();
+            return Err("Porthole был остановлен во время подключения".to_string());
+        }
         st.share_code = Some(valid_code);
         st.local_endpoint = primary_ep;
         st.game_port = secondary_port;
         st.game_endpoint = secondary_ep;
+        st.transfer_endpoint = transfer_ep;
 
         Ok(Self::build_status(&st))
     }
@@ -837,6 +883,7 @@ pub fn build_expose_backends(
     session_host: &str,
     session_port: u16,
     game_port: Option<u16>,
+    transfer_port: Option<u16>,
     include_photon_ports: bool,
 ) -> String {
     let host = resolve_session_host(session_host);
@@ -859,7 +906,19 @@ pub fn build_expose_backends(
             entries.push(format!("tcp/127.0.0.1:{gp}"));
         }
     }
+    if let Some(tp) = transfer_port {
+        if tp >= 1024 && tp != session_port && game_port != Some(tp) {
+            let tcp = format!("tcp/127.0.0.1:{tp}");
+            if !entries.contains(&tcp) {
+                entries.push(tcp);
+            }
+        }
+    }
     entries.join(",")
+}
+
+fn is_game_or_photon_port(port: u16) -> bool {
+    matches!(port, 47584 | 5055 | 5056 | 5058)
 }
 
 pub fn select_session_and_game_endpoints(
@@ -871,11 +930,12 @@ pub fn select_session_and_game_endpoints(
         .iter()
         .find(|ep| extract_endpoint_port(ep) == Some(target_session_port))
         .or_else(|| {
-            endpoints
-                .iter()
-                .find(|ep| !matches!(extract_endpoint_port(ep), Some(47584 | 5055 | 5056 | 5058)))
+            endpoints.iter().find(|ep| {
+                extract_endpoint_port(ep)
+                    .filter(|p| !is_game_or_photon_port(*p))
+                    .is_some()
+            })
         })
-        .or_else(|| endpoints.first())
         .cloned();
 
     let primary_port = primary_ep.as_deref().and_then(extract_endpoint_port);
@@ -884,6 +944,12 @@ pub fn select_session_and_game_endpoints(
         .find(|ep| {
             let p = extract_endpoint_port(ep);
             p != primary_port && p == Some(47584)
+        })
+        .or_else(|| {
+            endpoints.iter().find(|ep| {
+                let p = extract_endpoint_port(ep);
+                p != primary_port && p.is_some_and(is_game_or_photon_port)
+            })
         })
         .or_else(|| {
             endpoints
@@ -911,9 +977,8 @@ pub fn select_ready_ports(
         .or_else(|| {
             ready
                 .iter()
-                .find(|p| p.proto == "udp" && !matches!(p.remote_port, 47584 | 5055 | 5056 | 5058))
-        })
-        .or_else(|| ready.first());
+                .find(|p| p.proto == "udp" && !is_game_or_photon_port(p.remote_port))
+        });
 
     let primary_remote = primary.map(|p| p.remote_port);
     let primary_local = primary.map(|p| p.local_endpoint.as_str());
@@ -921,6 +986,13 @@ pub fn select_ready_ports(
     let secondary = ready
         .iter()
         .find(|p| p.remote_port == 47584 && Some(p.local_endpoint.as_str()) != primary_local)
+        .or_else(|| {
+            ready.iter().find(|p| {
+                Some(p.remote_port) != primary_remote
+                    && Some(p.local_endpoint.as_str()) != primary_local
+                    && is_game_or_photon_port(p.remote_port)
+            })
+        })
         .or_else(|| {
             ready.iter().find(|p| {
                 Some(p.remote_port) != primary_remote
@@ -934,6 +1006,32 @@ pub fn select_ready_ports(
     )
 }
 
+/// Pick the local TCP endpoint that forwards the host's mod/world/bridge sync port.
+/// Game TCP (47584) and Photon ports are ignored; a remapped local port is preferred
+/// over assuming the remote port number is free on the client.
+pub fn select_transfer_endpoint(
+    ready: &[PortholeReadyPort],
+    expected_session_port: Option<u16>,
+    game_port: Option<u16>,
+) -> Option<String> {
+    let session_port = expected_session_port.unwrap_or(47821);
+    let game = game_port.unwrap_or(47584);
+    ready
+        .iter()
+        .find(|p| {
+            p.proto == "tcp"
+                && p.remote_port != session_port
+                && p.remote_port != game
+                && !is_game_or_photon_port(p.remote_port)
+        })
+        .or_else(|| {
+            ready.iter().find(|p| {
+                p.proto == "tcp" && p.remote_port != session_port && p.remote_port != game
+            })
+        })
+        .map(|p| p.local_endpoint.clone())
+}
+
 fn extract_endpoint_port(ep: &str) -> Option<u16> {
     ep.rsplit_once(':').and_then(|(_, p)| p.parse::<u16>().ok())
 }
@@ -941,16 +1039,33 @@ fn extract_endpoint_port(ep: &str) -> Option<u16> {
 fn wait_for_local_endpoints(
     stdout: Option<std::process::ChildStdout>,
     stderr: Option<std::process::ChildStderr>,
+    expected_session_port: Option<u16>,
 ) -> Result<(Vec<PortholeReadyPort>, Vec<String>), String> {
     let (tx, rx) = mpsc::channel();
     spawn_pipe_collector(stdout, tx.clone(), false);
     spawn_pipe_collector(stderr, tx, true);
 
+    let target_session_port = expected_session_port.unwrap_or(47821);
     let mut ready_ports: Vec<PortholeReadyPort> = Vec::new();
     let mut endpoints = Vec::new();
     let deadline = std::time::Instant::now() + Duration::from_secs(20);
     let mut drain_deadline: Option<std::time::Instant> = None;
     let mut last_lines = Vec::new();
+
+    let has_session_ready = |ready: &[PortholeReadyPort]| {
+        ready
+            .iter()
+            .any(|p| p.proto == "udp" && p.remote_port == target_session_port)
+    };
+    let has_session_fallback = |eps: &[String]| {
+        eps.iter()
+            .any(|ep| extract_endpoint_port(ep) == Some(target_session_port))
+            || eps.iter().any(|ep| {
+                extract_endpoint_port(ep)
+                    .filter(|p| !is_game_or_photon_port(*p))
+                    .is_some()
+            })
+    };
 
     loop {
         let now = std::time::Instant::now();
@@ -972,9 +1087,14 @@ fn wait_for_local_endpoints(
                         if !ready_ports.contains(&rp) {
                             ready_ports.push(rp);
                         }
-                        if drain_deadline.is_none() {
+                        // Short drain only after session port is known; otherwise keep
+                        // waiting up to the full deadline so a late remapped session
+                        // port_ready is not lost behind an early game-port event.
+                        if has_session_ready(&ready_ports) {
+                            // Keep draining a bit longer so TCP transfer port_ready
+                            // (mod/world/bridge sync) arrives alongside session/game UDP.
                             drain_deadline =
-                                Some(std::time::Instant::now() + Duration::from_millis(750));
+                                Some(std::time::Instant::now() + Duration::from_millis(1200));
                         }
                         continue;
                     }
@@ -985,7 +1105,7 @@ fn wait_for_local_endpoints(
                                 endpoints.push(ep);
                             }
                         }
-                        if drain_deadline.is_none() {
+                        if has_session_fallback(&endpoints) {
                             drain_deadline =
                                 Some(std::time::Instant::now() + Duration::from_millis(750));
                         }
@@ -1024,19 +1144,19 @@ mod tests {
     #[test]
     fn builds_single_and_multi_port_backends() {
         assert_eq!(
-            build_expose_backends("0.0.0.0", 47821, None, false),
+            build_expose_backends("0.0.0.0", 47821, None, None, false),
             "udp/127.0.0.1:47821"
         );
         assert_eq!(
-            build_expose_backends("198.51.100.10", 47821, Some(47584), false),
+            build_expose_backends("198.51.100.10", 47821, Some(47584), None, false),
             "udp/198.51.100.10:47821,udp/127.0.0.1:47584,tcp/127.0.0.1:47584"
         );
         assert_eq!(
-            build_expose_backends("127.0.0.1", 47821, Some(47821), false),
+            build_expose_backends("127.0.0.1", 47821, Some(47821), None, false),
             "udp/127.0.0.1:47821"
         );
         assert_eq!(
-            build_expose_backends("", 47821, Some(47584), false),
+            build_expose_backends("", 47821, Some(47584), None, false),
             "udp/127.0.0.1:47821,udp/127.0.0.1:47584,tcp/127.0.0.1:47584"
         );
     }
@@ -1114,11 +1234,11 @@ mod tests {
         )
         .contains("Steam не в сети"));
         assert_eq!(
-            build_expose_backends("0.0.0.0", 27150, None, false),
+            build_expose_backends("0.0.0.0", 27150, None, None, false),
             "udp/127.0.0.1:27150"
         );
         assert_eq!(
-            build_expose_backends("0.0.0.0", 27150, None, true),
+            build_expose_backends("0.0.0.0", 27150, None, None, true),
             "udp/127.0.0.1:27150,udp/127.0.0.1:5058,udp/127.0.0.1:5055,udp/127.0.0.1:5056"
         );
     }
@@ -1151,5 +1271,63 @@ mod tests {
         assert!(parse_porthole_denied_from_line(denied)
             .unwrap()
             .contains("друзьях"));
+
+        // Early game-port-only events must not become the session endpoint.
+        let game_only = vec![parse_port_ready_from_line(ready_game).unwrap()];
+        let (no_primary, secondary_only) = select_ready_ports(&game_only, &[], Some(47821));
+        assert_eq!(no_primary, None);
+        assert_eq!(secondary_only.as_deref(), Some("127.0.0.1:47584"));
+
+        let eps_game_only = vec!["127.0.0.1:47584".to_string()];
+        let (p_none, s_game) = select_session_and_game_endpoints(&eps_game_only, Some(47821));
+        assert_eq!(p_none, None);
+        assert_eq!(s_game.as_deref(), Some("127.0.0.1:47584"));
+    }
+
+    #[test]
+    fn includes_transfer_tcp_and_selects_remapped_transfer() {
+        assert_eq!(
+            build_expose_backends("127.0.0.1", 47821, Some(47584), Some(51008), false),
+            "udp/127.0.0.1:47821,udp/127.0.0.1:47584,tcp/127.0.0.1:47584,tcp/127.0.0.1:51008"
+        );
+        assert_eq!(
+            build_expose_backends("127.0.0.1", 47821, Some(47584), Some(47584), false),
+            "udp/127.0.0.1:47821,udp/127.0.0.1:47584,tcp/127.0.0.1:47584"
+        );
+
+        let ready_game_tcp = parse_port_ready_from_line(
+            r#"{"event":"port_ready","local":"127.0.0.1:47584","port":47584,"proto":"tcp"}"#,
+        )
+        .unwrap();
+        let ready_transfer = parse_port_ready_from_line(
+            r#"{"event":"port_ready","local":"127.0.0.1:61234","port":51008,"proto":"tcp"}"#,
+        )
+        .unwrap();
+        let ready_sess = parse_port_ready_from_line(
+            r#"{"event":"port_ready","local":"127.0.0.1:59406","port":47821,"proto":"udp"}"#,
+        )
+        .unwrap();
+        let ready = vec![ready_game_tcp.clone(), ready_transfer, ready_sess];
+        assert_eq!(
+            select_transfer_endpoint(&ready, Some(47821), Some(47584)).as_deref(),
+            Some("127.0.0.1:61234")
+        );
+        // Same-port mapping still works when the client keeps the host TCP port.
+        let same = vec![parse_port_ready_from_line(
+            r#"{"event":"port_ready","local":"127.0.0.1:51008","port":51008,"proto":"tcp"}"#,
+        )
+        .unwrap()];
+        assert_eq!(
+            select_transfer_endpoint(&same, Some(47821), Some(47584)).as_deref(),
+            Some("127.0.0.1:51008")
+        );
+        assert_eq!(
+            select_transfer_endpoint(
+                std::slice::from_ref(&ready_game_tcp),
+                Some(47821),
+                Some(47584)
+            ),
+            None
+        );
     }
 }

@@ -1,3 +1,5 @@
+#[path = "../../../app/src-tauri/src/av_exclusions.rs"]
+mod av_exclusions;
 pub mod install_ops;
 pub mod payload;
 
@@ -116,6 +118,39 @@ fn launch_installed_app(
     Ok(())
 }
 
+fn installer_av_candidates(install_dir: &str) -> Result<Vec<PathBuf>, String> {
+    let dir = install_ops::validate_install_dir(std::path::Path::new(install_dir.trim()))?;
+    let mut out = vec![dir];
+    if let Some(data) = av_exclusions::local_data_dir() {
+        out.push(data);
+    }
+    Ok(out)
+}
+
+#[tauri::command]
+fn get_av_exclusion_paths(install_dir: String) -> Result<Vec<String>, String> {
+    let candidates = installer_av_candidates(&install_dir)?;
+    av_exclusions::collect_paths(&candidates).map(|p| av_exclusions::paths_to_strings(&p))
+}
+
+/// Runs only on an explicit button press; Windows shows a UAC prompt.
+#[tauri::command]
+async fn add_av_exclusions(
+    install_dir: String,
+) -> Result<av_exclusions::AvExclusionOutcome, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let candidates = installer_av_candidates(&install_dir)?;
+        av_exclusions::add_defender_exclusions(&candidates)
+    })
+    .await
+    .map_err(|e| format!("Ошибка фонового запуска PowerShell: {e}"))?
+}
+
+#[tauri::command]
+fn open_defender_settings() -> Result<(), String> {
+    av_exclusions::open_defender_settings()
+}
+
 #[tauri::command]
 fn window_minimize(window: Window) -> Result<(), String> {
     window.minimize().map_err(|e| e.to_string())
@@ -140,6 +175,9 @@ pub fn run() {
             pick_install_dir,
             start_install,
             launch_installed_app,
+            get_av_exclusion_paths,
+            add_av_exclusions,
+            open_defender_settings,
             window_minimize,
             window_close,
             window_start_drag

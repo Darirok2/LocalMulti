@@ -80,6 +80,12 @@ pub enum IpcCommand {
     DownloadSharedBridge {
         kind: String,
     },
+    /// Optional TCP endpoint for mod/world/bridge downloads when the peer is
+    /// reached through a tunnel whose local port differs from the host port.
+    #[serde(rename_all = "camelCase")]
+    SetModSyncEndpoint {
+        endpoint: Option<String>,
+    },
     RefreshDiscovery,
     Shutdown,
 }

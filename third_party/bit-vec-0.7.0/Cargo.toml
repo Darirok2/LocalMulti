@@ -1,0 +1,13 @@
+[package]
+edition = "2015"
+name = "bit-vec"
+version = "0.7.0"
+license = "MIT/Apache-2.0"
+description = "A vector of bits"
+[features]
+default = ["std"]
+std = []
+
+[lib]
+test = false
+bench = false

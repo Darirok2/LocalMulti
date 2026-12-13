@@ -1,0 +1,19 @@
+[package]
+edition = "2021"
+rust-version = "1.60.0"
+name = "lzma-rust"
+version = "0.1.7"
+description = "LZMA/LZMA2 codec"
+license = "Apache-2.0"
+
+[dependencies]
+byteorder = "1.5"
+
+[features]
+default = []
+encoder = []
+
+[lib]
+test = false
+bench = false
+doctest = false

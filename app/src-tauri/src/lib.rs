@@ -1,4 +1,6 @@
+mod av_exclusions;
 mod cloud_save_server;
+mod console_text;
 mod daemon_client;
 mod eos_bridge;
 mod http_client;
@@ -898,6 +900,9 @@ fn host_room(
     session_port: u16,
 ) -> Result<DaemonStateSnapshot, String> {
     app.porthole.stop();
+    let _ = app
+        .daemon
+        .send_command(IpcCommand::SetModSyncEndpoint { endpoint: None });
     let payload = app.daemon.send_command(IpcCommand::HostRoom {
         game_id: game_id.clone(),
         room_name,
@@ -913,6 +918,9 @@ fn host_room(
 fn close_room(app: State<'_, AppState>) -> Result<DaemonStateSnapshot, String> {
     stop_photon_server(&app);
     app.porthole.stop();
+    let _ = app
+        .daemon
+        .send_command(IpcCommand::SetModSyncEndpoint { endpoint: None });
     let payload = app.daemon.send_command(IpcCommand::CloseRoom)?;
     expect_state(payload)
 }
@@ -924,6 +932,19 @@ fn join_room(
     session_port: u16,
     game_id: String,
 ) -> Result<DaemonStateSnapshot, String> {
+    // Leaving a host session via JoinRoom skips close_room/leave_room, so tear down
+    // the local Photon stub here. Keep Porthole when joining a loopback tunnel from
+    // porthole_connect.
+    stop_photon_server(&app);
+    let trimmed = host_ip.trim();
+    let via_porthole_tunnel =
+        trimmed == "127.0.0.1" || trimmed == "::1" || trimmed.starts_with("127.");
+    if !via_porthole_tunnel {
+        app.porthole.stop();
+        let _ = app
+            .daemon
+            .send_command(IpcCommand::SetModSyncEndpoint { endpoint: None });
+    }
     let payload = app.daemon.send_command(IpcCommand::JoinRoom {
         host_ip,
         session_port,
@@ -936,6 +957,9 @@ fn join_room(
 fn leave_room(app: State<'_, AppState>) -> Result<DaemonStateSnapshot, String> {
     stop_photon_server(&app);
     app.porthole.stop();
+    let _ = app
+        .daemon
+        .send_command(IpcCommand::SetModSyncEndpoint { endpoint: None });
     let payload = app.daemon.send_command(IpcCommand::LeaveRoom)?;
     expect_state(payload)
 }
@@ -965,13 +989,26 @@ async fn porthole_expose(
     let daemon = Arc::clone(&app.daemon);
     let porthole = Arc::clone(&app.porthole);
     tauri::async_runtime::spawn_blocking(move || {
-        let bind_ip = daemon
+        // The hosting daemon listens on all interfaces (see SessionManager::host_room), so
+        // Porthole must forward to loopback: on Windows a forwarder socket bound to
+        // 127.0.0.1 cannot reach an adapter address such as a LAN or Radmin VPN IP.
+        // Prefer the port the daemon actually bound over the one the UI requested.
+        // Also forward the host TCP mod-sync port so world/bridge/mod downloads work
+        // through the tunnel (UDP-only expose left that channel unreachable).
+        let hosted = daemon
             .send_command(IpcCommand::GetState)
             .ok()
             .and_then(|p| expect_state(p).ok())
-            .map(|s| s.bind_ip)
-            .unwrap_or_else(|| "127.0.0.1".to_string());
-        porthole.expose_udp(&bind_ip, port, game_port, photon_active)
+            .filter(|s| s.session.status == "hosting");
+        let hosted_port = hosted.as_ref().and_then(|s| s.session.session_port);
+        let transfer_port = hosted.as_ref().and_then(|s| s.session.mod_sync_port);
+        porthole.expose_udp(
+            "127.0.0.1",
+            hosted_port.unwrap_or(port),
+            game_port,
+            transfer_port,
+            photon_active,
+        )
     })
     .await
     .map_err(|e| format!("Ошибка фонового запуска Porthole: {e}"))?
@@ -984,16 +1021,26 @@ async fn porthole_connect(
     expected_session_port: Option<u16>,
 ) -> Result<PortholeStatus, String> {
     let porthole = Arc::clone(&app.porthole);
-    tauri::async_runtime::spawn_blocking(move || {
+    let daemon = Arc::clone(&app.daemon);
+    let status = tauri::async_runtime::spawn_blocking(move || {
         porthole.connect(&share_code, expected_session_port)
     })
     .await
-    .map_err(|e| format!("Ошибка фонового подключения Porthole: {e}"))?
+    .map_err(|e| format!("Ошибка фонового подключения Porthole: {e}"))??;
+    // When Porthole remaps the host TCP sync port, downloads must use the local
+    // tunnel endpoint rather than host_addr:mod_sync_port from JoinAccepted.
+    let _ = daemon.send_command(IpcCommand::SetModSyncEndpoint {
+        endpoint: status.transfer_endpoint.clone(),
+    });
+    Ok(status)
 }
 
 #[tauri::command]
 fn porthole_stop(app: State<'_, AppState>) -> PortholeStatus {
     app.porthole.stop();
+    let _ = app
+        .daemon
+        .send_command(IpcCommand::SetModSyncEndpoint { endpoint: None });
     app.porthole.status()
 }
 
@@ -2387,7 +2434,7 @@ async fn launch_game(
                     instance_id,
                     host_addr: state.session.host_addr.clone(),
                     peer_addrs: peer_addrs.clone(),
-                    porthole_game_endpoint: porthole_status.game_endpoint.clone(),
+                    porthole_game_endpoint: client_porthole_game_ep.clone(),
                     overlay_enabled: enable_overlay.unwrap_or(true),
                 };
                 let prepared_eos = eos_bridge::prepare_eos_bridge_runtime(
@@ -2411,7 +2458,7 @@ async fn launch_game(
                     state.session.host_addr.as_deref(),
                     &peer_addrs,
                     &state.broadcast_addrs,
-                    porthole_status.game_endpoint.as_deref(),
+                    client_porthole_game_ep.as_deref(),
                 )
                 .1;
             }
@@ -2479,6 +2526,40 @@ async fn launch_game(
     })
     .await
     .map_err(|e| format!("Ошибка фонового запуска игры: {e}"))?
+}
+
+fn launcher_av_candidates() -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            out.push(dir.to_path_buf());
+        }
+    }
+    if let Some(data) = av_exclusions::local_data_dir() {
+        out.push(data);
+    }
+    out
+}
+
+#[tauri::command]
+fn get_av_exclusion_paths() -> Result<Vec<String>, String> {
+    av_exclusions::collect_paths(&launcher_av_candidates())
+        .map(|p| av_exclusions::paths_to_strings(&p))
+}
+
+/// Runs only on an explicit button press; Windows shows a UAC prompt.
+#[tauri::command]
+async fn add_av_exclusions() -> Result<av_exclusions::AvExclusionOutcome, String> {
+    tauri::async_runtime::spawn_blocking(|| {
+        av_exclusions::add_defender_exclusions(&launcher_av_candidates())
+    })
+    .await
+    .map_err(|e| format!("Ошибка фонового запуска PowerShell: {e}"))?
+}
+
+#[tauri::command]
+fn open_defender_settings() -> Result<(), String> {
+    av_exclusions::open_defender_settings()
 }
 
 static NEXT_EXTRA_INSTANCE_ID: AtomicU32 = AtomicU32::new(2);
@@ -2741,7 +2822,10 @@ pub fn run() {
             accept_shared_bepinex_loader,
             import_eos_bridge,
             launch_game,
-            spawn_second_instance
+            spawn_second_instance,
+            get_av_exclusion_paths,
+            add_av_exclusions,
+            open_defender_settings
         ])
         .build(tauri::generate_context!())
         .expect("Ошибка запуска Tauri-приложения LocalMulti");

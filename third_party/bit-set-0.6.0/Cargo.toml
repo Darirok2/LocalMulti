@@ -1,0 +1,12 @@
+[package]
+edition = "2015"
+name = "bit-set"
+version = "0.6.0"
+license = "MIT/Apache-2.0"
+description = "A set of bits"
+[dependencies]
+bit-vec = { path = "../bit-vec-0.7.0" }
+
+[lib]
+test = false
+bench = false

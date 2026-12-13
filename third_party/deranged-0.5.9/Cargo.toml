@@ -1,0 +1,20 @@
+[package]
+edition = "2021"
+rust-version = "1.67.0"
+name = "deranged"
+version = "0.5.9"
+license = "MIT OR Apache-2.0"
+description = "Ranged integers"
+
+[dependencies]
+num-conv = { path = "../num-conv-0.2.2" }
+powerfmt = { path = "../powerfmt-0.2.1", optional = true }
+
+[features]
+default = ["std"]
+std = []
+powerfmt = ["dep:powerfmt"]
+
+[lib]
+test = false
+bench = false

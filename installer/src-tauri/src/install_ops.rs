@@ -172,6 +172,12 @@ where
     let payload = load_payload_bytes()?;
     let _count = peek_file_count(&payload)?;
 
+    // An upgrade over a running LocalMulti (it keeps living in the tray) cannot replace
+    // LocalMulti.exe / localmulti-daemon.exe, and the old daemon would keep serving the
+    // previous build. Stop them before unpacking, as the uninstaller already does.
+    #[cfg(windows)]
+    stop_running_processes();
+
     let unpacked = unpack_and_verify(&payload, &target_dir, |idx, total, name| {
         let pct = 20 + ((idx + 1) * 55 / total.max(1)) as u8;
         emit(InstallProgress {

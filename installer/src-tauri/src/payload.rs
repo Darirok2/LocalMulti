@@ -52,12 +52,25 @@ pub fn atomic_write_bytes(dest_dir: &Path, file_name: &str, bytes: &[u8]) -> Res
             .map_err(|e| format!("Ошибка sync_all {}: {e}", tmp_path.display()))?;
     }
 
-    fs::rename(&tmp_path, &target).map_err(|e| {
-        let _ = fs::remove_file(&tmp_path);
-        format!("Ошибка сохранения {}: {e}", target.display())
-    })?;
-
-    Ok(())
+    // A just-terminated process may hold the old image for a moment (and AV scanners
+    // briefly lock fresh files), so retry sharing violations before giving up.
+    let mut attempt = 0;
+    loop {
+        match fs::rename(&tmp_path, &target) {
+            Ok(()) => return Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied && attempt < 20 => {
+                attempt += 1;
+                std::thread::sleep(std::time::Duration::from_millis(150));
+            }
+            Err(e) => {
+                let _ = fs::remove_file(&tmp_path);
+                return Err(format!(
+                    "Ошибка сохранения {} (закройте LocalMulti и повторите): {e}",
+                    target.display()
+                ));
+            }
+        }
+    }
 }
 
 pub fn pack_directory(input_dir: &Path, output_file: &Path) -> Result<usize, String> {

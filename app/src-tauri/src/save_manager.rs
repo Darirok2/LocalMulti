@@ -600,7 +600,11 @@ pub fn unpack_bundle_to_dir(bundle_path: &Path, target_dir: &Path) -> Result<usi
         return Err("Некорректный формат пакета (ожидается LMSV1)".to_string());
     }
 
-    let count = u32::from_le_bytes(raw[8..12].try_into().unwrap()) as usize;
+    let count = u32::from_le_bytes(
+        raw[8..12]
+            .try_into()
+            .map_err(|_| "Повреждён заголовок LMSV1".to_string())?,
+    ) as usize;
     if count == 0 || count > 10_000 {
         return Err("Недопустимое число файлов в пакете LMSV1".to_string());
     }
@@ -612,7 +616,11 @@ pub fn unpack_bundle_to_dir(bundle_path: &Path, target_dir: &Path) -> Result<usi
         if pos + 2 > raw.len() {
             return Err("Повреждён заголовок пути в LMSV1".to_string());
         }
-        let rel_len = u16::from_le_bytes(raw[pos..pos + 2].try_into().unwrap()) as usize;
+        let rel_len = u16::from_le_bytes(
+            raw[pos..pos + 2]
+                .try_into()
+                .map_err(|_| "Повреждён заголовок пути в LMSV1".to_string())?,
+        ) as usize;
         pos += 2;
         if pos + rel_len + 8 > raw.len() {
             return Err("Повреждена запись файла в LMSV1".to_string());
@@ -622,7 +630,11 @@ pub fn unpack_bundle_to_dir(bundle_path: &Path, target_dir: &Path) -> Result<usi
         let clean_rel = validate_safe_rel_path(rel_str)?;
         pos += rel_len;
 
-        let file_len = u64::from_le_bytes(raw[pos..pos + 8].try_into().unwrap());
+        let file_len = u64::from_le_bytes(
+            raw[pos..pos + 8]
+                .try_into()
+                .map_err(|_| "Повреждён размер файла в LMSV1".to_string())?,
+        );
         pos += 8;
         running_bytes = running_bytes.saturating_add(file_len);
         if running_bytes > MAX_SNAPSHOT_BYTES || pos.saturating_add(file_len as usize) > raw.len() {

@@ -2310,3 +2310,202 @@ select:focus {
   color: var(--text-secondary);
   word-break: break-word;
 }
+
+/* Connection method selector (Simple + Pro) */
+.transport-block {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.transport-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.transport-card {
+  text-align: left;
+  font-family: inherit;
+  color: var(--text);
+  background: var(--input);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 9px 11px;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  cursor: pointer;
+  width: 100%;
+}
+
+.transport-card:hover {
+  border-color: var(--border-strong);
+}
+
+.transport-card.selected {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+}
+
+.transport-card:disabled,
+.transport-card.is-disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.transport-card-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.transport-card-title {
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.transport-card-sub {
+  font-size: 11.5px;
+  color: var(--text-secondary);
+  line-height: 1.35;
+}
+
+.transport-badge {
+  flex-shrink: 0;
+  font-size: 10.5px;
+  font-weight: 700;
+  padding: 2px 7px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  color: var(--text-secondary);
+  background: var(--surface);
+}
+
+.transport-badge-ok {
+  border-color: rgba(34, 197, 94, 0.45);
+  color: var(--ok);
+}
+
+.transport-badge-warn {
+  border-color: rgba(245, 158, 11, 0.45);
+  color: var(--warn);
+}
+
+.transport-badge-err {
+  border-color: rgba(239, 68, 68, 0.45);
+  color: var(--err);
+}
+
+.transport-badge-accent {
+  border-color: var(--accent-border);
+  color: var(--accent-ink);
+}
+
+/* Antivirus exclusions card (Settings → Трей и обновления) */
+.av-card {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.av-status {
+  white-space: pre-line;
+  overflow-wrap: anywhere;
+}
+
+.av-status-ok {
+  color: var(--ok-ink);
+}
+
+.av-status-err {
+  color: var(--err);
+}
+
+/* Simple Mode: Steam launch choice (same modes as Pro "Запуск") */
+.sg-steam-launch-seg {
+  width: 100%;
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+}
+
+.sg-steam-launch-seg .seg-btn {
+  text-align: center;
+  padding: 5px 4px;
+  font-size: 11px;
+}
+
+.sg-steam-launch-seg .seg-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.side-note {
+  font-size: 11.5px;
+}
+
+/* Blocking loading overlay during room creation / Porthole / join */
+.busy-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 90;
+  background: rgba(6, 9, 14, 0.72);
+  backdrop-filter: blur(3px);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  cursor: progress;
+  user-select: none;
+}
+
+.busy-card {
+  min-width: 340px;
+  max-width: 460px;
+  padding: 20px 24px;
+  background: var(--surface);
+  border: 1px solid var(--border-strong);
+  border-radius: 8px;
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  box-shadow: 0 20px 56px rgba(0, 0, 0, 0.62);
+}
+
+.busy-spinner {
+  width: 28px;
+  height: 28px;
+  flex-shrink: 0;
+  border-radius: 50%;
+  border: 2.5px solid var(--border-strong);
+  border-top-color: var(--accent);
+  animation: lm-spin 0.8s linear infinite;
+}
+
+@keyframes lm-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.busy-text {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.busy-title {
+  font-family: "Bahnschrift", "Segoe UI Variable Display", "Segoe UI", sans-serif;
+  font-size: 16px;
+  font-weight: 600;
+  color: var(--text);
+  line-height: 1.25;
+}
+
+.busy-detail {
+  font-size: 12.5px;
+  line-height: 1.45;
+  color: var(--text-secondary);
+  overflow-wrap: anywhere;
+}

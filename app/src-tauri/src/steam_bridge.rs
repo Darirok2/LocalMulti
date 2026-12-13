@@ -1,6 +1,8 @@
+use crate::console_text::{decode_console_bytes, display_safe_path, scrub_tool_output};
 use flate2::read::DeflateDecoder;
 use serde::Serialize;
 use serde_json::Value;
+use sevenz_rust::{Password, SevenZReader};
 use std::fs;
 use std::io::{Cursor, Read};
 use std::net::Ipv4Addr;
@@ -813,6 +815,96 @@ fn find_winrar_or_unrar_tool() -> Vec<PathBuf> {
     found
 }
 
+/// Pure-Rust .7z extractor with path-traversal checks and size budget.
+/// Supports BCJ2 (used by official gbe_fork Windows archives), so Steam-bridge
+/// install does not require an external 7-Zip install.
+pub(crate) fn extract_7z_pure_rust(
+    archive_path: &Path,
+    extract_dir: &Path,
+) -> Result<usize, String> {
+    let meta = fs::symlink_metadata(archive_path).map_err(|e| {
+        format!(
+            "Не удалось прочитать свойства 7z-архива {}: {e}",
+            display_safe_path(archive_path)
+        )
+    })?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err("7z-архив должен быть обычным файлом".to_string());
+    }
+    if meta.len() > MAX_ZIP_TOTAL_BYTES {
+        return Err("Размер 7z-архива превышает допустимый лимит".to_string());
+    }
+
+    fs::create_dir_all(extract_dir)
+        .map_err(|e| format!("Не удалось создать папку распаковки: {e}"))?;
+
+    let mut reader = SevenZReader::open(archive_path, Password::empty()).map_err(|e| {
+        format!(
+            "Не удалось открыть 7z-архив {}: {e}",
+            display_safe_path(archive_path)
+        )
+    })?;
+
+    let mut extracted = 0usize;
+    let mut total_bytes: u64 = 0;
+    let mut entries = 0usize;
+
+    reader
+        .for_each_entries(|entry, rdr| {
+            entries += 1;
+            if entries > MAX_ZIP_ENTRIES {
+                return Err(sevenz_rust::Error::other(
+                    "В 7z-архиве слишком много файлов".to_string(),
+                ));
+            }
+            let name = entry.name();
+            if entry.is_directory() {
+                return Ok(true);
+            }
+            let Some(rel) = safe_zip_rel_path(name).map_err(sevenz_rust::Error::other)? else {
+                return Ok(true);
+            };
+            let mut payload = Vec::new();
+            rdr.read_to_end(&mut payload)
+                .map_err(sevenz_rust::Error::io)?;
+            total_bytes = total_bytes.saturating_add(payload.len() as u64);
+            if total_bytes > MAX_ZIP_TOTAL_BYTES {
+                return Err(sevenz_rust::Error::other(
+                    "Суммарный размер распакованного 7z превышает лимит".to_string(),
+                ));
+            }
+            let dst = extract_dir.join(&rel);
+            if let Some(parent) = dst.parent() {
+                fs::create_dir_all(parent).map_err(|e| {
+                    sevenz_rust::Error::other(format!(
+                        "Не удалось создать папку {}: {e}",
+                        display_safe_path(parent)
+                    ))
+                })?;
+            }
+            if fs::symlink_metadata(&dst).is_ok_and(|m| m.file_type().is_symlink()) {
+                return Err(sevenz_rust::Error::other(format!(
+                    "Целевой путь {} является симлинком",
+                    display_safe_path(&dst)
+                )));
+            }
+            fs::write(&dst, &payload).map_err(|e| {
+                sevenz_rust::Error::other(format!(
+                    "Не удалось записать {}: {e}",
+                    display_safe_path(&dst)
+                ))
+            })?;
+            extracted += 1;
+            Ok(true)
+        })
+        .map_err(|e| format!("Ошибка распаковки 7z: {e}"))?;
+
+    if extracted == 0 {
+        return Err("В 7z-архиве не найдено файлов для распаковки".to_string());
+    }
+    Ok(extracted)
+}
+
 pub(crate) fn extract_archive_to_dir(
     archive_path: &Path,
     asset_name: &str,
@@ -837,7 +929,16 @@ pub(crate) fn extract_archive_to_dir(
         return Ok(());
     }
 
-    // 2. For .7z (e.g., gbe_fork uses BCJ2 filter unsupported by Windows bsdtar), try 7-Zip / WinRAR first.
+    // 2. Pure-Rust 7z first (BCJ2 / gbe_fork). External 7-Zip remains a fallback only.
+    let mut pure_7z_err: Option<String> = None;
+    if is_7z_magic {
+        match extract_7z_pure_rust(archive_path, extract_dir) {
+            Ok(_) => return Ok(()),
+            Err(err) => pure_7z_err = Some(err),
+        }
+    }
+
+    // 3. Optional external 7-Zip / WinRAR if present on the machine.
     if is_7z_magic || !is_zip_ext {
         for exe_7z in find_external_7z_tool() {
             let mut cmd = Command::new(&exe_7z);
@@ -874,7 +975,7 @@ pub(crate) fn extract_archive_to_dir(
         }
     }
 
-    // 3. Fallback to Windows built-in tar.exe
+    // 4. Fallback to Windows built-in tar.exe (cannot decode BCJ2)
     let tar = system32_tool("tar.exe");
     let mut tar_cmd = Command::new(&tar);
     tar_cmd.args([
@@ -891,13 +992,15 @@ pub(crate) fn extract_archive_to_dir(
         .map_err(|e| format!("Не удалось запустить tar.exe для распаковки: {e}"))?;
 
     if !tar_out.status.success() {
-        let err_tail = String::from_utf8_lossy(&tar_out.stderr).trim().to_string();
+        let err_tail = decode_console_bytes(&tar_out.stderr).trim().to_string();
+        let scrubbed = scrub_tool_output(&err_tail);
         if is_7z_magic || asset_name.to_ascii_lowercase().ends_with(".7z") {
+            let detail = pure_7z_err.as_deref().unwrap_or(scrubbed.as_str());
             return Err(format!(
-                "Встроенный Windows tar.exe не поддерживает сжатие BCJ2 в этом .7z-архиве ({err_tail}). Установите 7-Zip, выберите уже распакованный файл steam_api64.dll (через experimental/x64), либо перепакуйте архив в .zip."
+                "Не удалось распаковать .7z-архив (нужна поддержка BCJ2). Детали: {detail}"
             ));
         }
-        return Err(format!("Ошибка распаковки {asset_name}: {err_tail}"));
+        return Err(format!("Ошибка распаковки {asset_name}: {scrubbed}"));
     }
     Ok(())
 }

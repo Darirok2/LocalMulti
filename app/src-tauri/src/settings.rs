@@ -51,6 +51,10 @@ fn default_true() -> bool {
     true
 }
 
+fn default_host_transport() -> String {
+    "porthole".to_string()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct UiSettings {
@@ -70,6 +74,12 @@ pub struct UiSettings {
     pub mod_profiles: BTreeMap<String, String>,
     #[serde(default)]
     pub custom_save_dirs: BTreeMap<String, String>,
+    /// How the host shares a room: "porthole" (internet tunnel) or "direct" (LAN/VPN adapter).
+    #[serde(default = "default_host_transport")]
+    pub host_transport: String,
+    /// Preferred adapter IPv4 for direct invites; empty or "0.0.0.0" means auto-pick.
+    #[serde(default)]
+    pub host_adapter_ip: String,
 }
 
 impl Default for UiSettings {
@@ -83,6 +93,8 @@ impl Default for UiSettings {
             last_session: None,
             mod_profiles: BTreeMap::new(),
             custom_save_dirs: BTreeMap::new(),
+            host_transport: default_host_transport(),
+            host_adapter_ip: String::new(),
         }
     }
 }
@@ -127,6 +139,21 @@ impl UiSettings {
             _ => default_theme_preset(),
         };
         self.custom_palette = self.custom_palette.validated()?;
+
+        self.host_transport = match self.host_transport.as_str() {
+            "porthole" | "direct" => self.host_transport.clone(),
+            _ => default_host_transport(),
+        };
+        // Older builds stored a concrete adapter IP or "0.0.0.0" (auto) in
+        // hostAdapterIp. Those values all mean "direct" now — runtime picks
+        // Radmin/virtual LAN first, then private LAN.
+        let legacy_ip = self.host_adapter_ip.trim().to_string();
+        let legacy_looks_direct = !legacy_ip.is_empty()
+            && (legacy_ip == "0.0.0.0" || legacy_ip.parse::<std::net::Ipv4Addr>().is_ok());
+        if legacy_looks_direct && self.host_transport == "porthole" {
+            self.host_transport = "direct".to_string();
+        }
+        self.host_adapter_ip = String::new();
 
         let mut clean_profiles = BTreeMap::new();
         for (k, v) in self.mod_profiles {
@@ -312,6 +339,21 @@ mod tests {
             Some("vanilla")
         );
 
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn legacy_settings_without_transport_fields_load() {
+        let root = temp_root("legacy_transport");
+        let path = settings_file_path(&root);
+        fs::write(
+            &path,
+            r#"{"uiMode":"simple","themePreset":"1A_electric_cobalt"}"#,
+        )
+        .unwrap();
+        let loaded = load_ui_settings(&root);
+        assert_eq!(loaded.host_transport, "porthole");
+        assert!(loaded.host_adapter_ip.is_empty());
         let _ = fs::remove_dir_all(&root);
     }
 }

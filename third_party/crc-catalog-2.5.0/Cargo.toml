@@ -1,0 +1,10 @@
+[package]
+edition = "2018"
+name = "crc-catalog"
+version = "2.5.0"
+license = "MIT OR Apache-2.0"
+description = "Catalog of CRC algorithms"
+
+[lib]
+test = false
+bench = false

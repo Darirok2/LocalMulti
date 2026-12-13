@@ -226,10 +226,22 @@ fn split_game_bucket_and_path(target: &str) -> (String, &str, &str) {
 
 fn load_store(store_dir: &Path) -> CloudStoreFile {
     let path = store_dir.join("data.json");
-    let Ok(raw) = fs::read_to_string(path) else {
+    let Ok(raw) = fs::read_to_string(&path) else {
         return CloudStoreFile::default();
     };
-    serde_json::from_str(&raw).unwrap_or_default()
+    match serde_json::from_str(&raw) {
+        Ok(store) => store,
+        Err(_) => {
+            // Keep the unreadable file aside instead of letting the next save overwrite
+            // the player's cloud data with an empty store.
+            let stamp = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            let _ = fs::rename(&path, store_dir.join(format!("data.json.corrupt-{stamp}")));
+            CloudStoreFile::default()
+        }
+    }
 }
 
 fn save_store(store_dir: &Path, store: &CloudStoreFile) -> Result<(), String> {

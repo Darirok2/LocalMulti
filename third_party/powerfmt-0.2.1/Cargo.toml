@@ -1,0 +1,14 @@
+[package]
+edition = "2021"
+name = "powerfmt"
+version = "0.2.1"
+license = "MIT OR Apache-2.0"
+description = "powerfmt"
+[features]
+default = ["std"]
+std = ["alloc"]
+alloc = []
+
+[lib]
+test = false
+bench = false

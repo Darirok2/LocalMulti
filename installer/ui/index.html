@@ -58,6 +58,7 @@
     </div>
 
     <div id="errorBox" class="error-toast hidden"></div>
+    <div id="infoBox" class="info-toast hidden"></div>
 
     <!-- Pages Container -->
     <main class="stage">
@@ -137,6 +138,14 @@
               <span>Регистрация в «Приложения и возможности»</span>
             </label>
           </div>
+
+          <div class="av-row">
+            <span class="av-row-text">Антивирус удаляет LocalMulti? По кнопке добавим эту папку и %LOCALAPPDATA%\LocalMulti в исключения Защитника Windows (запрос UAC).</span>
+            <div class="av-row-actions">
+              <button id="avExcludeBtn" class="btn btn-secondary btn-compact" type="button">В исключения</button>
+              <button id="avOpenDefenderBtn" class="btn btn-secondary btn-compact" type="button">Защитник…</button>
+            </div>
+          </div>
         </div>
 
         <div class="footer-actions">
@@ -192,6 +201,7 @@
 
         <div class="footer-actions center-actions">
           <button id="finishCloseBtn" class="btn btn-secondary" type="button">Готово</button>
+          <button id="avExcludeFinishBtn" class="btn btn-secondary" type="button">В исключения Защитника</button>
           <button id="launchAppBtn" class="btn btn-success" type="button">Запустить LocalMulti</button>
         </div>
       </section>

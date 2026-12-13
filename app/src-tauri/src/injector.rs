@@ -260,7 +260,11 @@ unsafe fn inject_dll_into_suspended_process(
 
     let wait = WaitForSingleObject(thread_handle, 5000);
     let _ = CloseHandle(thread_handle);
-    let _ = VirtualFreeEx(process_handle, remote_mem, 0, MEM_RELEASE);
+    // Only release the path buffer once LoadLibraryW has returned; freeing it while the
+    // remote thread may still read it is a use-after-free inside the target process.
+    if wait == WAIT_OBJECT_0 {
+        let _ = VirtualFreeEx(process_handle, remote_mem, 0, MEM_RELEASE);
+    }
 
     if wait != WAIT_OBJECT_0 {
         return Err("Таймаут загрузки localmulti_bridge.dll в процесс игры".to_string());

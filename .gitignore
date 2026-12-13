@@ -19,3 +19,14 @@ references/
 .claude/
 .cursor/
 .gemini/
+
+# Vendor unpack archives and crate metadata noise (path-deps live under third_party/)
+third_party-sevenz.tgz
+*.tgz
+third_party/**/.github/
+third_party/**/.travis.yml
+third_party/**/.cargo-checksum.json
+third_party/**/.cargo_vcs_info.json
+third_party/**/Cargo.toml.orig
+third_party/**/Cargo.lock
+third_party/**/target/

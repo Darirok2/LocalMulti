@@ -1,0 +1,14 @@
+[package]
+edition = "2021"
+rust-version = "1.70.0"
+name = "nt-time"
+version = "0.8.1"
+license = "Apache-2.0 OR MIT"
+description = "A Windows file time library"
+
+[dependencies]
+time = { path = "../time-0.3.55", default-features = false, features = ["macros"] }
+
+[lib]
+test = false
+bench = false

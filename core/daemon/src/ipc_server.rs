@@ -444,6 +444,20 @@ fn handle_command(
             ),
             Err(e) => (IpcResponse::failure(id, e), false),
         },
+        IpcCommand::SetModSyncEndpoint { endpoint } => {
+            match manager.set_mod_sync_endpoint(endpoint.as_deref()) {
+                Ok(()) => (
+                    IpcResponse::success(
+                        id,
+                        Some(IpcPayload::State {
+                            state: manager.snapshot(),
+                        }),
+                    ),
+                    false,
+                ),
+                Err(e) => (IpcResponse::failure(id, e), false),
+            }
+        }
         IpcCommand::RefreshDiscovery => {
             manager.refresh_discovery();
             (

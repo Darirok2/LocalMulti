@@ -47,6 +47,8 @@
     lastSession: null,
     modProfiles: {},
     customSaveDirs: {},
+    hostTransport: "porthole",
+    hostAdapterIp: "",
   };
   let draftSettings = null;
   let updateResult = {
@@ -71,9 +73,12 @@
   let isSyncingMods = false;
   let isLeavingRoom = false;
   let lastLaunchModeGameId = null;
+  // Simple Mode Steam launch choice per game: "steam" (online, license) or "bridge" (offline LAN).
+  const simpleSteamLaunchChoices = new Map();
   let lastShownSessionError = "";
   let prevSessionStatus = null;
   let isDownloadingBridge = false;
+  let isBusyOverlayVisible = false;
 
   function clampInt(raw, min, max, fallback) {
     const n = Number.parseInt(String(raw ?? ""), 10);
@@ -99,6 +104,10 @@
 
     playerNameInput: document.getElementById("playerNameInput"),
     adapterSelect: document.getElementById("adapterSelect"),
+    sgTransportList: document.getElementById("sgTransportList"),
+    sgTransportHint: document.getElementById("sgTransportHint"),
+    proTransportList: document.getElementById("proTransportList"),
+    proTransportHint: document.getElementById("proTransportHint"),
     loopbackCheck: document.getElementById("loopbackCheck"),
     spawnSecondBtn: document.getElementById("spawnSecondBtn"),
     portholePill: document.getElementById("portholePill"),
@@ -115,6 +124,9 @@
 
     errorBanner: document.getElementById("errorBanner"),
     infoBanner: document.getElementById("infoBanner"),
+    busyOverlay: document.getElementById("busyOverlay"),
+    busyOverlayTitle: document.getElementById("busyOverlayTitle"),
+    busyOverlayDetail: document.getElementById("busyOverlayDetail"),
     crashGuardBanner: document.getElementById("crashGuardBanner"),
     crashGuardTitle: document.getElementById("crashGuardTitle"),
     crashGuardSummary: document.getElementById("crashGuardSummary"),
@@ -146,6 +158,10 @@
     sgModeBadge: document.getElementById("sgModeBadge"),
     sgAntiCheatBadge: document.getElementById("sgAntiCheatBadge"),
     sgLaunchBtn: document.getElementById("sgLaunchBtn"),
+    sgSteamLaunchBlock: document.getElementById("sgSteamLaunchBlock"),
+    sgSteamOnlineBtn: document.getElementById("sgSteamOnlineBtn"),
+    sgSteamLanBtn: document.getElementById("sgSteamLanBtn"),
+    sgSteamLaunchNote: document.getElementById("sgSteamLaunchNote"),
     sgMoreBtn: document.getElementById("sgMoreBtn"),
     sgMoreMenu: document.getElementById("sgMoreMenu"),
     sgRescanBtn: document.getElementById("sgRescanBtn"),
@@ -368,6 +384,11 @@
     setNetDiagWrap: document.getElementById("setNetDiagWrap"),
     setNetDiagSummary: document.getElementById("setNetDiagSummary"),
     setNetDiagList: document.getElementById("setNetDiagList"),
+    avPathsList: document.getElementById("avPathsList"),
+    avAddExclusionsBtn: document.getElementById("avAddExclusionsBtn"),
+    avOpenDefenderBtn: document.getElementById("avOpenDefenderBtn"),
+    avCopyPathsBtn: document.getElementById("avCopyPathsBtn"),
+    avStatusText: document.getElementById("avStatusText"),
 
     paletteFooterActions: document.getElementById("paletteFooterActions"),
     resetPaletteBtn: document.getElementById("resetPaletteBtn"),
@@ -520,6 +541,47 @@
     }
     el.infoBanner.textContent = msg;
     el.infoBanner.classList.remove("hidden");
+  }
+
+  function showBusyOverlay(title, detail) {
+    if (!el.busyOverlay) return;
+    if (el.busyOverlayTitle) {
+      el.busyOverlayTitle.textContent = title || "Выполнение…";
+    }
+    if (el.busyOverlayDetail) {
+      el.busyOverlayDetail.textContent = detail || "Пожалуйста, подождите…";
+    }
+    isBusyOverlayVisible = true;
+    el.busyOverlay.classList.remove("hidden");
+    if (document.activeElement instanceof HTMLElement) {
+      document.activeElement.blur();
+    }
+  }
+
+  function updateBusyOverlay(detail, title) {
+    if (!el.busyOverlay) return;
+    if (title !== undefined && el.busyOverlayTitle) {
+      el.busyOverlayTitle.textContent = title;
+    }
+    if (detail !== undefined && el.busyOverlayDetail) {
+      el.busyOverlayDetail.textContent = detail;
+    }
+  }
+
+  function hideBusyOverlay() {
+    isBusyOverlayVisible = false;
+    if (!el.busyOverlay) return;
+    el.busyOverlay.classList.add("hidden");
+  }
+
+  function isEditableContextTarget(target) {
+    if (!(target instanceof HTMLElement)) return false;
+    if (target.disabled || target.readOnly) return false;
+    const tag = target.tagName;
+    if (tag === "TEXTAREA") return true;
+    if (tag !== "INPUT") return false;
+    const t = (target.type || "text").toLowerCase();
+    return ["text", "search", "url", "email", "password", "number"].includes(t);
   }
 
   function pickMissingSharedBridge(session) {
@@ -898,14 +960,313 @@
     refreshSaveStatus(gameId);
   }
 
+  // --- Connection method (Porthole / Radmin / LAN) ---
+
+  function wantsPortholeTransport() {
+    return String(uiSettings.hostTransport || "porthole") === "porthole";
+  }
+
+  function isNoiseAdapter(adapter) {
+    const name = String(adapter?.name || "").toLowerCase();
+    const ip = String(adapter?.ip || "");
+    // Keep co-op VPN adapters out of the noise filter so direct invites can
+    // prefer Radmin / ZeroTier / SoftEther / Tailscale even on wintun/tap.
+    const isCoopVpn =
+      name.includes("radmin") ||
+      name.includes("zerotier") ||
+      name.includes("hamachi") ||
+      name.includes("tailscale") ||
+      name.includes("logmein") ||
+      name.includes("softether") ||
+      name.includes("nebula") ||
+      name.includes("netbird");
+    if (isCoopVpn) return false;
+    if (/^169\.254\./.test(ip)) return true;
+    return (
+      name.includes("happ") ||
+      name.includes("sing-tun") ||
+      name.includes("outline") ||
+      name.includes("wireguard") ||
+      name.includes("openvpn") ||
+      name.includes("wintun") ||
+      name.includes("tap-windows") ||
+      name.includes("vethernet") ||
+      name.includes("wsl") ||
+      name.includes("hyper-v") ||
+      name.includes("bluetooth")
+    );
+  }
+
+  function isVirtualLanAdapter(adapter) {
+    const name = String(adapter?.name || "").toLowerCase();
+    return (
+      name.includes("radmin") ||
+      name.includes("zerotier") ||
+      name.includes("hamachi") ||
+      name.includes("tailscale") ||
+      name.includes("logmein") ||
+      name.includes("softether") ||
+      name.includes("nebula") ||
+      name.includes("netbird")
+    );
+  }
+
+  function isPrivateLanIp(ip) {
+    return /^(192\.168\.|10\.|172\.(1[6-9]|2\d|3[01])\.)/.test(String(ip || ""));
+  }
+
+  function friendlyAdapterTitle(adapter) {
+    const name = String(adapter?.name || "Адаптер");
+    const lower = name.toLowerCase();
+    if (lower.includes("radmin")) return "Radmin VPN";
+    if (lower.includes("zerotier")) return "ZeroTier";
+    if (lower.includes("hamachi")) return "Hamachi";
+    if (lower.includes("tailscale")) return "Tailscale";
+    if (
+      lower.includes("wi-fi") ||
+      lower.includes("wifi") ||
+      lower.includes("wireless") ||
+      name.includes("Беспровод")
+    ) {
+      return "Wi‑Fi";
+    }
+    if (lower.includes("ethernet")) return "Ethernet";
+    return name;
+  }
+
+  function portholeBadgeInfo() {
+    if (!portholeStatus || !portholeStatus.available) {
+      return { text: "Не найден", cls: "transport-badge-err" };
+    }
+    if (portholeStatus.activeMode === "expose") {
+      return { text: "Туннель активен", cls: "transport-badge-ok" };
+    }
+    if (portholeStatus.activeMode === "connect") {
+      return { text: "Подключён", cls: "transport-badge-ok" };
+    }
+    return { text: "Готов", cls: "transport-badge-ok" };
+  }
+
+  function pickDirectInviteAdapter() {
+    const usable = (adapters || []).filter((a) => a?.ip && !isNoiseAdapter(a));
+    const virtual = usable.find((a) => isVirtualLanAdapter(a));
+    if (virtual) return virtual;
+    const lan = usable.find((a) => isPrivateLanIp(a.ip) && a.isRecommended);
+    if (lan) return lan;
+    const lanAny = usable.find((a) => isPrivateLanIp(a.ip));
+    if (lanAny) return lanAny;
+    return usable.find((a) => a.isRecommended) || usable[0] || null;
+  }
+
+  function describeDirectInviteTarget() {
+    const a = pickDirectInviteAdapter();
+    if (!a) return "Адрес для приглашения появится после обнаружения сети";
+    return "В приглашение попадёт " + friendlyAdapterTitle(a) + " · " + a.ip;
+  }
+
+  function buildTransportOptions() {
+    const ph = portholeBadgeInfo();
+    const directAdapter = pickDirectInviteAdapter();
+    return [
+      {
+        id: "porthole",
+        kind: "porthole",
+        title: "Porthole",
+        subtitle: "Через интернет · без VPN и настройки роутера",
+        badgeText: ph.text,
+        badgeClass: ph.cls,
+        disabled: false,
+      },
+      {
+        id: "direct",
+        kind: "direct",
+        title: "Прямое подключение",
+        subtitle: describeDirectInviteTarget(),
+        badgeText: directAdapter ? "Готово" : "Нет сети",
+        badgeClass: directAdapter ? "transport-badge-ok" : "transport-badge-warn",
+        disabled: false,
+      },
+    ];
+  }
+
+  function selectedTransportId() {
+    return wantsPortholeTransport() ? "porthole" : "direct";
+  }
+
+  function transportHintText(opt) {
+    if (!opt) return "";
+    if (opt.kind === "porthole") {
+      if (!portholeStatus?.available) {
+        return "Porthole CLI не найден. Установите его или выберите прямое подключение.";
+      }
+      return "При создании комнаты туннель откроется сам; в код LM-… попадёт portholeCode.";
+    }
+    return "Локальная сеть, Radmin, ZeroTier и похожие клиенты. Porthole не нужен.";
+  }
+
+  function renderTransportListInto(container, hintEl) {
+    if (!container) return;
+    while (container.firstChild) container.removeChild(container.firstChild);
+    const options = buildTransportOptions();
+    const selectedId = selectedTransportId();
+    const selectedOpt = options.find((o) => o.id === selectedId) || options[0];
+
+    for (const opt of options) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "transport-card" + (opt.id === selectedOpt.id ? " selected" : "");
+      btn.setAttribute("role", "option");
+      btn.setAttribute("aria-selected", opt.id === selectedOpt.id ? "true" : "false");
+      if (opt.disabled) {
+        btn.disabled = true;
+        btn.classList.add("is-disabled");
+      }
+
+      const top = document.createElement("div");
+      top.className = "transport-card-top";
+      const title = document.createElement("span");
+      title.className = "transport-card-title";
+      title.textContent = opt.title;
+      const badge = document.createElement("span");
+      badge.className = "transport-badge " + (opt.badgeClass || "");
+      badge.textContent = opt.badgeText || "";
+      top.appendChild(title);
+      top.appendChild(badge);
+
+      const sub = document.createElement("span");
+      sub.className = "transport-card-sub";
+      sub.textContent = opt.subtitle;
+
+      btn.appendChild(top);
+      btn.appendChild(sub);
+      btn.addEventListener("click", () => {
+        if (opt.disabled) return;
+        setHostTransport(opt.kind);
+      });
+      container.appendChild(btn);
+    }
+
+    if (hintEl) {
+      hintEl.textContent = transportHintText(selectedOpt);
+    }
+  }
+
+  function renderTransportSelectors() {
+    renderTransportListInto(el.sgTransportList, el.sgTransportHint);
+    renderTransportListInto(el.proTransportList, el.proTransportHint);
+  }
+
+  async function setHostTransport(kind) {
+    const nextKind = kind === "direct" ? "direct" : "porthole";
+    const prevKind = String(uiSettings.hostTransport || "porthole");
+    const nextIp = "";
+    const prevIp = String(uiSettings.hostAdapterIp || "");
+    if (prevKind === nextKind && prevIp === nextIp) {
+      renderTransportSelectors();
+      return;
+    }
+    uiSettings.hostTransport = nextKind;
+    uiSettings.hostAdapterIp = nextIp;
+    try {
+      uiSettings = await invoke("save_ui_settings", { newSettings: uiSettings });
+    } catch (err) {
+      showError(String(err));
+    }
+    if (el.adapterSelect && el.adapterSelect.value !== "0.0.0.0") {
+      el.adapterSelect.value = "0.0.0.0";
+      try {
+        await applyProfile();
+      } catch {}
+    }
+    renderTransportSelectors();
+    const game = getSelectedGame();
+    if (game && state?.session && (state.session.status === "hosting" || state.session.status === "joined")) {
+      lastInvitePayloadKey = "";
+      await refreshCurrentInviteCode(game);
+      renderAll();
+    }
+  }
+
+  async function copyInviteNow(successMsg) {
+    const game = getSelectedGame();
+    showError("");
+    try {
+      portholeStatus = await invoke("get_porthole_status");
+    } catch {}
+    lastInvitePayloadKey = "";
+    await refreshCurrentInviteCode(game);
+
+    const hosting = state?.session?.status === "hosting";
+    if (hosting && wantsPortholeTransport()) {
+      if (!portholeStatus?.available) {
+        showError("Porthole не найден — выберите прямое подключение или установите Porthole");
+        return;
+      }
+      if (portholeStatus.activeMode !== "expose" || !portholeStatus.shareCode) {
+        showError("Туннель Porthole ещё не готов — подождите пару секунд и нажмите копировать снова");
+        return;
+      }
+    }
+    if (!currentInviteCode) {
+      showError("Код приглашения ещё не готов");
+      return;
+    }
+    if (!navigator.clipboard) {
+      showError("Буфер обмена недоступен");
+      return;
+    }
+    try {
+      await navigator.clipboard.writeText(currentInviteCode);
+      showInfo(successMsg || "Код приглашения LM-… скопирован — отправьте его другу");
+    } catch {
+      showError("Не удалось скопировать код в буфер обмена");
+    }
+  }
+
+  async function ensurePortholeExposedForHost(sessionPort, gamePort) {
+    try {
+      portholeStatus = await invoke("get_porthole_status");
+    } catch {}
+    if (!portholeStatus?.available) {
+      throw new Error("Porthole CLI не найден");
+    }
+    if (portholeStatus.activeMode === "expose" && portholeStatus.shareCode) {
+      return portholeStatus;
+    }
+    showInfo("Открываю туннель Porthole…");
+    portholeStatus = await invoke("porthole_expose", {
+      port: sessionPort,
+      gamePort,
+    });
+    if (!portholeStatus?.shareCode || portholeStatus.activeMode !== "expose") {
+      throw new Error("Porthole не вернул код туннеля");
+    }
+    return portholeStatus;
+  }
+
+
   // --- Invite Code & Auto-Reconnect ---
+
+  function isTunnelAdapter(adapter) {
+    return isNoiseAdapter(adapter);
+  }
+
+  function pickInviteAdapter() {
+    return pickDirectInviteAdapter();
+  }
 
   function resolveDirectAddrForInvite(session) {
     if (!session?.sessionPort) return session?.hostAddr || null;
+    if (!wantsPortholeTransport()) {
+      const rec = pickDirectInviteAdapter();
+      if (rec?.ip) {
+        return `${rec.ip}:${session.sessionPort}`;
+      }
+    }
     if (session.hostAddr && !session.hostAddr.startsWith("0.0.0.0")) {
       return session.hostAddr;
     }
-    const rec = adapters.find((a) => a.isRecommended) || adapters[0];
+    const rec = pickDirectInviteAdapter();
     if (rec?.ip) {
       return `${rec.ip}:${session.sessionPort}`;
     }
@@ -932,7 +1293,31 @@
     const insp = game.inspection;
     const compat = chooseGameCompatibility(insp);
     const directAddr = resolveDirectAddrForInvite(session);
-    const pCode = portholeStatus?.shareCode || null;
+    // Hosting invites:
+    // - Porthole mode: only use THIS room's expose shareCode.
+    // - Direct mode: keep portholeCode null so friend joins via directAddr.
+    let pCode = null;
+    if (session.status === "hosting") {
+      if (wantsPortholeTransport()) {
+        pCode =
+          portholeStatus?.activeMode === "expose"
+            ? portholeStatus.shareCode || null
+            : null;
+        if (!pCode) {
+          currentInviteCode = "";
+          lastInvitePayloadKey = "";
+          if (el.sgInviteCodeText) {
+            el.sgInviteCodeText.textContent = "Открываю туннель…";
+            el.sgInviteCodeText.title = "";
+          }
+          return;
+        }
+      } else {
+        pCode = null;
+      }
+    } else {
+      pCode = portholeStatus?.shareCode || null;
+    }
     if (!pCode && !directAddr) {
       currentInviteCode = "";
       lastInvitePayloadKey = "";
@@ -1049,12 +1434,13 @@
       showError("Вставьте код приглашения LM-… или SHARE_CODE из Porthole.");
       return;
     }
-    if (isJoiningCode) return;
+    if (isJoiningCode || isBusyOverlayVisible) return;
     isJoiningCode = true;
     if (el.quickInviteJoinBtn) el.quickInviteJoinBtn.disabled = true;
     if (el.portholeJoinBtn) el.portholeJoinBtn.disabled = true;
     showError("");
     showInfo("");
+    showBusyOverlay("Подключение к комнате…", "Проверка кода приглашения…");
 
     try {
       if (code.startsWith("LM-")) {
@@ -1076,6 +1462,7 @@
             }
           }
           try {
+            updateBusyOverlay("Подключение к туннелю Porthole… Подождите несколько секунд");
             portholeStatus = await invoke("porthole_connect", {
               shareCode: payload.portholeCode,
               expectedSessionPort,
@@ -1084,6 +1471,7 @@
               throw new Error("Porthole не выдал локальный порт туннеля");
             }
             const { hostIp, sessionPort } = parseHostPort(portholeStatus.localEndpoint);
+            updateBusyOverlay("Отправка запроса на вход в комнату…");
             state = await invoke("join_room", {
               hostIp,
               sessionPort,
@@ -1094,8 +1482,10 @@
             if (payload.directAddr) {
               appendLog(`Туннель Porthole недоступен (${portholeErr}) — пробую прямой адрес ${payload.directAddr}`);
               showInfo("Туннель Porthole недоступен, пробую прямое подключение по LAN / Radmin VPN…");
+              updateBusyOverlay("Туннель Porthole недоступен — пробую прямое подключение…");
               try {
                 const { hostIp, sessionPort } = parseHostPort(payload.directAddr);
+                updateBusyOverlay("Отправка запроса на вход в комнату…");
                 state = await invoke("join_room", {
                   hostIp,
                   sessionPort,
@@ -1109,15 +1499,30 @@
             }
           }
         } else if (payload.directAddr) {
+          await stopPortholeBestEffort();
           const { hostIp, sessionPort } = parseHostPort(payload.directAddr);
+          updateBusyOverlay("Отправка запроса на вход в комнату…");
           state = await invoke("join_room", {
             hostIp,
             sessionPort,
             gameId: matchedGame.id,
           });
+          appendLog("Прямое подключение по коду LM-… -> " + payload.directAddr);
+        } else {
+          throw new Error("В коде приглашения нет ни Porthole, ни прямого адреса");
         }
-        showInfo(`Подключено к комнате «${payload.roomName}» (${matchedGame.inspection.gameName})`);
-        appendLog(`Вход по коду LM-… в «${matchedGame.inspection.gameName}»`);
+        const via = payload.portholeCode ? "Porthole" : "прямое подключение";
+        // join_room only starts Joining; JoinAccept arrives asynchronously.
+        showInfo(
+          "Запрос на вход в «" +
+            payload.roomName +
+            "» отправлен (" +
+            matchedGame.inspection.gameName +
+            ", " +
+            via +
+            ")…"
+        );
+        appendLog("Вход по коду LM-… в «" + matchedGame.inspection.gameName + "» (" + via + ")");
         renderAll();
         refreshSaveStatus(matchedGame.id);
         return;
@@ -1133,6 +1538,7 @@
       }
       try {
         const expectedSessionPort = clampPort(el.sessionPortInput?.value, 47821);
+        updateBusyOverlay("Подключение к туннелю Porthole… Подождите несколько секунд");
         portholeStatus = await invoke("porthole_connect", {
           shareCode: code,
           expectedSessionPort,
@@ -1141,6 +1547,7 @@
           throw new Error("Porthole не выдал локальный порт туннеля");
         }
         const { hostIp, sessionPort } = parseHostPort(portholeStatus.localEndpoint);
+        updateBusyOverlay("Отправка запроса на вход в комнату…");
         state = await invoke("join_room", {
           hostIp,
           sessionPort,
@@ -1155,6 +1562,7 @@
     } catch (err) {
       showError(String(err));
     } finally {
+      hideBusyOverlay();
       isJoiningCode = false;
       if (el.quickInviteJoinBtn) el.quickInviteJoinBtn.disabled = false;
       if (el.portholeJoinBtn) el.portholeJoinBtn.disabled = false;
@@ -1355,6 +1763,52 @@
     el.sgReconnectBtn.disabled = false;
   }
 
+  function gameHasSteamLaunchChoice(insp) {
+    return Boolean(insp && insp.steamAppId);
+  }
+
+  function defaultSimpleSteamLaunchMode(insp) {
+    if (insp?.hasAntiCheat) return "steam";
+    return chooseGameCompatibility(insp).mode === "steam" ? "steam" : "bridge";
+  }
+
+  function getSimpleSteamLaunchMode(game) {
+    const insp = game.inspection;
+    if (insp?.hasAntiCheat) return "steam";
+    return simpleSteamLaunchChoices.get(game.id) || defaultSimpleSteamLaunchMode(insp);
+  }
+
+  function setSimpleSteamLaunchMode(mode) {
+    const game = getSelectedGame();
+    if (!game || !gameHasSteamLaunchChoice(game.inspection)) return;
+    if (mode === "bridge" && game.inspection.hasAntiCheat) return;
+    simpleSteamLaunchChoices.set(game.id, mode);
+    if (el.launchModeSelect && lastLaunchModeGameId === game.id) {
+      el.launchModeSelect.value = mode;
+    }
+    renderSimpleGameView(game);
+  }
+
+  function renderSimpleSteamLaunchChoice(game) {
+    if (!el.sgSteamLaunchBlock) return;
+    const insp = game.inspection;
+    const visible = gameHasSteamLaunchChoice(insp);
+    el.sgSteamLaunchBlock.classList.toggle("hidden", !visible);
+    if (!visible) return;
+    const mode = getSimpleSteamLaunchMode(game);
+    el.sgSteamOnlineBtn.classList.toggle("active", mode === "steam");
+    el.sgSteamLanBtn.classList.toggle("active", mode === "bridge");
+    el.sgSteamOnlineBtn.setAttribute("aria-pressed", mode === "steam" ? "true" : "false");
+    el.sgSteamLanBtn.setAttribute("aria-pressed", mode === "bridge" ? "true" : "false");
+    el.sgSteamLanBtn.disabled = Boolean(insp.hasAntiCheat);
+    if (el.sgSteamLaunchNote) {
+      el.sgSteamLaunchNote.textContent =
+        mode === "steam"
+          ? "Игра запустится через Steam, как обычно."
+          : "Игра запустится напрямую с LAN-мостом, без запуска через Steam.";
+    }
+  }
+
   function renderSimpleGameView(game) {
     const insp = game.inspection;
     const compat = chooseGameCompatibility(insp);
@@ -1368,6 +1822,7 @@
     el.sgModeBadge.className = `badge ${compat.badgeClass}`;
     el.sgModeBadge.textContent = compat.fullLabel;
     el.sgAntiCheatBadge.classList.toggle("hidden", !insp.hasAntiCheat);
+    renderSimpleSteamLaunchChoice(game);
 
     el.sgProfileVanillaBtn.classList.toggle("active", profile === "vanilla");
     el.sgProfileCoopBtn.classList.toggle("active", profile === "coop");
@@ -1459,12 +1914,19 @@
     }
 
     if (el.sgReconnectBanner) el.sgReconnectBanner.classList.add("hidden");
-    const tunnelLabel =
-      portholeStatus?.activeMode === "expose"
-        ? "Туннель Porthole поднят · Авто-реконнект активен"
-        : portholeStatus?.activeMode === "connect"
-          ? "Подключён через Porthole · Авто-реконнект активен"
-          : "Локальная сеть / Radmin VPN · Авто-реконнект активен";
+    let tunnelLabel;
+    if (portholeStatus?.activeMode === "expose") {
+      tunnelLabel = "Туннель Porthole поднят · Авто-реконнект активен";
+    } else if (portholeStatus?.activeMode === "connect") {
+      tunnelLabel = "Подключён через Porthole · Авто-реконнект активен";
+    } else if (!wantsPortholeTransport()) {
+      const a = pickDirectInviteAdapter();
+      tunnelLabel = a?.ip
+        ? ("Прямое подключение · " + friendlyAdapterTitle(a) + " · Авто-реконнект активен")
+        : "Прямое подключение (LAN / VPN) · Авто-реконнект активен";
+    } else {
+      tunnelLabel = "Локальная сеть / Radmin VPN · Авто-реконнект активен";
+    }
     el.sgActiveSubInfo.textContent = tunnelLabel;
 
     const peers = session.peers || [];
@@ -1980,6 +2442,7 @@
     if (state.bindIp && Array.from(el.adapterSelect.options).some((o) => o.value === state.bindIp)) {
       el.adapterSelect.value = state.bindIp;
     }
+    renderTransportSelectors();
     renderPortholePill();
     renderLibraryGrid();
     if (el.statusDiscoveryPort && state.discoveryPort) {
@@ -2363,6 +2826,69 @@
     }
   }
 
+  // --- Antivirus exclusions (explicit button only) ---
+
+  let avExclusionPaths = [];
+  let isAddingAvExclusions = false;
+
+  function setAvStatus(text, ok) {
+    if (!el.avStatusText) return;
+    el.avStatusText.textContent = text || "";
+    el.avStatusText.classList.toggle("hidden", !text);
+    el.avStatusText.classList.toggle("av-status-ok", Boolean(text) && ok === true);
+    el.avStatusText.classList.toggle("av-status-err", Boolean(text) && ok === false);
+  }
+
+  function renderAvPaths() {
+    if (!el.avPathsList) return;
+    while (el.avPathsList.firstChild) {
+      el.avPathsList.removeChild(el.avPathsList.firstChild);
+    }
+    const labels = ["Папка LocalMulti.exe", "Данные (%LOCALAPPDATA%)"];
+    avExclusionPaths.forEach((p, idx) => {
+      const row = document.createElement("div");
+      row.className = "kv-row";
+      const k = document.createElement("span");
+      k.className = "muted";
+      k.textContent = labels[idx] || "Папка";
+      const v = document.createElement("span");
+      v.className = "mono";
+      v.textContent = p;
+      row.appendChild(k);
+      row.appendChild(v);
+      el.avPathsList.appendChild(row);
+    });
+  }
+
+  async function refreshAvPaths() {
+    try {
+      avExclusionPaths = await invoke("get_av_exclusion_paths");
+      if (el.avAddExclusionsBtn) el.avAddExclusionsBtn.disabled = false;
+    } catch (err) {
+      avExclusionPaths = [];
+      if (el.avAddExclusionsBtn) el.avAddExclusionsBtn.disabled = true;
+      setAvStatus(String(err), false);
+    }
+    renderAvPaths();
+  }
+
+  async function addAvExclusionsNow() {
+    if (isAddingAvExclusions || !el.avAddExclusionsBtn || el.avAddExclusionsBtn.disabled) return;
+    isAddingAvExclusions = true;
+    el.avAddExclusionsBtn.disabled = true;
+    setAvStatus("Подтвердите запрос прав администратора (UAC)…", null);
+    try {
+      const res = await invoke("add_av_exclusions");
+      setAvStatus(res.message, true);
+      appendLog("Папки LocalMulti добавлены в исключения Защитника Windows");
+    } catch (err) {
+      setAvStatus(String(err), false);
+    } finally {
+      isAddingAvExclusions = false;
+      el.avAddExclusionsBtn.disabled = false;
+    }
+  }
+
   async function leaveOrCloseActiveRoom() {
     if (isLeavingRoom) return;
     isLeavingRoom = true;
@@ -2416,7 +2942,11 @@
     // Simple Mode Sidebar & Host actions
     el.sgLaunchBtn.addEventListener("click", () => {
       const game = getSelectedGame();
-      if (game) launchSelectedGame(chooseGameCompatibility(game.inspection).mode);
+      if (!game) return;
+      const mode = gameHasSteamLaunchChoice(game.inspection)
+        ? getSimpleSteamLaunchMode(game)
+        : chooseGameCompatibility(game.inspection).mode;
+      launchSelectedGame(mode);
     });
     el.sgMoreBtn.addEventListener("click", (e) => {
       e.stopPropagation();
@@ -2456,6 +2986,12 @@
         uiSettings = await invoke("save_ui_settings", { newSettings: uiSettings });
       } catch {}
     };
+    if (el.sgSteamOnlineBtn) {
+      el.sgSteamOnlineBtn.addEventListener("click", () => setSimpleSteamLaunchMode("steam"));
+    }
+    if (el.sgSteamLanBtn) {
+      el.sgSteamLanBtn.addEventListener("click", () => setSimpleSteamLaunchMode("bridge"));
+    }
     el.sgProfileVanillaBtn.addEventListener("click", () => setGameModProfile("vanilla"));
     el.sgProfileCoopBtn.addEventListener("click", () => setGameModProfile("coop"));
     el.sgAddModBtn.addEventListener("click", importModForSelectedGame);
@@ -2632,38 +3168,75 @@
       );
     }
 
-    el.sgHostBtn.addEventListener("click", async () => {
+    async function hostRoomWithOverlay({
+      button,
+      idleLabel,
+      roomName,
+      maxPlayers,
+      sessionPort,
+      gamePort,
+      logCreated,
+      directLog,
+    }) {
       const game = getSelectedGame();
-      if (!game || el.sgHostBtn.disabled) return;
+      if (!game || !button || button.disabled || isBusyOverlayVisible) return;
       showError("");
       showInfo("");
-      el.sgHostBtn.disabled = true;
-      el.sgHostBtn.textContent = "Создание…";
+      button.disabled = true;
+      button.textContent = "Создание…";
+      showBusyOverlay("Создание комнаты…", "Запуск локальной сессии…");
       try {
-        const roomName = el.sgRoomNameInput.value.trim() || "Локальная комната";
-        const sessionPort = clampPort(el.sessionPortInput?.value, 47821);
-        const gamePort = clampPort(el.gamePortInput?.value, 47584);
         state = await invoke("host_room", {
           gameId: game.id,
           roomName,
-          maxPlayers: 8,
+          maxPlayers,
           sessionPort,
         });
-        if (portholeStatus?.available && !portholeStatus.activeMode) {
-          try {
-            portholeStatus = await invoke("porthole_expose", {
-              port: sessionPort,
-              gamePort,
-            });
-          } catch {}
+        if (logCreated) {
+          appendLog("Комната создана");
         }
+        lastInvitePayloadKey = "";
+        currentInviteCode = "";
+        if (wantsPortholeTransport()) {
+          try {
+            updateBusyOverlay("Открытие туннеля Porthole… Подождите несколько секунд");
+            await ensurePortholeExposedForHost(sessionPort, gamePort);
+            appendLog("Туннель Porthole открыт: код " + (portholeStatus.shareCode || "?"));
+          } catch (err) {
+            showError("Комната создана, но туннель Porthole не открылся: " + err);
+          }
+        } else {
+          try {
+            portholeStatus = await invoke("get_porthole_status");
+          } catch {}
+          appendLog(directLog);
+        }
+        updateBusyOverlay("Подготовка кода приглашения LM-…");
+        await refreshCurrentInviteCode(game);
         renderAll();
       } catch (err) {
         showError(String(err));
       } finally {
-        el.sgHostBtn.disabled = false;
-        el.sgHostBtn.textContent = "Создать комнату и код";
+        hideBusyOverlay();
+        button.disabled = false;
+        button.textContent = idleLabel;
       }
+    }
+
+    el.sgHostBtn.addEventListener("click", () => {
+      const roomName = el.sgRoomNameInput.value.trim() || "Локальная комната";
+      const sessionPort = clampPort(el.sessionPortInput?.value, 47821);
+      const gamePort = clampPort(el.gamePortInput?.value, 47584);
+      hostRoomWithOverlay({
+        button: el.sgHostBtn,
+        idleLabel: "Создать комнату и код",
+        roomName,
+        maxPlayers: 8,
+        sessionPort,
+        gamePort,
+        logCreated: false,
+        directLog: "Комната создана для прямого подключения (без Porthole)",
+      });
     });
 
     el.sgRefreshLanBtn.addEventListener("click", async () => {
@@ -2676,12 +3249,7 @@
     });
 
     el.sgCopyInviteBtn.addEventListener("click", async () => {
-      if (currentInviteCode && navigator.clipboard) {
-        try {
-          await navigator.clipboard.writeText(currentInviteCode);
-          showInfo("Код приглашения LM-… скопирован — отправьте его другу");
-        } catch {}
-      }
+      await copyInviteNow("Код приглашения LM-… скопирован — отправьте его другу");
     });
     el.sgLeaveCloseBtn.addEventListener("click", leaveOrCloseActiveRoom);
     el.sgSyncModsBtn.addEventListener("click", syncModsNow);
@@ -2720,29 +3288,23 @@
     el.rescanGameBtn.addEventListener("click", rescanSelectedGame);
     el.removeGameBtn.addEventListener("click", removeSelectedGame);
 
-    el.hostRoomBtn.addEventListener("click", async () => {
-      const game = getSelectedGame();
-      if (!game || el.hostRoomBtn.disabled) return;
-      el.hostRoomBtn.disabled = true;
-      showError("");
-      try {
-        const maxPlayers = clampInt(el.maxPlayersInput.value, 2, 16, 4);
-        const sessionPort = clampPort(el.sessionPortInput.value, 47821);
-        el.maxPlayersInput.value = String(maxPlayers);
-        el.sessionPortInput.value = String(sessionPort);
-        state = await invoke("host_room", {
-          gameId: game.id,
-          roomName: el.roomNameInput.value.trim() || "Локальная комната",
-          maxPlayers,
-          sessionPort,
-        });
-        appendLog(`Комната "${el.roomNameInput.value.trim()}" создана`);
-        renderAll();
-      } catch (err) {
-        showError(String(err));
-      } finally {
-        el.hostRoomBtn.disabled = false;
-      }
+    el.hostRoomBtn.addEventListener("click", () => {
+      const maxPlayers = clampInt(el.maxPlayersInput.value, 2, 16, 4);
+      const sessionPort = clampPort(el.sessionPortInput.value, 47821);
+      const gamePort = clampPort(el.gamePortInput?.value, 47584);
+      el.maxPlayersInput.value = String(maxPlayers);
+      el.sessionPortInput.value = String(sessionPort);
+      const roomName = el.roomNameInput.value.trim() || "Локальная комната";
+      hostRoomWithOverlay({
+        button: el.hostRoomBtn,
+        idleLabel: "Создать комнату",
+        roomName,
+        maxPlayers,
+        sessionPort,
+        gamePort,
+        logCreated: true,
+        directLog: "Прямой режим: Porthole не открываем",
+      });
     });
 
     el.refreshRoomsBtn.addEventListener("click", async () => {
@@ -2756,10 +3318,12 @@
 
     el.directJoinBtn.addEventListener("click", async () => {
       const game = getSelectedGame();
-      if (!game || el.directJoinBtn.disabled) return;
+      if (!game || el.directJoinBtn.disabled || isBusyOverlayVisible) return;
       el.directJoinBtn.disabled = true;
       showError("");
+      showBusyOverlay("Подключение к комнате…", "Соединение по прямому адресу…");
       try {
+        await stopPortholeBestEffort();
         const { hostIp, sessionPort } = parseHostPort(el.directIpInput.value);
         state = await invoke("join_room", {
           hostIp,
@@ -2771,6 +3335,7 @@
       } catch (err) {
         showError(String(err));
       } finally {
+        hideBusyOverlay();
         el.directJoinBtn.disabled = false;
       }
     });
@@ -2781,32 +3346,34 @@
 
     if (el.copyInviteBtnPro) {
       el.copyInviteBtnPro.addEventListener("click", async () => {
-        if (currentInviteCode && navigator.clipboard) {
-          try {
-            await navigator.clipboard.writeText(currentInviteCode);
-            showInfo("Код приглашения LM-… скопирован");
-          } catch {}
-        }
+        await copyInviteNow("Код приглашения LM-… скопирован");
       });
     }
 
     el.portholeExposeBtn.addEventListener("click", async () => {
       const port = state?.session?.sessionPort;
-      if (!port || el.portholeExposeBtn.disabled) return;
+      if (!port || el.portholeExposeBtn.disabled || isBusyOverlayVisible) return;
       el.portholeExposeBtn.disabled = true;
       showError("");
+      showBusyOverlay(
+        "Открытие туннеля Porthole…",
+        "Подключение к сети Porthole… Подождите несколько секунд"
+      );
       try {
         const gamePort = clampPort(el.gamePortInput?.value, 47584);
         portholeStatus = await invoke("porthole_expose", { port, gamePort });
         appendLog(
           portholeStatus.gameEndpoint
-            ? `Туннель Porthole открыт: код ${portholeStatus.shareCode} (порт игры ${portholeStatus.gameEndpoint})`
-            : `Туннель Porthole открыт: код ${portholeStatus.shareCode}`
+            ? ("Туннель Porthole открыт: код " + portholeStatus.shareCode + " (порт игры " + portholeStatus.gameEndpoint + ")")
+            : ("Туннель Porthole открыт: код " + portholeStatus.shareCode)
         );
+        lastInvitePayloadKey = "";
+        await refreshCurrentInviteCode(getSelectedGame());
         renderAll();
       } catch (err) {
         showError(String(err));
       } finally {
+        hideBusyOverlay();
         el.portholeExposeBtn.disabled = false;
       }
     });
@@ -3045,7 +3612,25 @@
     el.settingsModal.addEventListener("click", (e) => {
       if (e.target === el.settingsModal) closeSettingsModal();
     });
+    document.addEventListener("contextmenu", (e) => {
+      if (isBusyOverlayVisible || !isEditableContextTarget(e.target)) {
+        e.preventDefault();
+      }
+    });
     document.addEventListener("keydown", (e) => {
+      const key = (e.key || "").toLowerCase();
+      if (
+        e.key === "F5" ||
+        ((e.ctrlKey || e.metaKey) && (key === "r" || key === "p" || key === "s")) ||
+        (e.altKey && (e.key === "ArrowLeft" || e.key === "ArrowRight"))
+      ) {
+        e.preventDefault();
+        return;
+      }
+      if (isBusyOverlayVisible) {
+        e.preventDefault();
+        return;
+      }
       if (e.key === "Escape" && !el.settingsModal.classList.contains("hidden")) {
         closeSettingsModal();
       }
@@ -3179,6 +3764,33 @@
     if (el.setRunNetDiagBtn) {
       el.setRunNetDiagBtn.addEventListener("click", () => runNetworkSelfTest(el.setRunNetDiagBtn));
     }
+    if (el.avAddExclusionsBtn) {
+      el.avAddExclusionsBtn.addEventListener("click", addAvExclusionsNow);
+    }
+    if (el.avOpenDefenderBtn) {
+      el.avOpenDefenderBtn.addEventListener("click", async () => {
+        try {
+          await invoke("open_defender_settings");
+        } catch (err) {
+          setAvStatus(String(err), false);
+        }
+      });
+    }
+    if (el.avCopyPathsBtn) {
+      el.avCopyPathsBtn.addEventListener("click", async () => {
+        if (!avExclusionPaths.length || !navigator.clipboard) {
+          setAvStatus("Нет путей для копирования", false);
+          return;
+        }
+        try {
+          await navigator.clipboard.writeText(avExclusionPaths.join("\r\n"));
+          setAvStatus("Пути скопированы — вставьте их в исключения вашего антивируса", true);
+        } catch {
+          setAvStatus("Не удалось скопировать пути в буфер обмена", false);
+        }
+      });
+    }
+    refreshAvPaths();
     if (el.crashDismissBtn) {
       el.crashDismissBtn.addEventListener("click", hideCrashGuard);
     }
@@ -3276,7 +3888,20 @@
     // Load UI settings before bootstrap render
     try {
       const loaded = await invoke("get_ui_settings");
-      if (loaded) uiSettings = loaded;
+      if (loaded) {
+        uiSettings = loaded;
+        if (uiSettings.hostTransport !== "porthole" && uiSettings.hostTransport !== "direct") {
+          uiSettings.hostTransport = "porthole";
+        }
+        if (uiSettings.hostTransport === "direct") {
+          uiSettings.hostAdapterIp = "";
+        } else if (typeof uiSettings.hostAdapterIp === "string" && uiSettings.hostAdapterIp) {
+          uiSettings.hostTransport = "direct";
+          uiSettings.hostAdapterIp = "";
+        } else if (typeof uiSettings.hostAdapterIp !== "string") {
+          uiSettings.hostAdapterIp = "";
+        }
+      }
     } catch {}
     applySettingsToUi();
 

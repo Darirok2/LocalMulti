@@ -1,0 +1,10 @@
+[package]
+name = "filetime_creation"
+version = "0.2.0"
+edition = "2018"
+license = "MIT/Apache-2.0"
+description = "Minimal stub of filetime_creation for LocalMulti offline builds"
+
+[lib]
+test = false
+bench = false

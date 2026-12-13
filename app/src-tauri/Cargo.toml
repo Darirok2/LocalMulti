@@ -13,6 +13,7 @@ tauri-build = { version = "2", features = [] }
 [dependencies]
 base64 = "0.23"
 flate2 = "1.1"
+sevenz-rust = { path = "../../third_party/sevenz-rust-0.6.1", default-features = false }
 localmulti-protocol = { path = "../../core/protocol" }
 localmulti-photon = { path = "../../core/photon" }
 serde = { version = "1.0", features = ["derive"] }
@@ -20,6 +21,7 @@ serde_json = "1.0"
 tauri = { version = "2", features = ["tray-icon"] }
 windows-sys = { version = "0.52", features = [
     "Win32_Foundation",
+    "Win32_Globalization",
     "Win32_Networking_WinHttp",
     "Win32_Security",
     "Win32_System_Diagnostics_Debug",

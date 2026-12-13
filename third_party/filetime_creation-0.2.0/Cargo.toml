@@ -1,0 +1,16 @@
+[package]
+edition = "2018"
+name = "filetime_creation"
+version = "0.2.0"
+license = "MIT/Apache-2.0"
+description = "An enhanced version of filetime, which can set file creation time"
+
+[dependencies]
+filetime = { path = "../filetime-0.2.30" }
+
+[target."cfg(windows)".dependencies]
+windows-sys = { version = "0.52.0", features = ["Win32_Foundation", "Win32_Storage_FileSystem"] }
+
+[lib]
+test = false
+bench = false

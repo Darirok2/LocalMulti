@@ -725,3 +725,50 @@ input:focus-visible {
     stroke-dashoffset: 0;
   }
 }
+
+/* Opt-in Defender exclusions */
+.error-toast,
+.info-toast {
+  white-space: pre-line;
+  overflow-wrap: anywhere;
+}
+
+.info-toast {
+  position: relative;
+  z-index: 3;
+  margin: 6px 26px 0;
+  padding: 8px 12px;
+  border-radius: 5px;
+  background: rgba(34, 197, 94, 0.12);
+  border: 1px solid rgba(34, 197, 94, 0.45);
+  color: #86EFAC;
+  font-size: 12px;
+}
+
+.av-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 7px 10px;
+  background: var(--input);
+  border: 1px solid var(--border);
+  border-radius: 5px;
+}
+
+.av-row-text {
+  font-size: 11.5px;
+  line-height: 1.35;
+  color: var(--text-secondary);
+}
+
+.av-row-actions {
+  display: flex;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.btn-compact {
+  padding: 5px 10px;
+  font-size: 12px;
+}

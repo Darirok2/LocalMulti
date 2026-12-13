@@ -28,7 +28,8 @@ const BEACON_INTERVAL: Duration = Duration::from_millis(1500);
 const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(2);
 const ROOM_TTL: Duration = Duration::from_secs(12);
 const PEER_TIMEOUT: Duration = Duration::from_secs(25);
-const JOIN_TIMEOUT: Duration = Duration::from_secs(6);
+const JOIN_TIMEOUT: Duration = Duration::from_secs(12);
+const JOIN_RETRY_INTERVAL: Duration = Duration::from_millis(1000);
 const RECONNECT_INTERVAL: Duration = Duration::from_secs(3);
 const MAX_RECONNECT_ATTEMPTS: u8 = 10;
 const MAX_SHARED_SAVE_BYTES: u64 = 100 * 1024 * 1024;
@@ -144,6 +145,7 @@ enum ActiveSession {
         game_id: String,
         game_name: String,
         started_at: Instant,
+        last_request_at: Instant,
     },
     Reconnecting {
         room_id: String,
@@ -188,6 +190,8 @@ pub struct SessionManager {
     games: Vec<GameProfile>,
     discovered_rooms: BTreeMap<String, DiscoveredRoomEntry>,
     active: ActiveSession,
+    /// When joining through Porthole, TCP sync may listen on a remapped local port.
+    mod_sync_endpoint_override: Option<(Ipv4Addr, u16)>,
     dirty: bool,
 }
 
@@ -256,6 +260,7 @@ impl SessionManager {
             active: ActiveSession::Idle {
                 error_message: None,
             },
+            mod_sync_endpoint_override: None,
             dirty: false,
         };
 
@@ -555,6 +560,43 @@ impl SessionManager {
         Ok(crate::inspector::clean_display_path(&dir))
     }
 
+    pub fn set_mod_sync_endpoint(&mut self, endpoint: Option<&str>) -> Result<(), String> {
+        self.mod_sync_endpoint_override = match endpoint {
+            None => None,
+            Some(raw) => {
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    None
+                } else {
+                    let (ip_s, port_s) = trimmed.split_once(':').ok_or_else(|| {
+                        "Некорректный TCP-адрес канала передачи (ожидается ip:port)".to_string()
+                    })?;
+                    let ip: Ipv4Addr = ip_s
+                        .trim()
+                        .parse()
+                        .map_err(|_| format!("Некорректный IP канала передачи: {ip_s}"))?;
+                    let port: u16 = port_s
+                        .trim()
+                        .parse()
+                        .map_err(|_| format!("Некорректный порт канала передачи: {port_s}"))?;
+                    if port < 1024 {
+                        return Err("Порт канала передачи должен быть >= 1024".to_string());
+                    }
+                    Some((ip, port))
+                }
+            }
+        };
+        Ok(())
+    }
+
+    fn resolve_mod_sync_target(&self, host_ip: &str, mod_sync_port: u16) -> (String, u16) {
+        if let Some((ip, port)) = self.mod_sync_endpoint_override {
+            (ip.to_string(), port)
+        } else {
+            (host_ip.to_string(), mod_sync_port)
+        }
+    }
+
     pub fn sync_mods_from_host(&mut self) -> Result<Vec<String>, String> {
         let (host_ip, game_id, mod_diff, sync_port, host_manifest) = match &self.active {
             ActiveSession::Joined {
@@ -585,7 +627,8 @@ impl SessionManager {
         }
 
         let dest_dir = game_mod_library_dir(self.storage.data_dir(), &game_id)?;
-        let synced = sync_missing_mods(&host_ip, sync_port, &host_manifest, &diff, &dest_dir)?;
+        let (sync_ip, sync_port) = self.resolve_mod_sync_target(&host_ip, sync_port);
+        let synced = sync_missing_mods(&sync_ip, sync_port, &host_manifest, &diff, &dest_dir)?;
 
         let game_dir = self
             .games
@@ -678,6 +721,23 @@ impl SessionManager {
                 .map_err(|e| format!("Не удалось открыть порт сессии: {e}"))?;
         }
 
+        // Tunnels such as Porthole deliver joiners from loopback. On Windows a UDP socket
+        // bound to one adapter address (LAN / Radmin VPN) neither receives datagrams from
+        // 127.0.0.1 nor can reply to them, so a host pinned to an adapter IP silently drops
+        // every tunnelled JoinRequest. Listen on all interfaces while hosting; the chosen
+        // adapter address is still advertised and used for mod sync.
+        let effective_ip = self.transport.effective_bind_ip();
+        if !effective_ip.is_unspecified() && !effective_ip.is_loopback() {
+            self.transport
+                .update_network(
+                    Ipv4Addr::UNSPECIFIED,
+                    self.transport.local_session_port(),
+                    self.broadcast_addrs.clone(),
+                    self.local_loopback_discovery,
+                )
+                .map_err(|e| format!("Не удалось открыть порт сессии для туннеля: {e}"))?;
+        }
+
         let mut room_bytes = [0u8; 6];
         rand::thread_rng().fill_bytes(&mut room_bytes);
         let room_id = hex_encode(&room_bytes);
@@ -688,7 +748,11 @@ impl SessionManager {
             local_lib.as_deref(),
             &game.inspection.mod_manifest,
         );
-        let mod_sync_server = ModSyncServer::start(self.bind_ip, allowlist).ok();
+        // Bind on all interfaces: Porthole forwards TCP to 127.0.0.1, and a socket
+        // pinned to a LAN/Radmin adapter IP is unreachable from loopback on Windows.
+        // Do not swallow bind failures: a host without ModSync silently breaks mod/save
+        // transfers for every joiner.
+        let mod_sync_server = Some(ModSyncServer::start(Ipv4Addr::UNSPECIFIED, allowlist)?);
 
         self.active = ActiveSession::Hosting {
             room_id,
@@ -773,11 +837,13 @@ impl SessionManager {
         let host_addr = SocketAddr::V4(SocketAddrV4::new(parsed_ip, session_port));
         self.send_join_request_for_game(host_addr, &game)?;
 
+        let started = Instant::now();
         self.active = ActiveSession::Joining {
             host_addr,
             game_id: game.id,
             game_name: game.inspection.game_name,
-            started_at: Instant::now(),
+            started_at: started,
+            last_request_at: started,
         };
         self.dirty = true;
         Ok(())
@@ -891,8 +957,9 @@ impl SessionManager {
 
         let dest_dir = self.storage.data_dir().join("saves").join("_incoming");
         let dest_name = format!("{game_id}.lmsave");
+        let (sync_ip, sync_port) = self.resolve_mod_sync_target(&host_ip, sync_port);
         let out_path = download_single_file(
-            &host_ip,
+            &sync_ip,
             sync_port,
             SHARED_SAVE_SYNC_KEY,
             &offer.sha256,
@@ -982,8 +1049,9 @@ impl SessionManager {
         };
 
         let dest_dir = self.storage.data_dir().join("tmp");
+        let (sync_ip, sync_port) = self.resolve_mod_sync_target(&host_ip, sync_port);
         let out_path = download_single_file(
-            &host_ip,
+            &sync_ip,
             sync_port,
             sync_key,
             &offer.sha256,
@@ -1059,13 +1127,24 @@ impl SessionManager {
                     }
                 }
             }
-            ActiveSession::Joining { started_at, .. } => {
+            ActiveSession::Joining {
+                host_addr,
+                game_id,
+                game_name,
+                started_at,
+                last_request_at,
+            } => {
                 if now.duration_since(*started_at) >= JOIN_TIMEOUT {
                     self.active = ActiveSession::Idle {
                         error_message: Some("Таймаут подключения к комнате".to_string()),
                     };
                     logs.push("Таймаут подключения к комнате".to_string());
                     self.dirty = true;
+                } else if now.duration_since(*last_request_at) >= JOIN_RETRY_INTERVAL {
+                    // A single UDP JoinRequest can be lost while a tunnel (Porthole/VPN)
+                    // is still establishing its path, so retransmit until accepted.
+                    *last_request_at = now;
+                    retry_target = Some((*host_addr, game_id.clone(), game_name.clone()));
                 }
             }
             ActiveSession::Reconnecting {
@@ -1281,9 +1360,14 @@ impl SessionManager {
                         (Some(a), Some(b)) => a == b,
                         _ => false,
                     };
+                    // Name-only match is a last resort for non-Steam titles that lack
+                    // app ids. Never accept a different Steam app just because the
+                    // display names collide.
                     let same_game = *hosted_game_id == game_id
                         || same_app_id
-                        || game_name.eq_ignore_ascii_case(&client_game_name);
+                        || (hosted_app_id.is_none()
+                            && client_app_id.is_none()
+                            && game_name.eq_ignore_ascii_case(&client_game_name));
 
                     if !same_game {
                         let _ = self.transport.send_packet(
@@ -1725,6 +1809,7 @@ impl SessionManager {
             }
             _ => {}
         }
+        self.mod_sync_endpoint_override = None;
         self.active = ActiveSession::Idle {
             error_message: None,
         };
@@ -1807,6 +1892,71 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("localmulti_session_{label}_{nanos}"));
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn joining_client_retransmits_request_until_host_is_ready() {
+        let root_a = temp_dir("retry_host");
+        let root_b = temp_dir("retry_client");
+        let game_a = root_a.join("SynthRetryGame");
+        let game_b = root_b.join("SynthRetryGame");
+        fs::create_dir_all(&game_a).unwrap();
+        fs::create_dir_all(&game_b).unwrap();
+        fs::write(game_a.join("SynthRetryGame.exe"), b"exe").unwrap();
+        fs::write(game_b.join("SynthRetryGame.exe"), b"exe").unwrap();
+
+        let storage_a = ConfigStorage::new(root_a.join("data")).unwrap();
+        let storage_b = ConfigStorage::new(root_b.join("data")).unwrap();
+        let mut mgr_a = SessionManager::new(storage_a, 48030, 48031).unwrap();
+        let mut mgr_b = SessionManager::new(storage_b, 48030, 48032).unwrap();
+        mgr_a
+            .set_profile("HostPlayer".into(), "127.0.0.1".into(), vec![], false)
+            .unwrap();
+        mgr_b
+            .set_profile("ClientPlayer".into(), "127.0.0.1".into(), vec![], false)
+            .unwrap();
+        let profile_a = mgr_a.add_game(game_a.to_str().unwrap()).unwrap();
+        let profile_b = mgr_b.add_game(game_b.to_str().unwrap()).unwrap();
+        let host_port = mgr_a.local_session_port();
+
+        // The first JoinRequest arrives before the room exists (tunnel still warming up)
+        // and is ignored; the client must keep retrying instead of timing out.
+        mgr_b
+            .join_room("127.0.0.1", host_port, &profile_b.id)
+            .unwrap();
+        mgr_a.tick();
+        mgr_b.tick();
+        mgr_a
+            .host_room(&profile_a.id, "Retry".into(), 4, host_port)
+            .unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline && mgr_b.snapshot().session.status != "joined" {
+            mgr_a.tick();
+            mgr_b.tick();
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(mgr_b.snapshot().session.status, "joined");
+        assert_eq!(mgr_a.local_session_port(), host_port);
+
+        let _ = fs::remove_dir_all(&root_a);
+        let _ = fs::remove_dir_all(&root_b);
+    }
+
+    #[test]
+    fn mod_sync_override_redirects_download_target() {
+        let root = temp_dir("mod_sync_override");
+        let storage = ConfigStorage::new(root.join("data")).unwrap();
+        let mut mgr = SessionManager::new(storage, 48110, 48111).unwrap();
+        assert!(mgr.set_mod_sync_endpoint(Some("127.0.0.1:61234")).is_ok());
+        let (ip, port) = mgr.resolve_mod_sync_target("198.51.100.20", 51008);
+        assert_eq!(ip, "127.0.0.1");
+        assert_eq!(port, 61234);
+        assert!(mgr.set_mod_sync_endpoint(None).is_ok());
+        let (ip2, port2) = mgr.resolve_mod_sync_target("198.51.100.20", 51008);
+        assert_eq!(ip2, "198.51.100.20");
+        assert_eq!(port2, 51008);
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

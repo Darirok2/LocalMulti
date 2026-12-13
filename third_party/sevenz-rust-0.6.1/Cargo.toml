@@ -1,0 +1,28 @@
+[package]
+edition = "2021"
+rust-version = "1.70.0"
+name = "sevenz-rust"
+version = "0.6.1"
+description = "A 7z decompressor/compressor written in pure rust"
+license = "Apache-2.0"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+test = false
+bench = false
+doctest = false
+
+[dependencies]
+bit-set = { path = "../bit-set-0.6.0" }
+byteorder = "1.5"
+crc = { path = "../crc-3.4.0" }
+filetime_creation = { path = "../filetime_creation-stub" }
+lzma-rust = { path = "../lzma-rust-0.1.7", default-features = false }
+nt-time = { path = "../nt-time-stub" }
+sha2 = "0.10"
+
+[features]
+default = []
+compress = ["lzma-rust/encoder"]
+aes256 = []
+bzip2 = []

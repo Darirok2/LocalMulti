@@ -1,0 +1,25 @@
+[package]
+edition = "2021"
+rust-version = "1.67.0"
+name = "time"
+version = "0.3.55"
+license = "MIT OR Apache-2.0"
+description = "Date and time library. Fully interoperable with the standard library. Mostly compatible with #![no_std]."
+
+[dependencies]
+deranged = { path = "../deranged-0.5.9", default-features = false, features = ["powerfmt"] }
+num-conv = { path = "../num-conv-0.2.2" }
+powerfmt = { path = "../powerfmt-0.2.1" }
+time-core = { path = "../time-core-0.1.9" }
+
+[features]
+default = ["std"]
+std = ["deranged/std"]
+macros = []
+formatting = []
+parsing = []
+serde = []
+
+[lib]
+test = false
+bench = false

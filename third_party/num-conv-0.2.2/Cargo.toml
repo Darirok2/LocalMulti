@@ -1,0 +1,10 @@
+[package]
+edition = "2021"
+name = "num-conv"
+version = "0.2.2"
+license = "MIT OR Apache-2.0"
+description = "num-conv"
+
+[lib]
+test = false
+bench = false

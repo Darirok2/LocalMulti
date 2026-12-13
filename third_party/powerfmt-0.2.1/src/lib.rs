@@ -1,0 +1,22 @@
+#![allow(clippy::all)]
+#![allow(dead_code)]
+#![allow(unused)]
+#![allow(unused_imports)]
+#![allow(unused_variables)]
+#![allow(unexpected_cfgs)]
+#![allow(mismatched_lifetime_syntaxes)]
+//! `powerfmt` is a library that provides utilities for formatting values. Specifically, it makes it
+//! significantly easier to support filling to a minimum width with alignment, avoid heap
+//! allocation, and avoid repetitive calculations.
+
+#![cfg_attr(not(feature = "std"), no_std)]
+#![cfg_attr(docsrs, feature(doc_cfg, rustc_attrs))]
+#![cfg_attr(docsrs, allow(internal_features))]
+
+#[cfg(feature = "alloc")]
+extern crate alloc;
+
+pub mod buf;
+pub mod ext;
+pub mod smart_display;
+mod smart_display_impls;

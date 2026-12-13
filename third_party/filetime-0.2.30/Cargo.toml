@@ -1,0 +1,14 @@
+[package]
+edition = "2018"
+name = "filetime"
+version = "0.2.30"
+license = "MIT/Apache-2.0"
+description = "timestamps"
+[target."cfg(unix)".dependencies]
+libc = "0.2.27"
+[target."cfg(windows)".dependencies]
+windows-sys = { version = "0.52.0", features = ["Win32_Foundation", "Win32_Storage_FileSystem"] }
+
+[lib]
+test = false
+bench = false

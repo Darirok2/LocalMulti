@@ -1,0 +1,10 @@
+[package]
+edition = "2021"
+name = "time-core"
+version = "0.1.9"
+license = "MIT OR Apache-2.0"
+description = "time-core"
+
+[lib]
+test = false
+bench = false

@@ -46,7 +46,45 @@
     finishedPathText: document.getElementById("finishedPathText"),
     finishCloseBtn: document.getElementById("finishCloseBtn"),
     launchAppBtn: document.getElementById("launchAppBtn"),
+
+    infoBox: document.getElementById("infoBox"),
+    avExcludeBtn: document.getElementById("avExcludeBtn"),
+    avExcludeFinishBtn: document.getElementById("avExcludeFinishBtn"),
+    avOpenDefenderBtn: document.getElementById("avOpenDefenderBtn"),
   };
+
+  let installedDir = "";
+  let isAddingAvExclusions = false;
+
+  function showInfo(msg) {
+    if (!el.infoBox) return;
+    el.infoBox.textContent = msg || "";
+    el.infoBox.classList.toggle("hidden", !msg);
+  }
+
+  // Explicit button only: never called automatically during install.
+  async function addAvExclusions(button) {
+    if (isAddingAvExclusions || isInstalling || !button || button.disabled) return;
+    const dir = installedDir || el.installDirInput.value.trim();
+    if (!dir) {
+      showError("Сначала укажите папку установки");
+      return;
+    }
+    isAddingAvExclusions = true;
+    button.disabled = true;
+    showError("");
+    showInfo("Подтвердите запрос прав администратора (UAC)…");
+    try {
+      const res = await invoke("add_av_exclusions", { installDir: dir });
+      showInfo(res.message);
+    } catch (err) {
+      showInfo("");
+      showError(String(err));
+    } finally {
+      isAddingAvExclusions = false;
+      button.disabled = false;
+    }
+  }
 
   function showError(msg) {
     if (!msg) {
@@ -60,6 +98,7 @@
 
   function goToStep(stepNum) {
     currentStep = stepNum;
+    showInfo("");
     el.stepPages.forEach((page, idx) => {
       page.classList.toggle("active", idx + 1 === stepNum);
     });
@@ -104,6 +143,7 @@
     try {
       const result = await invoke("start_install", { options });
       installedExecutable = result.executablePath;
+      installedDir = result.installDir;
       el.finishedPathText.textContent = `Установлено в: ${result.installDir}`;
       updateProgressUI(4, 100, "Установка успешно завершена!");
 
@@ -122,10 +162,37 @@
     }
   }
 
+  function isEditableContextTarget(target) {
+    if (!(target instanceof HTMLElement)) return false;
+    if (target.disabled || target.readOnly) return false;
+    const tag = target.tagName;
+    if (tag === "TEXTAREA") return true;
+    if (tag !== "INPUT") return false;
+    const t = (target.type || "text").toLowerCase();
+    return ["text", "search", "url", "email", "password", "number"].includes(t);
+  }
+
   async function init() {
     el.quickInstallBtn.disabled = true;
     el.customSetupBtn.disabled = true;
     el.startInstallBtn.disabled = true;
+
+    document.addEventListener("contextmenu", (e) => {
+      if (!isEditableContextTarget(e.target)) {
+        e.preventDefault();
+      }
+    });
+
+    document.addEventListener("keydown", (e) => {
+      const key = (e.key || "").toLowerCase();
+      if (
+        e.key === "F5" ||
+        ((e.ctrlKey || e.metaKey) && (key === "r" || key === "p" || key === "s")) ||
+        (e.altKey && (e.key === "ArrowLeft" || e.key === "ArrowRight"))
+      ) {
+        e.preventDefault();
+      }
+    });
 
     el.titlebar.addEventListener("mousedown", (e) => {
       if (e.target.closest(".window-controls")) return;
@@ -188,6 +255,22 @@
     });
 
     el.finishCloseBtn.addEventListener("click", () => invoke("window_close"));
+
+    if (el.avExcludeBtn) {
+      el.avExcludeBtn.addEventListener("click", () => addAvExclusions(el.avExcludeBtn));
+    }
+    if (el.avExcludeFinishBtn) {
+      el.avExcludeFinishBtn.addEventListener("click", () => addAvExclusions(el.avExcludeFinishBtn));
+    }
+    if (el.avOpenDefenderBtn) {
+      el.avOpenDefenderBtn.addEventListener("click", async () => {
+        try {
+          await invoke("open_defender_settings");
+        } catch (err) {
+          showError(String(err));
+        }
+      });
+    }
 
     await listen("install-progress", (event) => {
       const p = event.payload;
