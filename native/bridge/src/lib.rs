@@ -41,13 +41,28 @@ static ORIG_SENDTO: AtomicUsize = AtomicUsize::new(0);
 static ORIG_WSASENDTO: AtomicUsize = AtomicUsize::new(0);
 static ORIG_CREATE_FILE_W: AtomicUsize = AtomicUsize::new(0);
 static ORIG_CREATE_FILE_A: AtomicUsize = AtomicUsize::new(0);
+static ORIG_GET_MODULE_FILE_NAME_W: AtomicUsize = AtomicUsize::new(0);
+static ORIG_GET_MODULE_FILE_NAME_A: AtomicUsize = AtomicUsize::new(0);
+static ORIG_K32_GET_MODULE_FILE_NAME_EX_W: AtomicUsize = AtomicUsize::new(0);
+static ORIG_K32_GET_MODULE_FILE_NAME_EX_A: AtomicUsize = AtomicUsize::new(0);
+static ORIG_PSAPI_GET_MODULE_FILE_NAME_EX_W: AtomicUsize = AtomicUsize::new(0);
+static ORIG_PSAPI_GET_MODULE_FILE_NAME_EX_A: AtomicUsize = AtomicUsize::new(0);
+
+static STEAM_BRIDGE_HMODULE: AtomicUsize = AtomicUsize::new(0);
+static EOS_BRIDGE_HMODULE: AtomicUsize = AtomicUsize::new(0);
 
 type FileRedirectEntry = (String, Vec<u16>);
 
 static PATCHED_MODULES: OnceLock<Mutex<HashSet<usize>>> = OnceLock::new();
 static IAT_PROTECT_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 static STEAM_BRIDGE_PATH_UTF16: OnceLock<Vec<u16>> = OnceLock::new();
+static STEAM_BRIDGE_PATH_NORM: OnceLock<String> = OnceLock::new();
+static ORIG_STEAM_DLL_PATH: OnceLock<String> = OnceLock::new();
+static ORIG_STEAM_DLL_UTF16: OnceLock<Vec<u16>> = OnceLock::new();
 static EOS_BRIDGE_PATH_UTF16: OnceLock<Vec<u16>> = OnceLock::new();
+static EOS_BRIDGE_PATH_NORM: OnceLock<String> = OnceLock::new();
+static ORIG_EOS_DLL_PATH: OnceLock<String> = OnceLock::new();
+static ORIG_EOS_DLL_UTF16: OnceLock<Vec<u16>> = OnceLock::new();
 static FILE_REDIRECTS: OnceLock<Vec<FileRedirectEntry>> = OnceLock::new();
 static LAN_BROADCAST_TARGETS: OnceLock<Vec<u32>> = OnceLock::new();
 static BRIDGE_LOG_PATH: OnceLock<Mutex<String>> = OnceLock::new();
@@ -73,6 +88,10 @@ type FnCreateFileW =
     unsafe extern "system" fn(*const u16, u32, u32, *const c_void, u32, u32, HANDLE) -> HANDLE;
 type FnCreateFileA =
     unsafe extern "system" fn(*const u8, u32, u32, *const c_void, u32, u32, HANDLE) -> HANDLE;
+type FnGetModuleFileNameW = unsafe extern "system" fn(HMODULE, *mut u16, u32) -> u32;
+type FnGetModuleFileNameA = unsafe extern "system" fn(HMODULE, *mut u8, u32) -> u32;
+type FnGetModuleFileNameExW = unsafe extern "system" fn(HANDLE, HMODULE, *mut u16, u32) -> u32;
+type FnGetModuleFileNameExA = unsafe extern "system" fn(HANDLE, HMODULE, *mut u8, u32) -> u32;
 
 fn log_bridge(msg: &str) {
     if let Some(lock) = BRIDGE_LOG_PATH.get() {
@@ -155,6 +174,70 @@ pub fn is_file_api_dll(dll_name: &str) -> bool {
         || lower.starts_with("api-ms-win-core-file-")
 }
 
+pub fn is_psapi_dll(dll_name: &str) -> bool {
+    let lower = dll_name.to_ascii_lowercase();
+    lower == "kernel32.dll"
+        || lower == "kernelbase.dll"
+        || lower == "psapi.dll"
+        || lower.starts_with("api-ms-win-core-psapi-")
+}
+
+pub fn normalize_windows_path(path_str: &str) -> String {
+    let trimmed = path_str.trim();
+    let stripped = trimmed
+        .strip_prefix(r"\\?\")
+        .or_else(|| trimmed.strip_prefix("//?/"))
+        .unwrap_or(trimmed);
+    stripped.replace('/', "\\").to_ascii_lowercase()
+}
+
+pub fn match_normalized_path(req_path: &str, target_norm: &str) -> bool {
+    !target_norm.is_empty() && normalize_windows_path(req_path) == target_norm
+}
+
+/// Copies a NUL-terminated UTF-16 path into `dst` following Win32 `GetModuleFileNameW` semantics.
+///
+/// # Safety
+/// `dst` must be writable for `n_size` UTF-16 code units when `n_size > 0` and `!dst.is_null()`.
+pub unsafe fn copy_utf16_path_to_buf(src_with_nul: &[u16], dst: *mut u16, n_size: u32) -> u32 {
+    if dst.is_null() || n_size == 0 {
+        return 0;
+    }
+    let src_len = src_with_nul
+        .iter()
+        .position(|&c| c == 0)
+        .unwrap_or(src_with_nul.len());
+    let cap = n_size as usize;
+    let copy_len = src_len.min(cap.saturating_sub(1));
+    std::ptr::copy_nonoverlapping(src_with_nul.as_ptr(), dst, copy_len);
+    *dst.add(copy_len) = 0;
+    if src_len >= cap {
+        n_size
+    } else {
+        copy_len as u32
+    }
+}
+
+/// Copies an ASCII/UTF-8 path into `dst` following Win32 `GetModuleFileNameA` semantics.
+///
+/// # Safety
+/// `dst` must be writable for `n_size` bytes when `n_size > 0` and `!dst.is_null()`.
+pub unsafe fn copy_ansi_path_to_buf(src: &str, dst: *mut u8, n_size: u32) -> u32 {
+    if dst.is_null() || n_size == 0 {
+        return 0;
+    }
+    let bytes = src.as_bytes();
+    let cap = n_size as usize;
+    let copy_len = bytes.len().min(cap.saturating_sub(1));
+    std::ptr::copy_nonoverlapping(bytes.as_ptr(), dst, copy_len);
+    *dst.add(copy_len) = 0;
+    if bytes.len() >= cap {
+        n_size
+    } else {
+        copy_len as u32
+    }
+}
+
 pub fn parse_file_redirects(raw: &str) -> Vec<(String, String)> {
     let mut out = Vec::new();
     for item in raw.split(';') {
@@ -234,25 +317,107 @@ unsafe fn load_dll_bridge_redirect(
     }
 }
 
+fn record_orig_dll_if_absent(
+    requested_path: &str,
+    bridge_norm: Option<&String>,
+    path_slot: &OnceLock<String>,
+    utf16_slot: &OnceLock<Vec<u16>>,
+) {
+    if path_slot.get().is_some() {
+        return;
+    }
+    let p = Path::new(requested_path);
+    if !p.is_absolute() || !p.is_file() {
+        return;
+    }
+    let norm = normalize_windows_path(requested_path);
+    if bridge_norm.is_some_and(|b| b == &norm) {
+        return;
+    }
+    let clean = requested_path.replace('/', "\\");
+    let _ = path_slot.set(clean.clone());
+    let _ = utf16_slot.set(to_utf16_nul(&clean));
+}
+
 unsafe fn load_steam_bridge_redirect(requested_path: &str, via: &str) -> Option<HMODULE> {
     if should_redirect_steam_dll(requested_path) {
         if let Some(redirect) = STEAM_BRIDGE_PATH_UTF16.get() {
-            return Some(load_dll_bridge_redirect(
+            record_orig_dll_if_absent(
                 requested_path,
-                via,
-                "Steam LAN bridge",
-                redirect,
-            ));
+                STEAM_BRIDGE_PATH_NORM.get(),
+                &ORIG_STEAM_DLL_PATH,
+                &ORIG_STEAM_DLL_UTF16,
+            );
+            let hmod = load_dll_bridge_redirect(requested_path, via, "Steam LAN bridge", redirect);
+            if hmod != 0 {
+                STEAM_BRIDGE_HMODULE.store(hmod as usize, Ordering::Release);
+            }
+            return Some(hmod);
         }
     }
     if should_redirect_eos_dll(requested_path) {
         if let Some(redirect) = EOS_BRIDGE_PATH_UTF16.get() {
-            return Some(load_dll_bridge_redirect(
+            record_orig_dll_if_absent(
                 requested_path,
-                via,
-                "EOS LAN bridge",
-                redirect,
-            ));
+                EOS_BRIDGE_PATH_NORM.get(),
+                &ORIG_EOS_DLL_PATH,
+                &ORIG_EOS_DLL_UTF16,
+            );
+            let hmod = load_dll_bridge_redirect(requested_path, via, "EOS LAN bridge", redirect);
+            if hmod != 0 {
+                EOS_BRIDGE_HMODULE.store(hmod as usize, Ordering::Release);
+            }
+            return Some(hmod);
+        }
+    }
+    None
+}
+
+fn virtualized_module_path_w(h_module: HMODULE) -> Option<&'static [u16]> {
+    let raw = h_module as usize;
+    if raw == 0 {
+        return None;
+    }
+    let steam_h = STEAM_BRIDGE_HMODULE.load(Ordering::Acquire);
+    if steam_h != 0 && raw == steam_h {
+        return ORIG_STEAM_DLL_UTF16.get().map(|v| v.as_slice());
+    }
+    let eos_h = EOS_BRIDGE_HMODULE.load(Ordering::Acquire);
+    if eos_h != 0 && raw == eos_h {
+        return ORIG_EOS_DLL_UTF16.get().map(|v| v.as_slice());
+    }
+    None
+}
+
+fn virtualized_module_path_a(h_module: HMODULE) -> Option<&'static str> {
+    let raw = h_module as usize;
+    if raw == 0 {
+        return None;
+    }
+    let steam_h = STEAM_BRIDGE_HMODULE.load(Ordering::Acquire);
+    if steam_h != 0 && raw == steam_h {
+        return ORIG_STEAM_DLL_PATH.get().map(|s| s.as_str());
+    }
+    let eos_h = EOS_BRIDGE_HMODULE.load(Ordering::Acquire);
+    if eos_h != 0 && raw == eos_h {
+        return ORIG_EOS_DLL_PATH.get().map(|s| s.as_str());
+    }
+    None
+}
+
+fn resolve_original_bridge_read_w(req_path: &str) -> Option<(&'static str, *const u16)> {
+    if let (Some(bridge_norm), Some(orig_w)) =
+        (STEAM_BRIDGE_PATH_NORM.get(), ORIG_STEAM_DLL_UTF16.get())
+    {
+        if match_normalized_path(req_path, bridge_norm) {
+            return Some(("original steam_api DLL", orig_w.as_ptr()));
+        }
+    }
+    if let (Some(bridge_norm), Some(orig_w)) =
+        (EOS_BRIDGE_PATH_NORM.get(), ORIG_EOS_DLL_UTF16.get())
+    {
+        if match_normalized_path(req_path, bridge_norm) {
+            return Some(("original EOSSDK DLL", orig_w.as_ptr()));
         }
     }
     None
@@ -554,8 +719,20 @@ unsafe extern "system" fn hooked_create_file_w(
     if (dw_desired_access & GENERIC_WRITE_FLAG) == 0
         && dw_creation_disposition == OPEN_EXISTING_DISP
     {
-        if let Some(redirects) = FILE_REDIRECTS.get() {
-            if let Some(req_path) = utf16_ptr_to_string(lp_file_name) {
+        if let Some(req_path) = utf16_ptr_to_string(lp_file_name) {
+            if let Some((label, orig_w)) = resolve_original_bridge_read_w(&req_path) {
+                log_bridge(&format!("Virtualizing CreateFileW({req_path}) -> {label}"));
+                return orig_fn(
+                    orig_w,
+                    dw_desired_access,
+                    dw_share_mode,
+                    lp_security_attributes,
+                    dw_creation_disposition,
+                    dw_flags_and_attributes,
+                    h_template_file,
+                );
+            }
+            if let Some(redirects) = FILE_REDIRECTS.get() {
                 for (target_name, redir_w) in redirects {
                     if match_file_redirect_name(&req_path, target_name) {
                         log_bridge(&format!(
@@ -608,8 +785,25 @@ unsafe extern "system" fn hooked_create_file_a(
     if (dw_desired_access & GENERIC_WRITE_FLAG) == 0
         && dw_creation_disposition == OPEN_EXISTING_DISP
     {
-        if let Some(redirects) = FILE_REDIRECTS.get() {
-            if let Some(req_path) = ansi_ptr_to_string(lp_file_name) {
+        if let Some(req_path) = ansi_ptr_to_string(lp_file_name) {
+            if let Some((label, orig_w)) = resolve_original_bridge_read_w(&req_path) {
+                log_bridge(&format!("Virtualizing CreateFileA({req_path}) -> {label}"));
+                let orig_cf_w = ORIG_CREATE_FILE_W.load(Ordering::Acquire);
+                if orig_cf_w != 0 {
+                    // SAFETY: `ORIG_CREATE_FILE_W` holds kernel32!CreateFileW.
+                    let f_w: FnCreateFileW = std::mem::transmute(orig_cf_w);
+                    return f_w(
+                        orig_w,
+                        dw_desired_access,
+                        dw_share_mode,
+                        lp_security_attributes,
+                        dw_creation_disposition,
+                        dw_flags_and_attributes,
+                        h_template_file,
+                    );
+                }
+            }
+            if let Some(redirects) = FILE_REDIRECTS.get() {
                 for (target_name, redir_w) in redirects {
                     if match_file_redirect_name(&req_path, target_name) {
                         log_bridge(&format!(
@@ -644,6 +838,124 @@ unsafe extern "system" fn hooked_create_file_a(
         dw_flags_and_attributes,
         h_template_file,
     )
+}
+
+unsafe extern "system" fn hooked_get_module_file_name_w(
+    h_module: HMODULE,
+    lp_filename: *mut u16,
+    n_size: u32,
+) -> u32 {
+    if let Some(orig_w) = virtualized_module_path_w(h_module) {
+        return copy_utf16_path_to_buf(orig_w, lp_filename, n_size);
+    }
+    let orig = ORIG_GET_MODULE_FILE_NAME_W.load(Ordering::Acquire);
+    if orig != 0 {
+        // SAFETY: `ORIG_GET_MODULE_FILE_NAME_W` holds kernel32!GetModuleFileNameW.
+        let orig_fn: FnGetModuleFileNameW = std::mem::transmute(orig);
+        orig_fn(h_module, lp_filename, n_size)
+    } else {
+        GetModuleFileNameW(h_module, lp_filename, n_size)
+    }
+}
+
+unsafe extern "system" fn hooked_get_module_file_name_a(
+    h_module: HMODULE,
+    lp_filename: *mut u8,
+    n_size: u32,
+) -> u32 {
+    if let Some(orig_a) = virtualized_module_path_a(h_module) {
+        return copy_ansi_path_to_buf(orig_a, lp_filename, n_size);
+    }
+    let orig = ORIG_GET_MODULE_FILE_NAME_A.load(Ordering::Acquire);
+    if orig != 0 {
+        // SAFETY: `ORIG_GET_MODULE_FILE_NAME_A` holds kernel32!GetModuleFileNameA.
+        let orig_fn: FnGetModuleFileNameA = std::mem::transmute(orig);
+        orig_fn(h_module, lp_filename, n_size)
+    } else {
+        0
+    }
+}
+
+unsafe extern "system" fn hooked_k32_get_module_file_name_ex_w(
+    h_process: HANDLE,
+    h_module: HMODULE,
+    lp_filename: *mut u16,
+    n_size: u32,
+) -> u32 {
+    if let Some(orig_w) = virtualized_module_path_w(h_module) {
+        return copy_utf16_path_to_buf(orig_w, lp_filename, n_size);
+    }
+    let orig = ORIG_K32_GET_MODULE_FILE_NAME_EX_W.load(Ordering::Acquire);
+    if orig != 0 {
+        // SAFETY: `ORIG_K32_GET_MODULE_FILE_NAME_EX_W` holds kernel32!K32GetModuleFileNameExW.
+        let orig_fn: FnGetModuleFileNameExW = std::mem::transmute(orig);
+        orig_fn(h_process, h_module, lp_filename, n_size)
+    } else {
+        0
+    }
+}
+
+unsafe extern "system" fn hooked_k32_get_module_file_name_ex_a(
+    h_process: HANDLE,
+    h_module: HMODULE,
+    lp_filename: *mut u8,
+    n_size: u32,
+) -> u32 {
+    if let Some(orig_a) = virtualized_module_path_a(h_module) {
+        return copy_ansi_path_to_buf(orig_a, lp_filename, n_size);
+    }
+    let orig = ORIG_K32_GET_MODULE_FILE_NAME_EX_A.load(Ordering::Acquire);
+    if orig != 0 {
+        // SAFETY: `ORIG_K32_GET_MODULE_FILE_NAME_EX_A` holds kernel32!K32GetModuleFileNameExA.
+        let orig_fn: FnGetModuleFileNameExA = std::mem::transmute(orig);
+        orig_fn(h_process, h_module, lp_filename, n_size)
+    } else {
+        0
+    }
+}
+
+unsafe extern "system" fn hooked_psapi_get_module_file_name_ex_w(
+    h_process: HANDLE,
+    h_module: HMODULE,
+    lp_filename: *mut u16,
+    n_size: u32,
+) -> u32 {
+    if let Some(orig_w) = virtualized_module_path_w(h_module) {
+        return copy_utf16_path_to_buf(orig_w, lp_filename, n_size);
+    }
+    let orig = match ORIG_PSAPI_GET_MODULE_FILE_NAME_EX_W.load(Ordering::Acquire) {
+        0 => ORIG_K32_GET_MODULE_FILE_NAME_EX_W.load(Ordering::Acquire),
+        v => v,
+    };
+    if orig != 0 {
+        // SAFETY: `orig` holds psapi!GetModuleFileNameExW or kernel32!K32GetModuleFileNameExW.
+        let orig_fn: FnGetModuleFileNameExW = std::mem::transmute(orig);
+        orig_fn(h_process, h_module, lp_filename, n_size)
+    } else {
+        0
+    }
+}
+
+unsafe extern "system" fn hooked_psapi_get_module_file_name_ex_a(
+    h_process: HANDLE,
+    h_module: HMODULE,
+    lp_filename: *mut u8,
+    n_size: u32,
+) -> u32 {
+    if let Some(orig_a) = virtualized_module_path_a(h_module) {
+        return copy_ansi_path_to_buf(orig_a, lp_filename, n_size);
+    }
+    let orig = match ORIG_PSAPI_GET_MODULE_FILE_NAME_EX_A.load(Ordering::Acquire) {
+        0 => ORIG_K32_GET_MODULE_FILE_NAME_EX_A.load(Ordering::Acquire),
+        v => v,
+    };
+    if orig != 0 {
+        // SAFETY: `orig` holds psapi!GetModuleFileNameExA or kernel32!K32GetModuleFileNameExA.
+        let orig_fn: FnGetModuleFileNameExA = std::mem::transmute(orig);
+        orig_fn(h_process, h_module, lp_filename, n_size)
+    } else {
+        0
+    }
 }
 
 unsafe fn is_readable_range(addr: usize, len: usize) -> bool {
@@ -960,8 +1272,11 @@ unsafe fn patch_module_if_needed(module_base: usize, label: &str) {
         }
     }
 
+    let need_bridge_integrity_hooks =
+        STEAM_BRIDGE_PATH_UTF16.get().is_some() || EOS_BRIDGE_PATH_UTF16.get().is_some();
+
     let mut file_hits = 0usize;
-    if FILE_REDIRECTS.get().is_some_and(|v| !v.is_empty()) {
+    if FILE_REDIRECTS.get().is_some_and(|v| !v.is_empty()) || need_bridge_integrity_hooks {
         if patch_iat_slot(
             module_base,
             is_file_api_dll,
@@ -977,6 +1292,57 @@ unsafe fn patch_module_if_needed(module_base: usize, label: &str) {
             hooked_create_file_a as *const () as usize,
         ) {
             file_hits += 1;
+        }
+    }
+
+    if need_bridge_integrity_hooks {
+        if patch_iat_slot(
+            module_base,
+            is_loader_dll,
+            "GetModuleFileNameW",
+            hooked_get_module_file_name_w as *const () as usize,
+        ) {
+            loader_hits += 1;
+        }
+        if patch_iat_slot(
+            module_base,
+            is_loader_dll,
+            "GetModuleFileNameA",
+            hooked_get_module_file_name_a as *const () as usize,
+        ) {
+            loader_hits += 1;
+        }
+        if patch_iat_slot(
+            module_base,
+            is_psapi_dll,
+            "K32GetModuleFileNameExW",
+            hooked_k32_get_module_file_name_ex_w as *const () as usize,
+        ) {
+            loader_hits += 1;
+        }
+        if patch_iat_slot(
+            module_base,
+            is_psapi_dll,
+            "K32GetModuleFileNameExA",
+            hooked_k32_get_module_file_name_ex_a as *const () as usize,
+        ) {
+            loader_hits += 1;
+        }
+        if patch_iat_slot(
+            module_base,
+            is_psapi_dll,
+            "GetModuleFileNameExW",
+            hooked_psapi_get_module_file_name_ex_w as *const () as usize,
+        ) {
+            loader_hits += 1;
+        }
+        if patch_iat_slot(
+            module_base,
+            is_psapi_dll,
+            "GetModuleFileNameExA",
+            hooked_psapi_get_module_file_name_ex_a as *const () as usize,
+        ) {
+            loader_hits += 1;
         }
     }
 
@@ -1029,6 +1395,32 @@ unsafe fn resolve_real_apis() {
         }
         if let Some(f) = GetProcAddress(k32, c"CreateFileA".as_ptr() as *const u8) {
             ORIG_CREATE_FILE_A.store(f as usize, Ordering::Release);
+        }
+        if let Some(f) = GetProcAddress(k32, c"GetModuleFileNameW".as_ptr() as *const u8) {
+            ORIG_GET_MODULE_FILE_NAME_W.store(f as usize, Ordering::Release);
+        }
+        if let Some(f) = GetProcAddress(k32, c"GetModuleFileNameA".as_ptr() as *const u8) {
+            ORIG_GET_MODULE_FILE_NAME_A.store(f as usize, Ordering::Release);
+        }
+        if let Some(f) = GetProcAddress(k32, c"K32GetModuleFileNameExW".as_ptr() as *const u8) {
+            ORIG_K32_GET_MODULE_FILE_NAME_EX_W.store(f as usize, Ordering::Release);
+        }
+        if let Some(f) = GetProcAddress(k32, c"K32GetModuleFileNameExA".as_ptr() as *const u8) {
+            ORIG_K32_GET_MODULE_FILE_NAME_EX_A.store(f as usize, Ordering::Release);
+        }
+    }
+
+    let psapi_w = to_utf16_nul("psapi.dll");
+    let mut psapi = GetModuleHandleW(psapi_w.as_ptr());
+    if psapi == 0 {
+        psapi = LoadLibraryW(psapi_w.as_ptr());
+    }
+    if psapi != 0 {
+        if let Some(f) = GetProcAddress(psapi, c"GetModuleFileNameExW".as_ptr() as *const u8) {
+            ORIG_PSAPI_GET_MODULE_FILE_NAME_EX_W.store(f as usize, Ordering::Release);
+        }
+        if let Some(f) = GetProcAddress(psapi, c"GetModuleFileNameExA".as_ptr() as *const u8) {
+            ORIG_PSAPI_GET_MODULE_FILE_NAME_EX_A.store(f as usize, Ordering::Release);
         }
     }
 
@@ -1103,10 +1495,23 @@ pub unsafe extern "system" fn localmulti_bridge_init(_param: *mut c_void) -> u32
                 .unwrap_or(false)
         {
             let _ = STEAM_BRIDGE_PATH_UTF16.set(to_utf16_nul(&steam_bridge));
+            let _ = STEAM_BRIDGE_PATH_NORM.set(normalize_windows_path(&steam_bridge));
             log_bridge(&format!("Steam bridge DLL configured: {steam_bridge}"));
         } else {
             log_bridge(&format!(
                 "Steam bridge DLL path invalid or missing: {steam_bridge}"
+            ));
+        }
+    }
+
+    if let Ok(orig_steam) = std::env::var("LOCALMULTI_ORIG_STEAM_DLL") {
+        let p = Path::new(&orig_steam);
+        if p.is_file() {
+            let clean = orig_steam.replace('/', "\\");
+            let _ = ORIG_STEAM_DLL_PATH.set(clean.clone());
+            let _ = ORIG_STEAM_DLL_UTF16.set(to_utf16_nul(&clean));
+            log_bridge(&format!(
+                "Original Steam DLL virtualized path configured: {clean}"
             ));
         }
     }
@@ -1119,10 +1524,23 @@ pub unsafe extern "system" fn localmulti_bridge_init(_param: *mut c_void) -> u32
                 .unwrap_or(false)
         {
             let _ = EOS_BRIDGE_PATH_UTF16.set(to_utf16_nul(&eos_bridge));
+            let _ = EOS_BRIDGE_PATH_NORM.set(normalize_windows_path(&eos_bridge));
             log_bridge(&format!("EOS bridge DLL configured: {eos_bridge}"));
         } else {
             log_bridge(&format!(
                 "EOS bridge DLL path invalid or missing: {eos_bridge}"
+            ));
+        }
+    }
+
+    if let Ok(orig_eos) = std::env::var("LOCALMULTI_ORIG_EOS_DLL") {
+        let p = Path::new(&orig_eos);
+        if p.is_file() {
+            let clean = orig_eos.replace('/', "\\");
+            let _ = ORIG_EOS_DLL_PATH.set(clean.clone());
+            let _ = ORIG_EOS_DLL_UTF16.set(to_utf16_nul(&clean));
+            log_bridge(&format!(
+                "Original EOS DLL virtualized path configured: {clean}"
             ));
         }
     }
@@ -1282,5 +1700,60 @@ mod tests {
         assert_eq!(list.len(), 2);
         assert_eq!(list[0], r"C:\Data\ModA.dll");
         assert_eq!(list[1], r"C:\Data\ModB.asi");
+    }
+
+    #[test]
+    fn normalizes_and_matches_windows_paths_for_integrity_virtualization() {
+        let norm = normalize_windows_path(
+            r"\\?\C:/Users/Public/AppData/Local/LocalMulti/runtime/abc/steam_api64.dll",
+        );
+        assert_eq!(
+            norm,
+            r"c:\users\public\appdata\local\localmulti\runtime\abc\steam_api64.dll"
+        );
+        assert!(match_normalized_path(
+            r"C:\Users\Public\AppData\Local\LocalMulti\runtime\abc\STEAM_API64.DLL",
+            &norm
+        ));
+        assert!(!match_normalized_path(
+            r"C:\Games\Echo Mates\Echo Mates_Data\Plugins\x86_64\steam_api64.dll",
+            &norm
+        ));
+        assert!(is_psapi_dll("psapi.dll"));
+        assert!(is_psapi_dll("api-ms-win-core-psapi-l1-1-0.dll"));
+        assert!(is_psapi_dll("KERNEL32.DLL"));
+        assert!(!is_psapi_dll("ws2_32.dll"));
+    }
+
+    #[test]
+    fn copies_virtualized_module_filenames_with_truncation_semantics() {
+        let path_str = r"C:\Games\Echo Mates\steam_api64.dll";
+        let utf16 = to_utf16_nul(path_str);
+
+        let mut wide_full = vec![0u16; 64];
+        let written = unsafe {
+            copy_utf16_path_to_buf(&utf16, wide_full.as_mut_ptr(), wide_full.len() as u32)
+        };
+        assert_eq!(written as usize, path_str.len());
+        assert_eq!(
+            String::from_utf16_lossy(&wide_full[..written as usize]),
+            path_str
+        );
+        assert_eq!(wide_full[written as usize], 0);
+
+        let mut wide_small = vec![0u16; 8];
+        let trunc = unsafe {
+            copy_utf16_path_to_buf(&utf16, wide_small.as_mut_ptr(), wide_small.len() as u32)
+        };
+        assert_eq!(trunc, 8);
+        assert_eq!(wide_small[7], 0);
+
+        let mut ansi_full = vec![0u8; 64];
+        let ansi_written = unsafe {
+            copy_ansi_path_to_buf(path_str, ansi_full.as_mut_ptr(), ansi_full.len() as u32)
+        };
+        assert_eq!(ansi_written as usize, path_str.len());
+        assert_eq!(&ansi_full[..ansi_written as usize], path_str.as_bytes());
+        assert_eq!(ansi_full[ansi_written as usize], 0);
     }
 }

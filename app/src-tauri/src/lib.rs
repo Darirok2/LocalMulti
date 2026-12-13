@@ -2101,6 +2101,44 @@ async fn run_network_diagnostics(
     Ok(NetworkDiagnosticsReport { checks, summary })
 }
 
+/// Locates the first original unmodified DLL matching `candidates` (in priority order) inside
+/// `game_dir` up to `max_depth` levels deep. Used to pass the original game DLL path to
+/// `localmulti_bridge.dll` so integrity checks see the untouched file on disk (Zero-Overwrite).
+fn find_original_game_dll(
+    game_dir: &Path,
+    candidates: &[&str],
+    max_depth: usize,
+) -> Option<PathBuf> {
+    let mut found: Vec<(usize, PathBuf)> = Vec::new();
+    let mut stack: Vec<(PathBuf, usize)> = vec![(game_dir.to_path_buf(), 0)];
+    while let Some((dir, depth)) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_symlink() {
+                continue;
+            }
+            if ft.is_file() {
+                if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+                    if let Some(prio) = candidates.iter().position(|c| name.eq_ignore_ascii_case(c))
+                    {
+                        found.push((prio, path));
+                    }
+                }
+            } else if ft.is_dir() && depth < max_depth {
+                stack.push((path, depth + 1));
+            }
+        }
+    }
+    found.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    found.into_iter().next().map(|(_, p)| p)
+}
+
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
 async fn launch_game(
@@ -2420,6 +2458,16 @@ async fn launch_game(
                     "LOCALMULTI_STEAM_BRIDGE_DLL".to_string(),
                     prepared.steam_api64_path.to_string_lossy().to_string(),
                 ));
+                if let Some(orig_steam) = find_original_game_dll(
+                    Path::new(&game.inspection.game_dir),
+                    &["steam_api64.dll", "steam_api.dll"],
+                    10,
+                ) {
+                    extra_env.push((
+                        "LOCALMULTI_ORIG_STEAM_DLL".to_string(),
+                        orig_steam.to_string_lossy().to_string(),
+                    ));
+                }
                 for ip in prepared.broadcast_ipv4s {
                     if !broadcast_ipv4s.contains(&ip) {
                         broadcast_ipv4s.push(ip);
@@ -2446,6 +2494,16 @@ async fn launch_game(
                     "LOCALMULTI_EOS_BRIDGE_DLL".to_string(),
                     prepared_eos.eos_dll_path.to_string_lossy().to_string(),
                 ));
+                if let Some(orig_eos) = find_original_game_dll(
+                    Path::new(&game.inspection.game_dir),
+                    &["EOSSDK-Win64-Shipping.dll", "EOSSDK-Win32-Shipping.dll"],
+                    10,
+                ) {
+                    extra_env.push((
+                        "LOCALMULTI_ORIG_EOS_DLL".to_string(),
+                        orig_eos.to_string_lossy().to_string(),
+                    ));
+                }
                 for ip in prepared_eos.broadcast_ipv4s {
                     if !broadcast_ipv4s.contains(&ip) {
                         broadcast_ipv4s.push(ip);

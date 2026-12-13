@@ -319,7 +319,7 @@ fn detect_networking_stack(dir: &Path) -> Vec<String> {
                 .unwrap_or_default();
 
             if name.ends_with("_data") {
-                collect_stack_files_recursive(&path, 2, &mut file_names, &mut steamworks_sdk_ver);
+                collect_stack_files_recursive(&path, 3, &mut file_names, &mut steamworks_sdk_ver);
             } else if path.join("Binaries").is_dir() {
                 collect_stack_files_recursive(
                     &path.join("Binaries"),
@@ -327,6 +327,14 @@ fn detect_networking_stack(dir: &Path) -> Vec<String> {
                     &mut file_names,
                     &mut steamworks_sdk_ver,
                 );
+                if path.join("Plugins").is_dir() {
+                    collect_stack_files_recursive(
+                        &path.join("Plugins"),
+                        6,
+                        &mut file_names,
+                        &mut steamworks_sdk_ver,
+                    );
+                }
             }
         }
     }

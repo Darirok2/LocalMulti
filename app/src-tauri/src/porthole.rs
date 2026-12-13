@@ -47,6 +47,7 @@ struct PortholeState {
     game_port: Option<u16>,
     game_endpoint: Option<String>,
     transfer_endpoint: Option<String>,
+    exposed_target: Option<String>,
 }
 
 impl PortholeState {
@@ -61,6 +62,14 @@ impl PortholeState {
         self.game_port = None;
         self.game_endpoint = None;
         self.transfer_endpoint = None;
+        self.exposed_target = None;
+    }
+
+    fn is_child_alive(&mut self) -> bool {
+        match self.active_child.as_mut() {
+            Some(child) => matches!(child.try_wait(), Ok(None)),
+            None => false,
+        }
     }
 }
 
@@ -93,7 +102,10 @@ impl PortholeManager {
     }
 
     pub fn status(&self) -> PortholeStatus {
-        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if st.active_mode.is_some() && !st.is_child_alive() {
+            st.clear_active();
+        }
         Self::build_status(&st)
     }
 
@@ -154,11 +166,23 @@ impl PortholeManager {
             return Err("Некорректный порт для Porthole".to_string());
         }
 
+        let effective_game_port = game_port.filter(|&gp| gp >= 1024 && gp != port);
+        let effective_transfer_port =
+            transfer_port.filter(|&tp| tp >= 1024 && tp != port && effective_game_port != Some(tp));
+        let resolved_host = resolve_session_host(session_host);
+        let target = build_expose_backends(
+            &resolved_host,
+            port,
+            effective_game_port,
+            effective_transfer_port,
+            include_photon_ports,
+        );
+
         // Hold the mutex only around state mutation and process spawn. Waiting for
         // share_code can take up to ~12s; blocking status()/stop() that long freezes
         // the UI and prevents cancel. Child is stored before the wait so stop() can
         // kill it mid-startup.
-        let (resolved_host, effective_game_port, effective_transfer_port, stdout, stderr) = {
+        let (stdout, stderr) = {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             let exe =
                 Self::find_porthole_exe_with_custom(st.custom_exe.as_deref()).ok_or_else(|| {
@@ -166,20 +190,19 @@ impl PortholeManager {
                         .to_string()
                 })?;
 
+            // Reuse an already-running host tunnel when it is alive and covers all requested
+            // backends so switching games or recreating rooms does not wait 10-20s again.
+            if st.active_mode.as_deref() == Some("expose")
+                && st.share_code.is_some()
+                && st.is_child_alive()
+                && can_reuse_expose_target(st.exposed_target.as_deref(), &target)
+            {
+                return Ok(Self::build_status(&st));
+            }
+
             st.clear_active();
 
             let cfg_path = ensure_isolated_config_file()?;
-            let effective_game_port = game_port.filter(|&gp| gp >= 1024 && gp != port);
-            let effective_transfer_port = transfer_port
-                .filter(|&tp| tp >= 1024 && tp != port && effective_game_port != Some(tp));
-            let resolved_host = resolve_session_host(session_host);
-            let target = build_expose_backends(
-                &resolved_host,
-                port,
-                effective_game_port,
-                effective_transfer_port,
-                include_photon_ports,
-            );
             let mut cmd = Command::new(&exe);
             if let Some(dir) = exe.parent() {
                 cmd.current_dir(dir);
@@ -208,13 +231,7 @@ impl PortholeManager {
             let stderr = child.stderr.take();
             st.active_child = Some(child);
             st.active_mode = Some("expose".to_string());
-            (
-                resolved_host,
-                effective_game_port,
-                effective_transfer_port,
-                stdout,
-                stderr,
-            )
+            (stdout, stderr)
         };
 
         let code = match wait_for_share_code(stdout, stderr) {
@@ -236,6 +253,7 @@ impl PortholeManager {
         st.game_port = effective_game_port;
         st.game_endpoint = effective_game_port.map(|gp| format!("127.0.0.1:{gp}"));
         st.transfer_endpoint = effective_transfer_port.map(|tp| format!("127.0.0.1:{tp}"));
+        st.exposed_target = Some(target);
 
         Ok(Self::build_status(&st))
     }
@@ -1137,6 +1155,15 @@ fn wait_for_local_endpoints(
     }
 }
 
+pub fn can_reuse_expose_target(current: Option<&str>, requested: &str) -> bool {
+    let Some(cur) = current else {
+        return false;
+    };
+    let cur_parts: Vec<&str> = cur.split(',').filter(|s| !s.is_empty()).collect();
+    let req_parts: Vec<&str> = requested.split(',').filter(|s| !s.is_empty()).collect();
+    !req_parts.is_empty() && req_parts.iter().all(|req| cur_parts.contains(req))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1329,5 +1356,19 @@ mod tests {
             ),
             None
         );
+    }
+
+    #[test]
+    fn reuses_expose_target_when_identical_or_superset_and_restarts_when_ports_missing() {
+        let steam = build_expose_backends("127.0.0.1", 47821, Some(47584), Some(47822), false);
+        let photon = build_expose_backends("127.0.0.1", 47821, Some(47584), Some(47822), true);
+        let diff_transfer =
+            build_expose_backends("127.0.0.1", 47821, Some(47584), Some(51008), false);
+
+        assert!(can_reuse_expose_target(Some(&steam), &steam));
+        assert!(can_reuse_expose_target(Some(&photon), &steam));
+        assert!(!can_reuse_expose_target(Some(&steam), &photon));
+        assert!(!can_reuse_expose_target(Some(&steam), &diff_transfer));
+        assert!(!can_reuse_expose_target(None, &steam));
     }
 }

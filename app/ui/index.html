@@ -608,6 +608,10 @@
                   <span id="diagEosBridgeDir" class="mono"></span>
                 </div>
                 <div class="kv-row">
+                  <span class="muted">Локальный Photon-сервер</span>
+                  <span id="diagPhotonStatus" class="mono">Встроен (UDP 5058/5055/5056)</span>
+                </div>
+                <div class="kv-row">
                   <span class="muted">BepInEx (Zero-Overwrite)</span>
                   <span id="diagBepInExDir" class="mono"></span>
                 </div>
@@ -640,6 +644,9 @@
                 <button id="openPortholeGuiBtn" class="btn btn-secondary btn-sm" type="button">Porthole</button>
                 <button id="pickPortholeBtn" class="btn btn-secondary btn-sm" type="button">Путь CLI</button>
               </div>
+              <p class="muted sg-help-text">
+                Photon-сервер уже встроен в LocalMulti и запускается сам для Photon-игр (например, REPO). Для игр, требующих EOS LAN, импортируйте <span class="mono">.7z/.zip</span> или <span class="mono">EOSSDK-Win64-Shipping.dll</span> (NemirtingasEpicEmu) кнопкой «EOS (.7z)» либо получите мост у хоста по P2P.
+              </p>
               <div id="diagNetWrap" class="netdiag-wrap hidden">
                 <div id="diagNetSummary" class="netdiag-summary"></div>
                 <div id="diagNetList" class="diag-check-list"></div>
@@ -660,6 +667,20 @@
         </section>
       </div>
     </main>
+
+    <!-- Persistent Porthole Tunnel Strip -->
+    <div id="portholeTunnelBar" class="tunnel-bar hidden" role="region" aria-label="Активный туннель Porthole">
+      <div class="tunnel-bar-left">
+        <span class="status-dot dot-ok" aria-hidden="true"></span>
+        <span id="ptBarStatusText" class="tunnel-bar-text">Туннель Porthole активен</span>
+        <span id="ptBarCodeChip" class="tunnel-bar-code mono hidden"></span>
+      </div>
+      <div class="tunnel-bar-actions">
+        <button id="ptBarCopyBtn" class="btn btn-secondary btn-xs hidden" type="button">Копировать код</button>
+        <button id="ptBarJoinBtn" class="btn btn-primary btn-xs" type="button">Присоединиться</button>
+        <button id="ptBarCloseBtn" class="btn btn-danger-outline btn-xs" type="button">Закрыть</button>
+      </div>
+    </div>
 
     <!-- Status Bar -->
     <footer class="statusbar">
@@ -898,14 +919,19 @@
                 <div class="kv-row"><span class="muted">Инжектор (localmulti_bridge.dll)</span><span id="setNetBridgeDll" class="mono">—</span></div>
                 <div class="kv-row"><span class="muted">Steam LAN-мост (gbe_fork)</span><span id="setNetSteam" class="mono">—</span></div>
                 <div class="kv-row"><span class="muted">EOS LAN-мост (Nemirtingas)</span><span id="setNetEos" class="mono">—</span></div>
+                <div class="kv-row"><span class="muted">Локальный Photon-сервер</span><span id="setNetPhoton" class="mono">—</span></div>
                 <div class="kv-row"><span class="muted">Zero-Overwrite BepInEx</span><span id="setNetBepInEx" class="mono">—</span></div>
                 <div class="kv-row"><span class="muted">Porthole CLI</span><span id="setNetPorthole" class="mono">—</span></div>
               </div>
               <div class="btn-row">
                 <button id="setRunNetDiagBtn" class="btn btn-secondary btn-sm" type="button">Проверить связь</button>
+                <button id="setImportEosBridgeBtn" class="btn btn-secondary btn-sm" type="button">Импорт EOS (.7z / .dll)</button>
                 <button id="setOpenBridgesFolderBtn" class="btn btn-secondary btn-sm" type="button">Открыть папку мостов</button>
                 <button id="setOpenProModeBtn" class="btn btn-primary btn-sm" type="button">Переключиться в Pro-режим</button>
               </div>
+              <p class="muted sg-help-text">
+                Photon-сервер (UDP 5058/5055/5056) встроен в LocalMulti и не требует загрузки. У EOS-моста (<span class="mono">NemirtingasEpicEmu</span>) нет официальных публичных релизов на GitHub — при необходимости импортируйте его архив/DLL вручную или примите у хоста комнаты.
+              </p>
               <div id="setNetDiagWrap" class="netdiag-wrap hidden">
                 <div id="setNetDiagSummary" class="netdiag-summary"></div>
                 <div id="setNetDiagList" class="diag-check-list"></div>

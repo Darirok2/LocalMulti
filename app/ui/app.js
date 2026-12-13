@@ -79,6 +79,7 @@
   let prevSessionStatus = null;
   let isDownloadingBridge = false;
   let isBusyOverlayVisible = false;
+  let photonStatus = null;
 
   function clampInt(raw, min, max, fallback) {
     const n = Number.parseInt(String(raw ?? ""), 10);
@@ -127,6 +128,12 @@
     busyOverlay: document.getElementById("busyOverlay"),
     busyOverlayTitle: document.getElementById("busyOverlayTitle"),
     busyOverlayDetail: document.getElementById("busyOverlayDetail"),
+    portholeTunnelBar: document.getElementById("portholeTunnelBar"),
+    ptBarStatusText: document.getElementById("ptBarStatusText"),
+    ptBarCodeChip: document.getElementById("ptBarCodeChip"),
+    ptBarCopyBtn: document.getElementById("ptBarCopyBtn"),
+    ptBarJoinBtn: document.getElementById("ptBarJoinBtn"),
+    ptBarCloseBtn: document.getElementById("ptBarCloseBtn"),
     crashGuardBanner: document.getElementById("crashGuardBanner"),
     crashGuardTitle: document.getElementById("crashGuardTitle"),
     crashGuardSummary: document.getElementById("crashGuardSummary"),
@@ -300,6 +307,7 @@
     diagBridgeDll: document.getElementById("diagBridgeDll"),
     diagSteamBridgeDir: document.getElementById("diagSteamBridgeDir"),
     diagEosBridgeDir: document.getElementById("diagEosBridgeDir"),
+    diagPhotonStatus: document.getElementById("diagPhotonStatus"),
     diagBepInExDir: document.getElementById("diagBepInExDir"),
     diagPortholePath: document.getElementById("diagPortholePath"),
     steamOverlayCheck: document.getElementById("steamOverlayCheck"),
@@ -376,6 +384,8 @@
     setNetBridgeDll: document.getElementById("setNetBridgeDll"),
     setNetSteam: document.getElementById("setNetSteam"),
     setNetEos: document.getElementById("setNetEos"),
+    setNetPhoton: document.getElementById("setNetPhoton"),
+    setImportEosBridgeBtn: document.getElementById("setImportEosBridgeBtn"),
     setNetBepInEx: document.getElementById("setNetBepInEx"),
     setNetPorthole: document.getElementById("setNetPorthole"),
     setOpenBridgesFolderBtn: document.getElementById("setOpenBridgesFolderBtn"),
@@ -734,10 +744,45 @@
     el.daemonStatusText.textContent = text;
   }
 
+  function renderPortholeTunnelBar() {
+    if (!el.portholeTunnelBar) return;
+    const mode = portholeStatus?.activeMode;
+    if (!mode) {
+      el.portholeTunnelBar.classList.add("hidden");
+      return;
+    }
+    el.portholeTunnelBar.classList.remove("hidden");
+    const sessionStatus = state?.session?.status || "idle";
+    if (mode === "expose") {
+      const code = portholeStatus.shareCode || "";
+      const reuseHint = sessionStatus === "idle" ? " · переиспользуется при смене игры" : "";
+      el.ptBarStatusText.textContent = "Туннель Porthole активен (хост)" + reuseHint;
+      if (code) {
+        el.ptBarCodeChip.textContent = code;
+        el.ptBarCodeChip.classList.remove("hidden");
+        el.ptBarCopyBtn.classList.remove("hidden");
+      } else {
+        el.ptBarCodeChip.classList.add("hidden");
+        el.ptBarCopyBtn.classList.add("hidden");
+      }
+    } else {
+      const ep = portholeStatus.localEndpoint || "";
+      el.ptBarStatusText.textContent = "Туннель Porthole активен (подключение)";
+      if (ep) {
+        el.ptBarCodeChip.textContent = ep;
+        el.ptBarCodeChip.classList.remove("hidden");
+      } else {
+        el.ptBarCodeChip.classList.add("hidden");
+      }
+      el.ptBarCopyBtn.classList.add("hidden");
+    }
+  }
+
   function renderPortholePill() {
     el.portholePill.classList.remove("status-ok", "status-warn");
     if (!portholeStatus || !portholeStatus.available) {
       el.portholeStatusText.textContent = "Porthole: не найден";
+      renderPortholeTunnelBar();
       return;
     }
     if (portholeStatus.activeMode) {
@@ -748,6 +793,7 @@
       el.portholePill.classList.add("status-warn");
       el.portholeStatusText.textContent = "Porthole: готов";
     }
+    renderPortholeTunnelBar();
   }
 
   function formatBytes(bytes) {
@@ -791,12 +837,14 @@
         badgeClass: "badge-err",
       };
     }
-    if (hasPhoton && !hasSteam && !hasEos) {
+    if (hasPhoton) {
       return {
-        mode: insp.steamAppId ? "steam" : "bridge",
-        shortLabel: "Облако Photon",
-        fullLabel: "Облако Photon",
-        badgeClass: "badge-warn",
+        mode: "bridge",
+        shortLabel: hasSteam ? "Photon + LAN" : "Локальный Photon",
+        fullLabel: hasSteam
+          ? "Локальный Photon (встроен) + Steam LAN"
+          : "Локальный Photon-сервер (встроен)",
+        badgeClass: "badge-accent",
       };
     }
     if (hasEos && (bridgesStatus?.eosBridgePresent || !hasSteam)) {
@@ -1230,10 +1278,12 @@
     if (!portholeStatus?.available) {
       throw new Error("Porthole CLI не найден");
     }
-    if (portholeStatus.activeMode === "expose" && portholeStatus.shareCode) {
-      return portholeStatus;
+    const alreadyExposed = portholeStatus.activeMode === "expose" && Boolean(portholeStatus.shareCode);
+    if (alreadyExposed) {
+      updateBusyOverlay("Переиспользую активный туннель Porthole…");
+    } else {
+      showInfo("Открываю туннель Porthole…");
     }
-    showInfo("Открываю туннель Porthole…");
     portholeStatus = await invoke("porthole_expose", {
       port: sessionPort,
       gamePort,
@@ -2185,7 +2235,12 @@
       if (el.diagEosBridgeDir) {
         el.diagEosBridgeDir.textContent =
           (bridgesStatus.eosBridgeDir || "") +
-          (bridgesStatus.eosBridgePresent ? " (готов)" : " (не установлен)");
+          (bridgesStatus.eosBridgePresent ? " (готов)" : " (не установлен — ручной импорт)");
+      }
+      if (el.diagPhotonStatus) {
+        el.diagPhotonStatus.textContent = photonStatus?.running
+          ? `Активен (UDP ${photonStatus.nameserverPort}/${photonStatus.masterPort}/${photonStatus.gamePort})`
+          : "Встроен в LocalMulti · готов (UDP 5058/5055/5056)";
       }
       if (el.diagBepInExDir) {
         el.diagBepInExDir.textContent =
@@ -2527,7 +2582,14 @@
     if (bridgesStatus) {
       el.setNetBridgeDll.textContent = bridgesStatus.bridgeDllReady ? "Готов" : "Не найден";
       el.setNetSteam.textContent = bridgesStatus.steamBridgePresent ? "Готов" : "Не установлен";
-      el.setNetEos.textContent = bridgesStatus.eosBridgePresent ? "Готов" : "Не установлен";
+      el.setNetEos.textContent = bridgesStatus.eosBridgePresent
+        ? "Готов"
+        : "Не установлен (ручной импорт)";
+      if (el.setNetPhoton) {
+        el.setNetPhoton.textContent = photonStatus?.running
+          ? `Активен (UDP ${photonStatus.nameserverPort}/${photonStatus.masterPort}/${photonStatus.gamePort})`
+          : "Встроен · готов (автозапуск)";
+      }
       if (el.setNetBepInEx) {
         el.setNetBepInEx.textContent = bridgesStatus.bepinexLoaderPresent
           ? "Готов"
@@ -2559,6 +2621,14 @@
     el.paletteImportRow.classList.add("hidden");
     el.paletteImportInput.value = "";
     setSettingsTab(initialTab);
+    invoke("get_photon_status")
+      .then((st) => {
+        photonStatus = st;
+        if (!el.settingsModal.classList.contains("hidden")) {
+          renderSettingsModalControls();
+        }
+      })
+      .catch(() => {});
     renderSettingsModalControls();
     renderUpdateUi();
     el.settingsModal.classList.remove("hidden");
@@ -3393,6 +3463,69 @@
       }
     });
 
+    if (el.ptBarCopyBtn) {
+      el.ptBarCopyBtn.addEventListener("click", async () => {
+        const text =
+          (state?.session?.status === "hosting" && currentInviteCode) ||
+          portholeStatus?.shareCode ||
+          "";
+        if (!text || !navigator.clipboard) return;
+        try {
+          await navigator.clipboard.writeText(text);
+          showInfo(
+            text.startsWith("LM-")
+              ? "Код приглашения LM-… скопирован"
+              : `Код Porthole скопирован: ${text}`
+          );
+        } catch {
+          showError("Не удалось скопировать код в буфер обмена");
+        }
+      });
+    }
+
+    if (el.ptBarJoinBtn) {
+      el.ptBarJoinBtn.addEventListener("click", () => {
+        const candidates = [
+          el.quickInviteInput,
+          el.sgJoinCodeInput,
+          el.sgQuickJoinCodeInput,
+          el.portholeCodeInput,
+        ];
+        const filled = candidates.find((inp) => inp && inp.value.trim().length > 0);
+        if (filled) {
+          joinByUniversalCode(filled.value, selectedGameId);
+          return;
+        }
+        const preferred =
+          uiSettings.uiMode === "pro"
+            ? el.portholeCodeInput || el.quickInviteInput
+            : el.quickInviteInput || el.sgJoinCodeInput;
+        if (preferred) {
+          preferred.focus();
+          preferred.select();
+        }
+        showInfo("Вставьте код приглашения LM-… или SHARE_CODE Porthole и нажмите «Войти»");
+      });
+    }
+
+    if (el.ptBarCloseBtn) {
+      el.ptBarCloseBtn.addEventListener("click", async () => {
+        if (el.ptBarCloseBtn.disabled) return;
+        el.ptBarCloseBtn.disabled = true;
+        showError("");
+        try {
+          portholeStatus = await invoke("porthole_stop");
+          appendLog("Туннель Porthole закрыт вручную");
+          showInfo("Туннель Porthole закрыт");
+          renderAll();
+        } catch (err) {
+          showError(String(err));
+        } finally {
+          el.ptBarCloseBtn.disabled = false;
+        }
+      });
+    }
+
     el.leaveOrCloseBtn.addEventListener("click", leaveOrCloseActiveRoom);
 
     el.copyAddrBtn.addEventListener("click", async () => {
@@ -3480,28 +3613,42 @@
       });
     }
 
-    if (el.importEosBridgeBtn) {
-      el.importEosBridgeBtn.addEventListener("click", async () => {
-        showError("");
-        try {
-          const filePath = await invoke("pick_bridge_file");
-          if (!filePath) return;
-          el.importEosBridgeBtn.disabled = true;
-          el.importEosBridgeBtn.textContent = "Импорт…";
-          const res = await invoke("import_eos_bridge", { filePath });
-          bridgesStatus = await invoke("get_bridges_status");
-          const filesList = (res.installedFiles || []).join(", ");
-          const msg = `EOS-мост импортирован (${res.variant}): ${filesList}`;
-          showInfo(msg);
-          appendLog(msg);
-          renderAll();
-        } catch (err) {
-          showError(String(err));
-        } finally {
-          el.importEosBridgeBtn.disabled = false;
-          el.importEosBridgeBtn.textContent = "EOS (.7z)";
+    async function importEosBridgeWithButton(button, idleLabel) {
+      if (!button || button.disabled) return;
+      showError("");
+      try {
+        const filePath = await invoke("pick_bridge_file");
+        if (!filePath) return;
+        button.disabled = true;
+        button.textContent = "Импорт…";
+        const res = await invoke("import_eos_bridge", { filePath });
+        bridgesStatus = await invoke("get_bridges_status");
+        const filesList = (res.installedFiles || []).join(", ");
+        const msg = `EOS-мост импортирован (${res.variant}): ${filesList}`;
+        showInfo(msg);
+        appendLog(msg);
+        renderAll();
+        if (!el.settingsModal.classList.contains("hidden")) {
+          renderSettingsModalControls();
         }
-      });
+      } catch (err) {
+        showError(String(err));
+      } finally {
+        button.disabled = false;
+        button.textContent = idleLabel;
+      }
+    }
+
+    if (el.importEosBridgeBtn) {
+      el.importEosBridgeBtn.addEventListener("click", () =>
+        importEosBridgeWithButton(el.importEosBridgeBtn, "EOS (.7z)")
+      );
+    }
+
+    if (el.setImportEosBridgeBtn) {
+      el.setImportEosBridgeBtn.addEventListener("click", () =>
+        importEosBridgeWithButton(el.setImportEosBridgeBtn, "Импорт EOS (.7z / .dll)")
+      );
     }
 
     if (el.installBepInExBtn) {
@@ -3863,10 +4010,21 @@
       const nextStatus = nextState?.session?.status || "idle";
       const becameIdle =
         prevSessionStatus && prevSessionStatus !== "idle" && nextStatus === "idle";
+      const statusChanged = prevSessionStatus !== nextStatus;
       prevSessionStatus = nextStatus;
       state = nextState;
       renderAll();
-      if (becameIdle && portholeStatus?.activeMode) {
+      if (statusChanged) {
+        invoke("get_photon_status")
+          .then((st) => {
+            photonStatus = st;
+            renderAll();
+          })
+          .catch(() => {});
+      }
+      // Keep active host ("expose") tunnel alive across room close / game switches so
+      // creating the next room reuses it immediately; only stop client ("connect") tunnels.
+      if (becameIdle && portholeStatus?.activeMode === "connect") {
         stopPortholeBestEffort().then(() => {
           renderAll();
         });
@@ -3917,6 +4075,9 @@
       prevSessionStatus = state?.session?.status || "idle";
       portholeStatus = boot.porthole;
       bridgesStatus = boot.bridges;
+      try {
+        photonStatus = await invoke("get_photon_status");
+      } catch {}
       populateAdapters(state.bindIp);
 
       if (!state.broadcastAddrs || state.broadcastAddrs.length === 0) {

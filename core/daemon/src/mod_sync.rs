@@ -92,6 +92,8 @@ pub fn import_mod_file(
     Ok(file_name)
 }
 
+pub const DEFAULT_MOD_SYNC_PORT: u16 = 47822;
+
 pub struct ModSyncServer {
     port: u16,
     stop: Arc<AtomicBool>,
@@ -101,7 +103,8 @@ pub struct ModSyncServer {
 
 impl ModSyncServer {
     pub fn start(bind_ip: Ipv4Addr, allowlist: HashMap<String, PathBuf>) -> Result<Self, String> {
-        let listener = TcpListener::bind((bind_ip, 0))
+        let listener = TcpListener::bind((bind_ip, DEFAULT_MOD_SYNC_PORT))
+            .or_else(|_| TcpListener::bind((bind_ip, 0)))
             .map_err(|e| format!("Не удалось открыть TCP-сервер синхронизации модов: {e}"))?;
         listener
             .set_nonblocking(true)
