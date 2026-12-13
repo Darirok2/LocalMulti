@@ -47,9 +47,15 @@ static ORIG_K32_GET_MODULE_FILE_NAME_EX_W: AtomicUsize = AtomicUsize::new(0);
 static ORIG_K32_GET_MODULE_FILE_NAME_EX_A: AtomicUsize = AtomicUsize::new(0);
 static ORIG_PSAPI_GET_MODULE_FILE_NAME_EX_W: AtomicUsize = AtomicUsize::new(0);
 static ORIG_PSAPI_GET_MODULE_FILE_NAME_EX_A: AtomicUsize = AtomicUsize::new(0);
+static ORIG_GET_PROC_ADDRESS: AtomicUsize = AtomicUsize::new(0);
+static ORIG_STEAM_INVITE_DIALOG: AtomicUsize = AtomicUsize::new(0);
+static ORIG_STEAM_SET_LOBBY_DATA: AtomicUsize = AtomicUsize::new(0);
+static ORIG_STEAM_GET_LOBBY_OWNER: AtomicUsize = AtomicUsize::new(0);
+static ORIG_STEAM_SET_LOBBY_JOINABLE: AtomicUsize = AtomicUsize::new(0);
 
 static STEAM_BRIDGE_HMODULE: AtomicUsize = AtomicUsize::new(0);
 static EOS_BRIDGE_HMODULE: AtomicUsize = AtomicUsize::new(0);
+static LAST_CAPTURED_LOBBY_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 type FileRedirectEntry = (String, Vec<u16>);
 
@@ -66,6 +72,7 @@ static ORIG_EOS_DLL_UTF16: OnceLock<Vec<u16>> = OnceLock::new();
 static FILE_REDIRECTS: OnceLock<Vec<FileRedirectEntry>> = OnceLock::new();
 static LAN_BROADCAST_TARGETS: OnceLock<Vec<u32>> = OnceLock::new();
 static BRIDGE_LOG_PATH: OnceLock<Mutex<String>> = OnceLock::new();
+static LOBBY_FILE_PATH: OnceLock<String> = OnceLock::new();
 
 type FnLoadLibraryA = unsafe extern "system" fn(*const u8) -> HMODULE;
 type FnLoadLibraryW = unsafe extern "system" fn(*const u16) -> HMODULE;
@@ -92,6 +99,132 @@ type FnGetModuleFileNameW = unsafe extern "system" fn(HMODULE, *mut u16, u32) ->
 type FnGetModuleFileNameA = unsafe extern "system" fn(HMODULE, *mut u8, u32) -> u32;
 type FnGetModuleFileNameExW = unsafe extern "system" fn(HANDLE, HMODULE, *mut u16, u32) -> u32;
 type FnGetModuleFileNameExA = unsafe extern "system" fn(HANDLE, HMODULE, *mut u8, u32) -> u32;
+type FnGetProcAddress = unsafe extern "system" fn(HMODULE, *const u8) -> *const c_void;
+type FnSteamInviteDialog = unsafe extern "system" fn(*mut c_void, u64);
+type FnSteamSetLobbyData = unsafe extern "system" fn(*mut c_void, u64, *const u8, *const u8) -> u8;
+type FnSteamGetLobbyOwner = unsafe extern "system" fn(*mut c_void, u64) -> u64;
+type FnSteamSetLobbyJoinable = unsafe extern "system" fn(*mut c_void, u64, u8) -> u8;
+
+/// Returns true when `steam_id` matches a valid Steamworks Lobby `CSteamID`
+/// (Universe=Public(1), AccountType=Chat(8), Instance flag `k_EChatInstanceFlagLobby`).
+pub fn is_valid_steam_lobby_id(steam_id: u64) -> bool {
+    let universe_and_type = steam_id >> 52;
+    let instance_flags = (steam_id >> 32) & 0x000F_FFFF;
+    universe_and_type == 0x018 && (instance_flags & 0x0004_0000) != 0 && (steam_id as u32) != 0
+}
+
+fn record_captured_steam_lobby(steam_id_lobby: u64) {
+    if !is_valid_steam_lobby_id(steam_id_lobby) {
+        return;
+    }
+    let prev = LAST_CAPTURED_LOBBY_ID.swap(steam_id_lobby, Ordering::AcqRel);
+    if prev == steam_id_lobby {
+        return;
+    }
+    log_bridge(&format!("Captured active Steam lobby ID: {steam_id_lobby}"));
+    if let Some(path) = LOBBY_FILE_PATH.get() {
+        let _ = fs::write(path, steam_id_lobby.to_string());
+    }
+}
+
+unsafe extern "system" fn hooked_steam_invite_dialog(this: *mut c_void, steam_id_lobby: u64) {
+    record_captured_steam_lobby(steam_id_lobby);
+    let orig = ORIG_STEAM_INVITE_DIALOG.load(Ordering::Acquire);
+    if orig != 0 {
+        let f: FnSteamInviteDialog = std::mem::transmute(orig);
+        f(this, steam_id_lobby);
+    }
+}
+
+unsafe extern "system" fn hooked_steam_set_lobby_data(
+    this: *mut c_void,
+    steam_id_lobby: u64,
+    pch_key: *const u8,
+    pch_value: *const u8,
+) -> u8 {
+    record_captured_steam_lobby(steam_id_lobby);
+    let orig = ORIG_STEAM_SET_LOBBY_DATA.load(Ordering::Acquire);
+    if orig != 0 {
+        let f: FnSteamSetLobbyData = std::mem::transmute(orig);
+        f(this, steam_id_lobby, pch_key, pch_value)
+    } else {
+        0
+    }
+}
+
+unsafe extern "system" fn hooked_steam_get_lobby_owner(
+    this: *mut c_void,
+    steam_id_lobby: u64,
+) -> u64 {
+    record_captured_steam_lobby(steam_id_lobby);
+    let orig = ORIG_STEAM_GET_LOBBY_OWNER.load(Ordering::Acquire);
+    if orig != 0 {
+        let f: FnSteamGetLobbyOwner = std::mem::transmute(orig);
+        f(this, steam_id_lobby)
+    } else {
+        0
+    }
+}
+
+unsafe extern "system" fn hooked_steam_set_lobby_joinable(
+    this: *mut c_void,
+    steam_id_lobby: u64,
+    b_joinable: u8,
+) -> u8 {
+    record_captured_steam_lobby(steam_id_lobby);
+    let orig = ORIG_STEAM_SET_LOBBY_JOINABLE.load(Ordering::Acquire);
+    if orig != 0 {
+        let f: FnSteamSetLobbyJoinable = std::mem::transmute(orig);
+        f(this, steam_id_lobby, b_joinable)
+    } else {
+        0
+    }
+}
+
+unsafe extern "system" fn hooked_get_proc_address(
+    h_module: HMODULE,
+    lp_proc_name: *const u8,
+) -> *const c_void {
+    let orig = ORIG_GET_PROC_ADDRESS.load(Ordering::Acquire);
+    let real_ptr = if orig != 0 {
+        let f: FnGetProcAddress = std::mem::transmute(orig);
+        f(h_module, lp_proc_name)
+    } else {
+        std::ptr::null()
+    };
+    if real_ptr.is_null() || LOBBY_FILE_PATH.get().is_none() {
+        return real_ptr;
+    }
+    let steam_h = STEAM_BRIDGE_HMODULE.load(Ordering::Acquire);
+    if steam_h == 0 || (h_module as usize) != steam_h {
+        return real_ptr;
+    }
+    if (lp_proc_name as usize) <= 0xFFFF {
+        return real_ptr;
+    }
+    if let Some(name) = ansi_ptr_to_string(lp_proc_name) {
+        match name.as_str() {
+            "SteamAPI_ISteamFriends_ActivateGameOverlayInviteDialog" => {
+                ORIG_STEAM_INVITE_DIALOG.store(real_ptr as usize, Ordering::Release);
+                return hooked_steam_invite_dialog as *const () as *const c_void;
+            }
+            "SteamAPI_ISteamMatchmaking_SetLobbyData" => {
+                ORIG_STEAM_SET_LOBBY_DATA.store(real_ptr as usize, Ordering::Release);
+                return hooked_steam_set_lobby_data as *const () as *const c_void;
+            }
+            "SteamAPI_ISteamMatchmaking_GetLobbyOwner" => {
+                ORIG_STEAM_GET_LOBBY_OWNER.store(real_ptr as usize, Ordering::Release);
+                return hooked_steam_get_lobby_owner as *const () as *const c_void;
+            }
+            "SteamAPI_ISteamMatchmaking_SetLobbyJoinable" => {
+                ORIG_STEAM_SET_LOBBY_JOINABLE.store(real_ptr as usize, Ordering::Release);
+                return hooked_steam_set_lobby_joinable as *const () as *const c_void;
+            }
+            _ => {}
+        }
+    }
+    real_ptr
+}
 
 fn log_bridge(msg: &str) {
     if let Some(lock) = BRIDGE_LOG_PATH.get() {
@@ -1344,6 +1477,16 @@ unsafe fn patch_module_if_needed(module_base: usize, label: &str) {
         ) {
             loader_hits += 1;
         }
+        if LOBBY_FILE_PATH.get().is_some()
+            && patch_iat_slot(
+                module_base,
+                is_loader_dll,
+                "GetProcAddress",
+                hooked_get_proc_address as *const () as usize,
+            )
+        {
+            loader_hits += 1;
+        }
     }
 
     let mut sock_hits = 0usize;
@@ -1407,6 +1550,9 @@ unsafe fn resolve_real_apis() {
         }
         if let Some(f) = GetProcAddress(k32, c"K32GetModuleFileNameExA".as_ptr() as *const u8) {
             ORIG_K32_GET_MODULE_FILE_NAME_EX_A.store(f as usize, Ordering::Release);
+        }
+        if let Some(f) = GetProcAddress(k32, c"GetProcAddress".as_ptr() as *const u8) {
+            ORIG_GET_PROC_ADDRESS.store(f as usize, Ordering::Release);
         }
     }
 
@@ -1482,6 +1628,12 @@ pub unsafe extern "system" fn localmulti_bridge_init(_param: *mut c_void) -> u32
 
     if let Ok(log_path) = std::env::var("LOCALMULTI_BRIDGE_LOG") {
         let _ = BRIDGE_LOG_PATH.set(Mutex::new(log_path));
+    }
+    if let Ok(lobby_file) = std::env::var("LOCALMULTI_LOBBY_FILE") {
+        let trimmed = lobby_file.trim();
+        if !trimmed.is_empty() {
+            let _ = LOBBY_FILE_PATH.set(trimmed.to_string());
+        }
     }
     log_bridge("Bridge synchronous init started (Zero-Overwrite)");
 
@@ -1755,5 +1907,18 @@ mod tests {
         assert_eq!(ansi_written as usize, path_str.len());
         assert_eq!(&ansi_full[..ansi_written as usize], path_str.as_bytes());
         assert_eq!(ansi_full[ansi_written as usize], 0);
+    }
+
+    #[test]
+    fn validates_steam_lobby_ids_by_csteamid_bit_layout() {
+        // Standard Steamworks lobby CSteamID: Universe=1, Type=Chat(8), Instance=Lobby(0x00040000)
+        let valid_lobby: u64 = 0x0186_0000_0001_2345; // 109775240967234373
+        let valid_lobby_2: u64 = 0x0184_0000_0000_0001;
+        let user_steam_id: u64 = 76561198000000000; // Universe=1, Type=Individual(1)
+        assert!(is_valid_steam_lobby_id(valid_lobby));
+        assert!(is_valid_steam_lobby_id(valid_lobby_2));
+        assert!(!is_valid_steam_lobby_id(user_steam_id));
+        assert!(!is_valid_steam_lobby_id(0));
+        assert!(!is_valid_steam_lobby_id(0x0186_0000_0000_0000));
     }
 }

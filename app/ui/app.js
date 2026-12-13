@@ -213,6 +213,9 @@
     sgSharedBridgeBanner: document.getElementById("sgSharedBridgeBanner"),
     sgSharedBridgeText: document.getElementById("sgSharedBridgeText"),
     sgAcceptBridgeBtn: document.getElementById("sgAcceptBridgeBtn"),
+    sgHostLobbyBanner: document.getElementById("sgHostLobbyBanner"),
+    sgHostLobbyText: document.getElementById("sgHostLobbyText"),
+    sgJoinHostLobbyBtn: document.getElementById("sgJoinHostLobbyBtn"),
     sgActiveHint: document.getElementById("sgActiveHint"),
 
     sgPeersCard: document.getElementById("sgPeersCard"),
@@ -282,6 +285,9 @@
     sharedBridgeBannerPro: document.getElementById("sharedBridgeBannerPro"),
     sharedBridgeTextPro: document.getElementById("sharedBridgeTextPro"),
     acceptBridgeBtnPro: document.getElementById("acceptBridgeBtnPro"),
+    hostLobbyBannerPro: document.getElementById("hostLobbyBannerPro"),
+    hostLobbyTextPro: document.getElementById("hostLobbyTextPro"),
+    joinHostLobbyBtnPro: document.getElementById("joinHostLobbyBtnPro"),
     portholeShareBanner: document.getElementById("portholeShareBanner"),
     portholeShareCodeText: document.getElementById("portholeShareCodeText"),
     copyPortholeCodeBtn: document.getElementById("copyPortholeCodeBtn"),
@@ -1941,6 +1947,7 @@
       if (el.sgReconnectBanner) el.sgReconnectBanner.classList.add("hidden");
       if (el.sgSharedSaveBanner) el.sgSharedSaveBanner.classList.add("hidden");
       if (el.sgSharedBridgeBanner) el.sgSharedBridgeBanner.classList.add("hidden");
+      if (el.sgHostLobbyBanner) el.sgHostLobbyBanner.classList.add("hidden");
       renderSimpleLanRooms(game);
       return;
     }
@@ -1959,6 +1966,7 @@
       }
       if (el.sgSharedSaveBanner) el.sgSharedSaveBanner.classList.add("hidden");
       if (el.sgSharedBridgeBanner) el.sgSharedBridgeBanner.classList.add("hidden");
+      if (el.sgHostLobbyBanner) el.sgHostLobbyBanner.classList.add("hidden");
       if (el.sgSyncBanner) el.sgSyncBanner.classList.add("hidden");
       return;
     }
@@ -2011,11 +2019,24 @@
       }
     }
 
+    if (el.sgHostLobbyBanner && el.sgHostLobbyText) {
+      if (session.status === "joined" && session.gameLobbyId) {
+        el.sgHostLobbyBanner.classList.remove("hidden");
+        el.sgHostLobbyText.textContent = `Хост открыл игровое лобби (${session.gameLobbyId}) — вход напрямую без Shift+Tab`;
+      } else {
+        el.sgHostLobbyBanner.classList.add("hidden");
+      }
+    }
+
     if (el.sgActiveHint) {
       el.sgActiveHint.textContent =
         session.status === "hosting"
-          ? "Создайте лобби в игре — приглашение улетит другу автоматически (запасной вариант: Shift+Tab → Пригласить)."
-          : "Нажмите «Запустить и войти к хосту» — вход в лобби хоста сработает автоматически (запасной вариант: Shift+Tab).";
+          ? session.gameLobbyId
+            ? `Игровое лобби хоста (${session.gameLobbyId}) передано в комнату — друзья могут войти в 1 клик без Shift+Tab.`
+            : "Создайте лобби внутри игры — его ID автоматически передастся друзьям для входа без Shift+Tab."
+          : session.gameLobbyId
+            ? "Нажмите «▶ Войти в лобби хоста» (или «▶ Запустить игру») — игра откроется сразу с подключением к лобби."
+            : "Ждём, пока хост создаст лобби в игре (или используйте внутриигровой список / Shift+Tab).";
     }
 
     // Sync banner inside Simple Mode
@@ -2283,6 +2304,7 @@
       if (el.reconnectBannerPro) el.reconnectBannerPro.classList.add("hidden");
       if (el.sharedSaveBannerPro) el.sharedSaveBannerPro.classList.add("hidden");
       if (el.sharedBridgeBannerPro) el.sharedBridgeBannerPro.classList.add("hidden");
+      if (el.hostLobbyBannerPro) el.hostLobbyBannerPro.classList.add("hidden");
       el.hostRoomBtn.textContent =
         session.status === "joining" ? "Подключение…" : "Создать комнату";
       renderDiscoveredRooms(game);
@@ -2305,6 +2327,7 @@
       el.syncModsBtn.classList.add("hidden");
       if (el.sharedSaveBannerPro) el.sharedSaveBannerPro.classList.add("hidden");
       if (el.sharedBridgeBannerPro) el.sharedBridgeBannerPro.classList.add("hidden");
+      if (el.hostLobbyBannerPro) el.hostLobbyBannerPro.classList.add("hidden");
       if (el.reconnectBannerPro) {
         el.reconnectBannerPro.classList.remove("hidden");
         el.reconnectBannerTextPro.textContent =
@@ -2361,6 +2384,15 @@
         el.sharedBridgeTextPro.textContent = `У хоста есть готовый ${missingBridge.label} (${formatBytes(missingBridge.offer.sizeBytes || 0)}) — скачать по P2P без GitHub`;
       } else {
         el.sharedBridgeBannerPro.classList.add("hidden");
+      }
+    }
+
+    if (el.hostLobbyBannerPro && el.hostLobbyTextPro) {
+      if (session.status === "joined" && session.gameLobbyId) {
+        el.hostLobbyBannerPro.classList.remove("hidden");
+        el.hostLobbyTextPro.textContent = `Хост открыл игровое лобби (${session.gameLobbyId}) — вход напрямую (+connect_lobby)`;
+      } else {
+        el.hostLobbyBannerPro.classList.add("hidden");
       }
     }
 
@@ -2776,12 +2808,14 @@
     return { hostIp: parts[0].trim(), sessionPort: port };
   }
 
-  async function launchSelectedGame(explicitMode) {
+  async function launchSelectedGame(explicitMode, explicitLobbyId = null) {
     const game = getSelectedGame();
     if (!game || isLaunchingGame) return;
     isLaunchingGame = true;
     if (el.sgLaunchBtn) el.sgLaunchBtn.disabled = true;
     if (el.launchGameBtn) el.launchGameBtn.disabled = true;
+    if (el.sgJoinHostLobbyBtn) el.sgJoinHostLobbyBtn.disabled = true;
+    if (el.joinHostLobbyBtnPro) el.joinHostLobbyBtnPro.disabled = true;
     showError("");
     try {
       const launchMode =
@@ -2793,6 +2827,15 @@
         ? el.offlineCloudPatchCheck.checked
         : true;
       const modProfile = getModProfileForGame(game.id);
+      const sess = state?.session;
+      const connectLobbyId =
+        explicitLobbyId ||
+        (sess &&
+        sess.status === "joined" &&
+        sess.gameLobbyId &&
+        (!sess.gameId || sess.gameId === game.id)
+          ? sess.gameLobbyId
+          : null);
 
       await invoke("launch_game", {
         gameId: game.id,
@@ -2801,6 +2844,7 @@
         enableOverlay,
         enableOfflineCloudPatch,
         modProfile,
+        connectLobbyId,
       });
       const label =
         launchMode === "steam"
@@ -2808,14 +2852,17 @@
           : launchMode === "bridge"
             ? "с LAN-мостом"
             : "напрямую";
-      appendLog(`Запущена игра "${game.inspection.gameName}" (${label}, профиль ${modProfile})`);
-      showInfo(`Запуск «${game.inspection.gameName}» (${label})`);
+      const lobbyNote = connectLobbyId ? `, вход в лобби ${connectLobbyId}` : "";
+      appendLog(`Запущена игра "${game.inspection.gameName}" (${label}, профиль ${modProfile}${lobbyNote})`);
+      showInfo(`Запуск «${game.inspection.gameName}» (${label}${lobbyNote})`);
     } catch (err) {
       showError(String(err));
     } finally {
       isLaunchingGame = false;
       if (el.sgLaunchBtn) el.sgLaunchBtn.disabled = false;
       if (el.launchGameBtn) el.launchGameBtn.disabled = false;
+      if (el.sgJoinHostLobbyBtn) el.sgJoinHostLobbyBtn.disabled = false;
+      if (el.joinHostLobbyBtnPro) el.joinHostLobbyBtnPro.disabled = false;
     }
   }
 
@@ -3235,6 +3282,16 @@
     if (el.acceptBridgeBtnPro) {
       el.acceptBridgeBtnPro.addEventListener("click", () =>
         acceptSharedSteamBridgeNow(el.acceptBridgeBtnPro)
+      );
+    }
+    if (el.sgJoinHostLobbyBtn) {
+      el.sgJoinHostLobbyBtn.addEventListener("click", () =>
+        launchSelectedGame(null, state?.session?.gameLobbyId || null)
+      );
+    }
+    if (el.joinHostLobbyBtnPro) {
+      el.joinHostLobbyBtnPro.addEventListener("click", () =>
+        launchSelectedGame(null, state?.session?.gameLobbyId || null)
       );
     }
 

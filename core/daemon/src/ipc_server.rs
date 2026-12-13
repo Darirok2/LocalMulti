@@ -458,6 +458,20 @@ fn handle_command(
                 Err(e) => (IpcResponse::failure(id, e), false),
             }
         }
+        IpcCommand::SetGameLobbyId { lobby_id } => {
+            match manager.set_game_lobby_id(lobby_id.as_deref()) {
+                Ok(()) => (
+                    IpcResponse::success(
+                        id,
+                        Some(IpcPayload::State {
+                            state: manager.snapshot(),
+                        }),
+                    ),
+                    false,
+                ),
+                Err(e) => (IpcResponse::failure(id, e), false),
+            }
+        }
         IpcCommand::RefreshDiscovery => {
             manager.refresh_discovery();
             (

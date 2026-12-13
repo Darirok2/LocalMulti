@@ -270,6 +270,8 @@ pub struct SessionStateSnapshot {
     pub shared_eos_bridge: Option<SharedBridgeOffer>,
     #[serde(default)]
     pub shared_bepinex_loader: Option<SharedBridgeOffer>,
+    #[serde(default)]
+    pub game_lobby_id: Option<String>,
 }
 
 impl Default for SessionStateSnapshot {
@@ -292,7 +294,18 @@ impl Default for SessionStateSnapshot {
             shared_steam_bridge: None,
             shared_eos_bridge: None,
             shared_bepinex_loader: None,
+            game_lobby_id: None,
         }
+    }
+}
+
+/// Validates and normalizes an in-game Steamworks Lobby ID (10..=24 ASCII digits).
+pub fn sanitize_game_lobby_id(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if (10..=24).contains(&trimmed.len()) && trimmed.bytes().all(|b| b.is_ascii_digit()) {
+        Some(trimmed.to_string())
+    } else {
+        None
     }
 }
 

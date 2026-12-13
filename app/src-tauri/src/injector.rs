@@ -55,8 +55,22 @@ fn to_utf16_nul(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
-fn format_quoted_command_line(exe_path: &Path) -> Vec<u16> {
-    to_utf16_nul(&format!("\"{}\"", exe_path.display()))
+fn format_quoted_command_line(exe_path: &Path, extra_args: &[String]) -> Vec<u16> {
+    let mut cmd = format!("\"{}\"", exe_path.display());
+    for arg in extra_args {
+        if arg.is_empty() {
+            continue;
+        }
+        cmd.push(' ');
+        if arg.contains([' ', '\t', '"']) {
+            cmd.push('"');
+            cmd.push_str(&arg.replace('"', "\\\""));
+            cmd.push('"');
+        } else {
+            cmd.push_str(arg);
+        }
+    }
+    to_utf16_nul(&cmd)
 }
 
 fn build_unicode_env_block(extra_vars: &[(String, String)]) -> Vec<u16> {
@@ -134,6 +148,7 @@ pub fn launch_game_with_bridge(
     game_dir: &Path,
     bridge_dll: &Path,
     extra_env: &[(String, String)],
+    extra_args: &[String],
 ) -> Result<u32, String> {
     if !exe_path.is_file() {
         return Err(format!(
@@ -147,7 +162,7 @@ pub fn launch_game_with_bridge(
     validate_pe64_executable(exe_path)?;
 
     let exe_w = to_utf16_nul(&exe_path.to_string_lossy());
-    let mut cmdline_w = format_quoted_command_line(exe_path);
+    let mut cmdline_w = format_quoted_command_line(exe_path, extra_args);
     let dir_w = to_utf16_nul(&game_dir.to_string_lossy());
     let env_block = build_unicode_env_block(extra_env);
     let dll_w = to_utf16_nul(&bridge_dll.to_string_lossy());
@@ -360,10 +375,23 @@ mod tests {
 
     #[test]
     fn formats_quoted_command_line_with_spaces_and_nul() {
-        let w = format_quoted_command_line(Path::new(r"C:\Program Files\My Game\game.exe"));
+        let w = format_quoted_command_line(Path::new(r"C:\Program Files\My Game\game.exe"), &[]);
         assert_eq!(w.last(), Some(&0));
         let decoded = String::from_utf16_lossy(&w[..w.len() - 1]);
         assert_eq!(decoded, "\"C:\\Program Files\\My Game\\game.exe\"");
+
+        let with_lobby = format_quoted_command_line(
+            Path::new(r"C:\Program Files\My Game\game.exe"),
+            &[
+                "+connect_lobby".to_string(),
+                "109775240967234373".to_string(),
+            ],
+        );
+        let decoded_lobby = String::from_utf16_lossy(&with_lobby[..with_lobby.len() - 1]);
+        assert_eq!(
+            decoded_lobby,
+            "\"C:\\Program Files\\My Game\\game.exe\" +connect_lobby 109775240967234373"
+        );
     }
 
     #[test]

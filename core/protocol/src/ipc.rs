@@ -86,6 +86,10 @@ pub enum IpcCommand {
     SetModSyncEndpoint {
         endpoint: Option<String>,
     },
+    #[serde(rename_all = "camelCase")]
+    SetGameLobbyId {
+        lobby_id: Option<String>,
+    },
     RefreshDiscovery,
     Shutdown,
 }

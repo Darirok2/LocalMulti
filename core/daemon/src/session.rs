@@ -137,6 +137,7 @@ enum ActiveSession {
         mod_sync_server: Option<ModSyncServer>,
         shared_save: Option<SharedSaveOffer>,
         shared_bridges: SharedBridgeSlots,
+        game_lobby_id: Option<String>,
         remote_peers: Vec<RemotePeer>,
         last_beacon_at: Option<Instant>,
     },
@@ -156,6 +157,7 @@ enum ActiveSession {
         max_players: u8,
         shared_save: Option<SharedSaveOffer>,
         shared_bridges: SharedBridgeSlots,
+        game_lobby_id: Option<String>,
         last_attempt_at: Instant,
         attempts: u8,
     },
@@ -172,6 +174,7 @@ enum ActiveSession {
         host_manifest: Option<ModManifest>,
         shared_save: Option<SharedSaveOffer>,
         shared_bridges: SharedBridgeSlots,
+        game_lobby_id: Option<String>,
         last_heartbeat_sent: Instant,
         last_host_seen: Instant,
     },
@@ -303,6 +306,7 @@ impl SessionManager {
                 mod_sync_server,
                 shared_save,
                 shared_bridges,
+                game_lobby_id,
                 remote_peers,
                 ..
             } => {
@@ -340,6 +344,7 @@ impl SessionManager {
                     shared_steam_bridge: shared_bridges.steam.clone(),
                     shared_eos_bridge: shared_bridges.eos.clone(),
                     shared_bepinex_loader: shared_bridges.bepinex.clone(),
+                    game_lobby_id: game_lobby_id.clone(),
                 }
             }
             ActiveSession::Joining {
@@ -365,6 +370,7 @@ impl SessionManager {
                 shared_steam_bridge: None,
                 shared_eos_bridge: None,
                 shared_bepinex_loader: None,
+                game_lobby_id: None,
             },
             ActiveSession::Reconnecting {
                 room_id,
@@ -375,6 +381,7 @@ impl SessionManager {
                 max_players,
                 shared_save,
                 shared_bridges,
+                game_lobby_id,
                 attempts,
                 ..
             } => SessionStateSnapshot {
@@ -397,6 +404,7 @@ impl SessionManager {
                 shared_steam_bridge: shared_bridges.steam.clone(),
                 shared_eos_bridge: shared_bridges.eos.clone(),
                 shared_bepinex_loader: shared_bridges.bepinex.clone(),
+                game_lobby_id: game_lobby_id.clone(),
             },
             ActiveSession::Joined {
                 room_id,
@@ -411,6 +419,7 @@ impl SessionManager {
                 host_manifest,
                 shared_save,
                 shared_bridges,
+                game_lobby_id,
                 ..
             } => SessionStateSnapshot {
                 status: "joined".to_string(),
@@ -430,6 +439,7 @@ impl SessionManager {
                 shared_steam_bridge: shared_bridges.steam.clone(),
                 shared_eos_bridge: shared_bridges.eos.clone(),
                 shared_bepinex_loader: shared_bridges.bepinex.clone(),
+                game_lobby_id: game_lobby_id.clone(),
             },
         };
 
@@ -765,10 +775,50 @@ impl SessionManager {
             mod_sync_server,
             shared_save: None,
             shared_bridges: SharedBridgeSlots::default(),
+            game_lobby_id: None,
             remote_peers: Vec::new(),
             last_beacon_at: None,
         };
         self.send_beacon_if_hosting();
+        self.dirty = true;
+        Ok(())
+    }
+
+    pub fn set_game_lobby_id(&mut self, raw_lobby_id: Option<&str>) -> Result<(), String> {
+        let normalized = match raw_lobby_id {
+            Some(raw) if !raw.trim().is_empty() => Some(
+                localmulti_protocol::sanitize_game_lobby_id(raw)
+                    .ok_or_else(|| "Некорректный ID игрового лобби".to_string())?,
+            ),
+            _ => None,
+        };
+
+        let (room_id_cloned, targets) = match &mut self.active {
+            ActiveSession::Hosting {
+                room_id,
+                game_lobby_id,
+                remote_peers,
+                ..
+            } => {
+                if *game_lobby_id == normalized {
+                    return Ok(());
+                }
+                *game_lobby_id = normalized.clone();
+                (
+                    room_id.clone(),
+                    remote_peers.iter().map(|p| p.sock_addr).collect::<Vec<_>>(),
+                )
+            }
+            _ => return Ok(()),
+        };
+
+        let pkt = LanPacket::LobbySync {
+            room_id: room_id_cloned,
+            lobby_id: normalized,
+        };
+        for addr in targets {
+            let _ = self.transport.send_packet(addr, &pkt);
+        }
         self.dirty = true;
         Ok(())
     }
@@ -1181,6 +1231,7 @@ impl SessionManager {
                 max_players,
                 shared_save,
                 shared_bridges,
+                game_lobby_id,
                 last_heartbeat_sent,
                 last_host_seen,
                 ..
@@ -1196,6 +1247,7 @@ impl SessionManager {
                         max_players: *max_players,
                         shared_save: shared_save.clone(),
                         shared_bridges: shared_bridges.clone(),
+                        game_lobby_id: game_lobby_id.clone(),
                         last_attempt_at: now,
                         attempts: 1,
                     };
@@ -1352,6 +1404,7 @@ impl SessionManager {
                     mod_sync_server,
                     shared_save,
                     shared_bridges,
+                    game_lobby_id,
                     remote_peers,
                     ..
                 } = &mut self.active
@@ -1451,6 +1504,7 @@ impl SessionManager {
                         shared_steam_bridge: shared_bridges.steam.clone(),
                         shared_eos_bridge: shared_bridges.eos.clone(),
                         shared_bepinex_loader: shared_bridges.bepinex.clone(),
+                        game_lobby_id: game_lobby_id.clone(),
                     };
                     let _ = self.transport.send_packet(from, &accept);
 
@@ -1475,6 +1529,7 @@ impl SessionManager {
                 shared_steam_bridge,
                 shared_eos_bridge,
                 shared_bepinex_loader,
+                game_lobby_id,
             } => {
                 let (expected_host, local_game_id, was_reconnecting) = match &self.active {
                     ActiveSession::Joining {
@@ -1504,6 +1559,7 @@ impl SessionManager {
                             eos: shared_eos_bridge,
                             bepinex: shared_bepinex_loader,
                         },
+                        game_lobby_id,
                         last_heartbeat_sent: now,
                         last_host_seen: now,
                     };
@@ -1581,6 +1637,25 @@ impl SessionManager {
                         }
                         *last_host_seen = now;
                         logs.push("Хост раздал LAN-мост/лоадер по P2P".to_string());
+                        self.dirty = true;
+                    }
+                }
+            }
+            LanPacket::LobbySync { room_id, lobby_id } => {
+                if let ActiveSession::Joined {
+                    room_id: active_room,
+                    host_addr,
+                    game_lobby_id,
+                    last_host_seen,
+                    ..
+                } = &mut self.active
+                {
+                    if *host_addr == from && *active_room == room_id {
+                        *game_lobby_id = lobby_id.clone();
+                        *last_host_seen = now;
+                        if let Some(id) = lobby_id {
+                            logs.push(format!("Хост открыл игровое лобби ({id})"));
+                        }
                         self.dirty = true;
                     }
                 }

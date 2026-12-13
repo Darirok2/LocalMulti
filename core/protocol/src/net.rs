@@ -1,8 +1,8 @@
 use crate::{
-    sanitize_text, validate_max_players, validate_player_name, validate_port, validate_room_name,
-    ModDiff, ModEntry, ModManifest, PeerInfo, SharedBridgeOffer, SharedSaveOffer,
-    MAX_GAME_NAME_LEN, MAX_MOD_COUNT, MAX_PLAYER_NAME_LEN, MAX_ROOM_NAME_LEN, MAX_UDP_PACKET_SIZE,
-    PROTOCOL_VERSION,
+    sanitize_game_lobby_id, sanitize_text, validate_max_players, validate_player_name,
+    validate_port, validate_room_name, ModDiff, ModEntry, ModManifest, PeerInfo, SharedBridgeOffer,
+    SharedSaveOffer, MAX_GAME_NAME_LEN, MAX_MOD_COUNT, MAX_PLAYER_NAME_LEN, MAX_ROOM_NAME_LEN,
+    MAX_UDP_PACKET_SIZE, PROTOCOL_VERSION,
 };
 use serde::{Deserialize, Serialize};
 
@@ -54,6 +54,8 @@ pub enum LanPacket {
         shared_eos_bridge: Option<SharedBridgeOffer>,
         #[serde(default)]
         shared_bepinex_loader: Option<SharedBridgeOffer>,
+        #[serde(default)]
+        game_lobby_id: Option<String>,
     },
     #[serde(rename_all = "camelCase")]
     JoinReject { reason: String },
@@ -71,6 +73,11 @@ pub enum LanPacket {
     BridgeOfferSync {
         room_id: String,
         offer: Option<SharedBridgeOffer>,
+    },
+    #[serde(rename_all = "camelCase")]
+    LobbySync {
+        room_id: String,
+        lobby_id: Option<String>,
     },
     #[serde(rename_all = "camelCase")]
     Heartbeat {
@@ -192,6 +199,7 @@ impl LanPacket {
                 shared_steam_bridge,
                 shared_eos_bridge,
                 shared_bepinex_loader,
+                game_lobby_id,
             } => {
                 *room_id = sanitize_text(room_id, 64);
                 *room_name = sanitize_text(room_name, MAX_ROOM_NAME_LEN);
@@ -214,6 +222,7 @@ impl LanPacket {
                 if let Some(bridge) = shared_bepinex_loader {
                     sanitize_shared_bridge_offer(bridge);
                 }
+                *game_lobby_id = game_lobby_id.as_deref().and_then(sanitize_game_lobby_id);
                 for s in &mut mod_diff.missing_on_client {
                     *s = sanitize_text(s, 128);
                 }
@@ -251,6 +260,10 @@ impl LanPacket {
                 if let Some(o) = offer {
                     sanitize_shared_bridge_offer(o);
                 }
+            }
+            LanPacket::LobbySync { room_id, lobby_id } => {
+                *room_id = sanitize_text(room_id, 64);
+                *lobby_id = lobby_id.as_deref().and_then(sanitize_game_lobby_id);
             }
             LanPacket::Heartbeat {
                 room_id, peer_id, ..

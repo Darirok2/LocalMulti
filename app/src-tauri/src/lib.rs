@@ -2139,6 +2139,31 @@ fn find_original_game_dll(
     found.into_iter().next().map(|(_, p)| p)
 }
 
+fn spawn_host_lobby_watcher(daemon: Arc<DaemonClient>, pid: u32, lobby_file: PathBuf) {
+    std::thread::spawn(move || {
+        let mut last_sent: Option<String> = None;
+        loop {
+            if let Ok(raw) = std::fs::read_to_string(&lobby_file) {
+                if let Some(valid) = localmulti_protocol::sanitize_game_lobby_id(&raw) {
+                    if last_sent.as_deref() != Some(valid.as_str()) {
+                        let _ = daemon.send_command(IpcCommand::SetGameLobbyId {
+                            lobby_id: Some(valid.clone()),
+                        });
+                        last_sent = Some(valid);
+                    }
+                }
+            }
+            if injector::wait_for_pid_exit(pid, 1500).is_some() {
+                if last_sent.is_some() {
+                    let _ = daemon.send_command(IpcCommand::SetGameLobbyId { lobby_id: None });
+                }
+                let _ = std::fs::remove_file(&lobby_file);
+                break;
+            }
+        }
+    });
+}
+
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
 async fn launch_game(
@@ -2151,6 +2176,7 @@ async fn launch_game(
     enable_overlay: Option<bool>,
     enable_offline_cloud_patch: Option<bool>,
     mod_profile: Option<String>,
+    connect_lobby_id: Option<String>,
 ) -> Result<(), String> {
     let instance_id = app.instance_id;
     let daemon = Arc::clone(&app.daemon);
@@ -2175,6 +2201,14 @@ async fn launch_game(
             }
         });
 
+        let sanitized_lobby_id = match connect_lobby_id {
+            Some(raw) if !raw.trim().is_empty() => Some(
+                localmulti_protocol::sanitize_game_lobby_id(&raw)
+                    .ok_or_else(|| "Некорректный ID игрового лобби".to_string())?,
+            ),
+            _ => None,
+        };
+
         if mode == "steam" {
             let app_id = game.inspection.steam_app_id.as_deref().ok_or_else(|| {
                 "У этой игры не определён Steam AppID для запуска через steam://".to_string()
@@ -2187,8 +2221,13 @@ async fn launch_game(
                 let explorer = std::env::var("SystemRoot")
                     .map(|r| format!(r"{r}\explorer.exe"))
                     .unwrap_or_else(|_| r"C:\Windows\explorer.exe".to_string());
+                let steam_uri = if let Some(lobby_id) = sanitized_lobby_id.as_deref() {
+                    format!("steam://joinlobby/{app_id}/{lobby_id}")
+                } else {
+                    format!("steam://rungameid/{app_id}")
+                };
                 Command::new(explorer)
-                    .arg(format!("steam://rungameid/{app_id}"))
+                    .arg(steam_uri)
                     .spawn()
                     .map_err(|e| format!("Не удалось запустить игру через Steam: {e}"))?;
                 return Ok(());
@@ -2542,6 +2581,27 @@ async fn launch_game(
                 log_path.to_string_lossy().to_string(),
             ));
 
+            let host_lobby_file = if state.session.status == "hosting" && bridges.steam_bridge_present
+            {
+                let slug = steam_bridge::sanitize_game_slug(&game.id);
+                let rt_dir = local_data_root().join("runtime").join(slug);
+                let _ = std::fs::create_dir_all(&rt_dir);
+                let lf = rt_dir.join("active_lobby.txt");
+                let _ = std::fs::remove_file(&lf);
+                extra_env.push((
+                    "LOCALMULTI_LOBBY_FILE".to_string(),
+                    lf.to_string_lossy().to_string(),
+                ));
+                Some(lf)
+            } else {
+                None
+            };
+
+            let extra_args: Vec<String> = sanitized_lobby_id
+                .as_ref()
+                .map(|id| vec!["+connect_lobby".to_string(), id.clone()])
+                .unwrap_or_default();
+
             let launch_exe = if game.inspection.engine == "Unreal Engine" {
                 resolve_unreal_shipping_exe(Path::new(&game.inspection.game_dir), exe_path)
             } else {
@@ -2553,7 +2613,11 @@ async fn launch_game(
                 Path::new(&game.inspection.game_dir),
                 &bridge_dll,
                 &extra_env,
+                &extra_args,
             )?;
+            if let Some(lf) = host_lobby_file {
+                spawn_host_lobby_watcher(Arc::clone(&daemon), pid, lf);
+            }
             spawn_crash_guard_for_pid(
                 app_handle,
                 pid,
@@ -2567,6 +2631,9 @@ async fn launch_game(
 
         let mut cmd = Command::new(exe_path);
         cmd.current_dir(&game.inspection.game_dir);
+        if let Some(lobby_id) = sanitized_lobby_id.as_deref() {
+            cmd.args(["+connect_lobby", lobby_id]);
+        }
         for (k, v) in extra_env {
             cmd.env(k, v);
         }
