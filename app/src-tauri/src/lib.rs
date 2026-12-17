@@ -90,6 +90,14 @@ struct PhotonStatusInfo {
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
+struct RunningGameStatus {
+    game_id: String,
+    running: bool,
+    pid: Option<u32>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
 struct UpdateCheckResult {
     current_version: String,
     latest_version: Option<String>,
@@ -2581,11 +2589,21 @@ async fn launch_game(
                 log_path.to_string_lossy().to_string(),
             ));
 
+            let slug = steam_bridge::sanitize_game_slug(&game.id);
+            let rt_dir = local_data_root().join("runtime").join(&slug);
+            let _ = std::fs::create_dir_all(&rt_dir);
+
+            let join_cmd_file = rt_dir.join("join_lobby_cmd.txt");
+            let _ = std::fs::remove_file(&join_cmd_file);
+            if bridges.steam_bridge_present {
+                extra_env.push((
+                    "LOCALMULTI_JOIN_CMD_FILE".to_string(),
+                    join_cmd_file.to_string_lossy().to_string(),
+                ));
+            }
+
             let host_lobby_file = if state.session.status == "hosting" && bridges.steam_bridge_present
             {
-                let slug = steam_bridge::sanitize_game_slug(&game.id);
-                let rt_dir = local_data_root().join("runtime").join(slug);
-                let _ = std::fs::create_dir_all(&rt_dir);
                 let lf = rt_dir.join("active_lobby.txt");
                 let _ = std::fs::remove_file(&lf);
                 extra_env.push((
@@ -2651,6 +2669,85 @@ async fn launch_game(
     })
     .await
     .map_err(|e| format!("Ошибка фонового запуска игры: {e}"))?
+}
+
+#[tauri::command]
+async fn get_running_game_status(
+    app: State<'_, AppState>,
+    game_id: String,
+) -> Result<RunningGameStatus, String> {
+    let daemon = Arc::clone(&app.daemon);
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = expect_state(daemon.send_command(IpcCommand::GetState)?)?;
+        let Some(game) = state.games.iter().find(|g| g.id == game_id) else {
+            return Ok(RunningGameStatus {
+                game_id,
+                running: false,
+                pid: None,
+            });
+        };
+        let exe_path = Path::new(&game.inspection.executable_path);
+        let launch_exe = if game.inspection.engine == "Unreal Engine" {
+            resolve_unreal_shipping_exe(Path::new(&game.inspection.game_dir), exe_path)
+        } else {
+            exe_path.to_path_buf()
+        };
+        let pid = injector::find_running_process_by_exe(&launch_exe)
+            .or_else(|| injector::find_running_process_by_exe(exe_path));
+        Ok(RunningGameStatus {
+            game_id,
+            running: pid.is_some(),
+            pid,
+        })
+    })
+    .await
+    .map_err(|e| format!("Ошибка проверки процесса игры: {e}"))?
+}
+
+#[tauri::command]
+async fn join_running_game_lobby(
+    app: State<'_, AppState>,
+    game_id: String,
+    lobby_id: String,
+) -> Result<(), String> {
+    let valid_lobby = localmulti_protocol::sanitize_game_lobby_id(&lobby_id)
+        .ok_or_else(|| "Некорректный ID игрового лобби".to_string())?;
+    let daemon = Arc::clone(&app.daemon);
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = expect_state(daemon.send_command(IpcCommand::GetState)?)?;
+        let game = state
+            .games
+            .iter()
+            .find(|g| g.id == game_id)
+            .ok_or_else(|| "Выбранная игра не найдена".to_string())?;
+        let exe_path = Path::new(&game.inspection.executable_path);
+        let launch_exe = if game.inspection.engine == "Unreal Engine" {
+            resolve_unreal_shipping_exe(Path::new(&game.inspection.game_dir), exe_path)
+        } else {
+            exe_path.to_path_buf()
+        };
+        let running = injector::find_running_process_by_exe(&launch_exe).is_some()
+            || injector::find_running_process_by_exe(exe_path).is_some();
+        if !running {
+            return Err("Игра сейчас не запущена".to_string());
+        }
+        let slug = steam_bridge::sanitize_game_slug(&game.id);
+        let rt_dir = local_data_root().join("runtime").join(slug);
+        std::fs::create_dir_all(&rt_dir)
+            .map_err(|e| format!("Не удалось подготовить папку runtime: {e}"))?;
+        let cmd_file = rt_dir.join("join_lobby_cmd.txt");
+        let tmp_file = rt_dir.join(format!("join_lobby_cmd.{}.tmp", std::process::id()));
+        std::fs::write(&tmp_file, &valid_lobby)
+            .map_err(|e| format!("Не удалось записать команду входа в лобби: {e}"))?;
+        std::fs::rename(&tmp_file, &cmd_file).or_else(|_| {
+            let _ = std::fs::remove_file(&tmp_file);
+            std::fs::write(&cmd_file, &valid_lobby)
+                .map_err(|e| format!("Не удалось записать команду входа в лобби: {e}"))
+        })?;
+        Ok(())
+    })
+    .await
+    .map_err(|e| format!("Ошибка отправки команды входа в игру: {e}"))?
 }
 
 fn launcher_av_candidates() -> Vec<PathBuf> {
@@ -2947,6 +3044,8 @@ pub fn run() {
             accept_shared_bepinex_loader,
             import_eos_bridge,
             launch_game,
+            get_running_game_status,
+            join_running_game_lobby,
             spawn_second_instance,
             get_av_exclusion_paths,
             add_av_exclusions,

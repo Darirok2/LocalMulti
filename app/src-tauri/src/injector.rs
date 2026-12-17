@@ -6,7 +6,8 @@ use windows_sys::Win32::Foundation::{
 };
 use windows_sys::Win32::System::Diagnostics::Debug::WriteProcessMemory;
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
-    CreateToolhelp32Snapshot, Module32FirstW, Module32NextW, MODULEENTRY32W, TH32CS_SNAPMODULE,
+    CreateToolhelp32Snapshot, Module32FirstW, Module32NextW, Process32FirstW, Process32NextW,
+    MODULEENTRY32W, PROCESSENTRY32W, TH32CS_SNAPMODULE, TH32CS_SNAPPROCESS,
 };
 use windows_sys::Win32::System::LibraryLoader::{
     GetModuleHandleW, GetProcAddress, LoadLibraryExW, DONT_RESOLVE_DLL_REFERENCES,
@@ -15,10 +16,70 @@ use windows_sys::Win32::System::Memory::{
     VirtualAllocEx, VirtualFreeEx, MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE,
 };
 use windows_sys::Win32::System::Threading::{
-    CreateProcessW, CreateRemoteThread, GetExitCodeProcess, OpenProcess, ResumeThread,
-    TerminateProcess, WaitForSingleObject, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT,
-    PROCESS_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, STARTUPINFOW,
+    CreateProcessW, CreateRemoteThread, GetExitCodeProcess, OpenProcess,
+    QueryFullProcessImageNameW, ResumeThread, TerminateProcess, WaitForSingleObject,
+    CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, PROCESS_INFORMATION,
+    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, STARTUPINFOW,
 };
+
+/// Returns the PID of a currently running process whose full executable path matches `exe_path`
+/// (case-insensitive, normalized slashes). Avoids false positives for generic names like `Game.exe`.
+pub fn find_running_process_by_exe(exe_path: &Path) -> Option<u32> {
+    let expected_name = exe_path.file_name()?.to_str()?;
+    let expected_norm = exe_path
+        .to_string_lossy()
+        .replace('/', "\\")
+        .to_ascii_lowercase();
+
+    // SAFETY: Standard Win32 Toolhelp process enumeration; handles are always closed.
+    unsafe {
+        let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if snap == 0 || snap == INVALID_HANDLE_VALUE {
+            return None;
+        }
+        let mut entry: PROCESSENTRY32W = MaybeUninit::zeroed().assume_init();
+        entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+        let mut found_pid: Option<u32> = None;
+
+        if Process32FirstW(snap, &mut entry) != 0 {
+            loop {
+                let end = entry
+                    .szExeFile
+                    .iter()
+                    .position(|&c| c == 0)
+                    .unwrap_or(entry.szExeFile.len());
+                let proc_name = String::from_utf16_lossy(&entry.szExeFile[..end]);
+                if proc_name.eq_ignore_ascii_case(expected_name) && entry.th32ProcessID != 0 {
+                    let h_proc = OpenProcess(
+                        PROCESS_QUERY_LIMITED_INFORMATION,
+                        FALSE,
+                        entry.th32ProcessID,
+                    );
+                    if h_proc != 0 && h_proc != INVALID_HANDLE_VALUE {
+                        let mut buf = [0u16; 1024];
+                        let mut len = buf.len() as u32;
+                        let ok = QueryFullProcessImageNameW(h_proc, 0, buf.as_mut_ptr(), &mut len);
+                        let _ = CloseHandle(h_proc);
+                        if ok != 0 && len > 0 {
+                            let full_norm = String::from_utf16_lossy(&buf[..len as usize])
+                                .replace('/', "\\")
+                                .to_ascii_lowercase();
+                            if full_norm == expected_norm {
+                                found_pid = Some(entry.th32ProcessID);
+                                break;
+                            }
+                        }
+                    }
+                }
+                if Process32NextW(snap, &mut entry) == 0 {
+                    break;
+                }
+            }
+        }
+        let _ = CloseHandle(snap);
+        found_pid
+    }
+}
 
 /// Waits up to `max_wait_ms` for process `pid` to exit and returns its exit code if it exited in time.
 pub fn wait_for_pid_exit(pid: u32, max_wait_ms: u32) -> Option<u32> {

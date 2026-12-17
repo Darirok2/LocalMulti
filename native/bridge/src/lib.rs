@@ -8,7 +8,7 @@ use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::net::Ipv4Addr;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 use windows_sys::Win32::Foundation::{
     CloseHandle, FreeLibrary, BOOL, HANDLE, HINSTANCE, HMODULE, INVALID_HANDLE_VALUE, TRUE,
@@ -54,10 +54,38 @@ static ORIG_STEAM_GET_LOBBY_OWNER: AtomicUsize = AtomicUsize::new(0);
 static ORIG_STEAM_SET_LOBBY_JOINABLE: AtomicUsize = AtomicUsize::new(0);
 static ORIG_STEAM_SET_LOBBY_TYPE: AtomicUsize = AtomicUsize::new(0);
 static ORIG_STEAM_GET_NUM_LOBBY_MEMBERS: AtomicUsize = AtomicUsize::new(0);
+static ORIG_MANUAL_DISPATCH_GET_NEXT_CALLBACK: AtomicUsize = AtomicUsize::new(0);
+static ORIG_MANUAL_DISPATCH_FREE_LAST_CALLBACK: AtomicUsize = AtomicUsize::new(0);
 
 static STEAM_BRIDGE_HMODULE: AtomicUsize = AtomicUsize::new(0);
 static EOS_BRIDGE_HMODULE: AtomicUsize = AtomicUsize::new(0);
-static LAST_CAPTURED_LOBBY_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static LAST_CAPTURED_LOBBY_ID: AtomicU64 = AtomicU64::new(0);
+static LAST_STEAM_USER_HANDLE: AtomicI32 = AtomicI32::new(1);
+static SYNTHETIC_CALLBACK_ACTIVE: AtomicBool = AtomicBool::new(false);
+static JOIN_POLL_COUNTER: AtomicU32 = AtomicU32::new(0);
+
+/// ABI-compatible layout of Steamworks `GameLobbyJoinRequested_t` (k_iCallback = 333, 16 bytes).
+#[repr(C)]
+struct JoinLobbyPayloadBuf {
+    steam_id_lobby: AtomicU64,
+    steam_id_friend: AtomicU64,
+}
+
+static JOIN_PAYLOAD_BUF: JoinLobbyPayloadBuf = JoinLobbyPayloadBuf {
+    steam_id_lobby: AtomicU64::new(0),
+    steam_id_friend: AtomicU64::new(0),
+};
+
+/// ABI-compatible layout of Steamworks `CallbackMsg_t` on Windows x64 (24 bytes).
+#[repr(C)]
+struct SteamCallbackMsg {
+    m_h_steam_user: i32,
+    m_i_callback: i32,
+    m_pub_param: *mut u8,
+    m_cub_param: i32,
+}
+
+const K_I_CALLBACK_GAME_LOBBY_JOIN_REQUESTED: i32 = 333;
 
 type FileRedirectEntry = (String, Vec<u16>);
 
@@ -75,6 +103,7 @@ static FILE_REDIRECTS: OnceLock<Vec<FileRedirectEntry>> = OnceLock::new();
 static LAN_BROADCAST_TARGETS: OnceLock<Vec<u32>> = OnceLock::new();
 static BRIDGE_LOG_PATH: OnceLock<Mutex<String>> = OnceLock::new();
 static LOBBY_FILE_PATH: OnceLock<String> = OnceLock::new();
+static JOIN_CMD_FILE_PATH: OnceLock<String> = OnceLock::new();
 
 type FnLoadLibraryA = unsafe extern "system" fn(*const u8) -> HMODULE;
 type FnLoadLibraryW = unsafe extern "system" fn(*const u16) -> HMODULE;
@@ -108,6 +137,100 @@ type FnSteamGetLobbyOwner = unsafe extern "system" fn(*mut c_void, u64) -> u64;
 type FnSteamSetLobbyJoinable = unsafe extern "system" fn(*mut c_void, u64, u8) -> u8;
 type FnSteamSetLobbyType = unsafe extern "system" fn(*mut c_void, u64, i32) -> u8;
 type FnSteamGetNumLobbyMembers = unsafe extern "system" fn(*mut c_void, u64) -> i32;
+type FnManualDispatchGetNextCallback = unsafe extern "system" fn(i32, *mut SteamCallbackMsg) -> u8;
+type FnManualDispatchFreeLastCallback = unsafe extern "system" fn(i32);
+
+/// Parses a join command payload (`<lobby_id>` or `<lobby_id>,<friend_id>`).
+pub fn parse_join_cmd_contents(raw: &str) -> Option<(u64, u64)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let (lobby_str, friend_str) = match trimmed.split_once(',') {
+        Some((l, f)) => (l.trim(), f.trim()),
+        None => (trimmed, ""),
+    };
+    let lobby_id = lobby_str.parse::<u64>().ok()?;
+    if !is_valid_steam_lobby_id(lobby_id) {
+        return None;
+    }
+    let friend_id = friend_str.parse::<u64>().unwrap_or(0);
+    Some((lobby_id, friend_id))
+}
+
+unsafe extern "system" fn hooked_manual_dispatch_get_next_callback(
+    h_steam_pipe: i32,
+    p_callback_msg: *mut SteamCallbackMsg,
+) -> u8 {
+    let orig = ORIG_MANUAL_DISPATCH_GET_NEXT_CALLBACK.load(Ordering::Acquire);
+    let real_res = if orig != 0 {
+        let f: FnManualDispatchGetNextCallback = std::mem::transmute(orig);
+        f(h_steam_pipe, p_callback_msg)
+    } else {
+        0
+    };
+    if real_res != 0 {
+        if !p_callback_msg.is_null() {
+            let user = (*p_callback_msg).m_h_steam_user;
+            if user != 0 {
+                LAST_STEAM_USER_HANDLE.store(user, Ordering::Release);
+            }
+        }
+        return real_res;
+    }
+
+    if p_callback_msg.is_null() || SYNTHETIC_CALLBACK_ACTIVE.load(Ordering::Acquire) {
+        return 0;
+    }
+
+    let Some(cmd_path) = JOIN_CMD_FILE_PATH.get() else {
+        return 0;
+    };
+
+    // Poll every ~16 frames (~0.25s at 60 FPS) to avoid per-frame filesystem overhead.
+    if (JOIN_POLL_COUNTER.fetch_add(1, Ordering::Relaxed) & 0x0F) != 0 {
+        return 0;
+    }
+
+    let Ok(raw) = fs::read_to_string(cmd_path) else {
+        return 0;
+    };
+    let _ = fs::remove_file(cmd_path);
+
+    let Some((lobby_id, friend_id)) = parse_join_cmd_contents(&raw) else {
+        return 0;
+    };
+
+    JOIN_PAYLOAD_BUF
+        .steam_id_lobby
+        .store(lobby_id, Ordering::Release);
+    JOIN_PAYLOAD_BUF
+        .steam_id_friend
+        .store(friend_id, Ordering::Release);
+    SYNTHETIC_CALLBACK_ACTIVE.store(true, Ordering::Release);
+
+    (*p_callback_msg).m_h_steam_user = LAST_STEAM_USER_HANDLE.load(Ordering::Acquire);
+    (*p_callback_msg).m_i_callback = K_I_CALLBACK_GAME_LOBBY_JOIN_REQUESTED;
+    (*p_callback_msg).m_pub_param =
+        (&JOIN_PAYLOAD_BUF as *const JoinLobbyPayloadBuf) as *const u8 as *mut u8;
+    (*p_callback_msg).m_cub_param = std::mem::size_of::<JoinLobbyPayloadBuf>() as i32;
+
+    log_bridge(&format!(
+        "Injected GameLobbyJoinRequested_t for lobby {lobby_id} via ManualDispatch"
+    ));
+    1
+}
+
+unsafe extern "system" fn hooked_manual_dispatch_free_last_callback(h_steam_pipe: i32) {
+    if SYNTHETIC_CALLBACK_ACTIVE.swap(false, Ordering::AcqRel) {
+        return;
+    }
+    let orig = ORIG_MANUAL_DISPATCH_FREE_LAST_CALLBACK.load(Ordering::Acquire);
+    if orig != 0 {
+        let f: FnManualDispatchFreeLastCallback = std::mem::transmute(orig);
+        f(h_steam_pipe);
+    }
+}
 
 /// Returns true when `steam_id` matches a Steamworks Lobby `CSteamID`
 /// (Universe=Public(1), AccountType=Chat(8), non-zero account ID — accepts any
@@ -225,7 +348,8 @@ unsafe extern "system" fn hooked_get_proc_address(
     } else {
         std::ptr::null()
     };
-    if real_ptr.is_null() || LOBBY_FILE_PATH.get().is_none() {
+    if real_ptr.is_null() || (LOBBY_FILE_PATH.get().is_none() && JOIN_CMD_FILE_PATH.get().is_none())
+    {
         return real_ptr;
     }
     let steam_h = STEAM_BRIDGE_HMODULE.load(Ordering::Acquire);
@@ -237,37 +361,55 @@ unsafe extern "system" fn hooked_get_proc_address(
     }
     if let Some(name) = ansi_ptr_to_string(lp_proc_name) {
         match name.as_str() {
-            "SteamAPI_ISteamFriends_ActivateGameOverlayInviteDialog" => {
+            "SteamAPI_ManualDispatch_GetNextCallback" if JOIN_CMD_FILE_PATH.get().is_some() => {
+                if ORIG_MANUAL_DISPATCH_GET_NEXT_CALLBACK.swap(real_ptr as usize, Ordering::AcqRel)
+                    == 0
+                {
+                    log_bridge(&format!("Hooked Steam dispatch export: {name}"));
+                }
+                return hooked_manual_dispatch_get_next_callback as *const () as *const c_void;
+            }
+            "SteamAPI_ManualDispatch_FreeLastCallback" if JOIN_CMD_FILE_PATH.get().is_some() => {
+                if ORIG_MANUAL_DISPATCH_FREE_LAST_CALLBACK.swap(real_ptr as usize, Ordering::AcqRel)
+                    == 0
+                {
+                    log_bridge(&format!("Hooked Steam dispatch export: {name}"));
+                }
+                return hooked_manual_dispatch_free_last_callback as *const () as *const c_void;
+            }
+            "SteamAPI_ISteamFriends_ActivateGameOverlayInviteDialog"
+                if LOBBY_FILE_PATH.get().is_some() =>
+            {
                 if ORIG_STEAM_INVITE_DIALOG.swap(real_ptr as usize, Ordering::AcqRel) == 0 {
                     log_bridge(&format!("Hooked Steam lobby export: {name}"));
                 }
                 return hooked_steam_invite_dialog as *const () as *const c_void;
             }
-            "SteamAPI_ISteamMatchmaking_SetLobbyData" => {
+            "SteamAPI_ISteamMatchmaking_SetLobbyData" if LOBBY_FILE_PATH.get().is_some() => {
                 if ORIG_STEAM_SET_LOBBY_DATA.swap(real_ptr as usize, Ordering::AcqRel) == 0 {
                     log_bridge(&format!("Hooked Steam lobby export: {name}"));
                 }
                 return hooked_steam_set_lobby_data as *const () as *const c_void;
             }
-            "SteamAPI_ISteamMatchmaking_GetLobbyOwner" => {
+            "SteamAPI_ISteamMatchmaking_GetLobbyOwner" if LOBBY_FILE_PATH.get().is_some() => {
                 if ORIG_STEAM_GET_LOBBY_OWNER.swap(real_ptr as usize, Ordering::AcqRel) == 0 {
                     log_bridge(&format!("Hooked Steam lobby export: {name}"));
                 }
                 return hooked_steam_get_lobby_owner as *const () as *const c_void;
             }
-            "SteamAPI_ISteamMatchmaking_SetLobbyJoinable" => {
+            "SteamAPI_ISteamMatchmaking_SetLobbyJoinable" if LOBBY_FILE_PATH.get().is_some() => {
                 if ORIG_STEAM_SET_LOBBY_JOINABLE.swap(real_ptr as usize, Ordering::AcqRel) == 0 {
                     log_bridge(&format!("Hooked Steam lobby export: {name}"));
                 }
                 return hooked_steam_set_lobby_joinable as *const () as *const c_void;
             }
-            "SteamAPI_ISteamMatchmaking_SetLobbyType" => {
+            "SteamAPI_ISteamMatchmaking_SetLobbyType" if LOBBY_FILE_PATH.get().is_some() => {
                 if ORIG_STEAM_SET_LOBBY_TYPE.swap(real_ptr as usize, Ordering::AcqRel) == 0 {
                     log_bridge(&format!("Hooked Steam lobby export: {name}"));
                 }
                 return hooked_steam_set_lobby_type as *const () as *const c_void;
             }
-            "SteamAPI_ISteamMatchmaking_GetNumLobbyMembers" => {
+            "SteamAPI_ISteamMatchmaking_GetNumLobbyMembers" if LOBBY_FILE_PATH.get().is_some() => {
                 if ORIG_STEAM_GET_NUM_LOBBY_MEMBERS.swap(real_ptr as usize, Ordering::AcqRel) == 0 {
                     log_bridge(&format!("Hooked Steam lobby export: {name}"));
                 }
@@ -1537,7 +1679,7 @@ unsafe fn patch_module_if_needed(module_base: usize, label: &str) {
         ) {
             loader_hits += 1;
         }
-        if LOBBY_FILE_PATH.get().is_some()
+        if (LOBBY_FILE_PATH.get().is_some() || JOIN_CMD_FILE_PATH.get().is_some())
             && patch_iat_slot(
                 module_base,
                 is_loader_dll,
@@ -1693,6 +1835,12 @@ pub unsafe extern "system" fn localmulti_bridge_init(_param: *mut c_void) -> u32
         let trimmed = lobby_file.trim();
         if !trimmed.is_empty() {
             let _ = LOBBY_FILE_PATH.set(trimmed.to_string());
+        }
+    }
+    if let Ok(join_cmd_file) = std::env::var("LOCALMULTI_JOIN_CMD_FILE") {
+        let trimmed = join_cmd_file.trim();
+        if !trimmed.is_empty() {
+            let _ = JOIN_CMD_FILE_PATH.set(trimmed.to_string());
         }
     }
     log_bridge("Bridge synchronous init started (Zero-Overwrite)");
@@ -1980,5 +2128,21 @@ mod tests {
         assert!(!is_valid_steam_lobby_id(user_steam_id));
         assert!(!is_valid_steam_lobby_id(0));
         assert!(!is_valid_steam_lobby_id(0x0186_0000_0000_0000));
+    }
+
+    #[test]
+    fn validates_manual_dispatch_join_payload_abi_and_parser() {
+        assert_eq!(std::mem::size_of::<SteamCallbackMsg>(), 24);
+        assert_eq!(std::mem::size_of::<JoinLobbyPayloadBuf>(), 16);
+        assert_eq!(
+            parse_join_cmd_contents("109775240967234373"),
+            Some((109775240967234373, 0))
+        );
+        assert_eq!(
+            parse_join_cmd_contents("109775240967234373,76561198000000001\n"),
+            Some((109775240967234373, 76561198000000001))
+        );
+        assert_eq!(parse_join_cmd_contents("76561198000000000"), None);
+        assert_eq!(parse_join_cmd_contents(""), None);
     }
 }

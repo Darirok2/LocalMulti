@@ -80,6 +80,8 @@
   let isDownloadingBridge = false;
   let isBusyOverlayVisible = false;
   let photonStatus = null;
+  let runningGameStatus = { gameId: null, running: false, pid: null };
+  let isCheckingRunningGame = false;
 
   function clampInt(raw, min, max, fallback) {
     const n = Number.parseInt(String(raw ?? ""), 10);
@@ -1004,6 +1006,35 @@
     renderSimpleSaveBlock();
   }
 
+  function isGameCurrentlyRunning(gameId) {
+    return Boolean(gameId && runningGameStatus.gameId === gameId && runningGameStatus.running);
+  }
+
+  async function refreshRunningGameStatus(gameId) {
+    if (!gameId || isCheckingRunningGame) return runningGameStatus;
+    isCheckingRunningGame = true;
+    try {
+      const next = await invoke("get_running_game_status", { gameId });
+      const changed =
+        runningGameStatus.gameId !== next.gameId ||
+        runningGameStatus.running !== Boolean(next.running) ||
+        runningGameStatus.pid !== (next.pid ?? null);
+      runningGameStatus = {
+        gameId: next.gameId,
+        running: Boolean(next.running),
+        pid: next.pid ?? null,
+      };
+      if (changed && selectedGameId === gameId) {
+        renderAll();
+      }
+      return runningGameStatus;
+    } catch {
+      return runningGameStatus;
+    } finally {
+      isCheckingRunningGame = false;
+    }
+  }
+
   async function openGamePage(gameId) {
     selectedGameId = gameId;
     currentSaveStatus = null;
@@ -1012,6 +1043,7 @@
     renderAll();
     refreshModLibraryPath(gameId);
     refreshSaveStatus(gameId);
+    refreshRunningGameStatus(gameId);
   }
 
   // --- Connection method (Porthole / Radmin / LAN) ---
@@ -1909,11 +1941,23 @@
       isThisGameSession && (session.status === "hosting" || session.status === "joined");
     const isReconnecting = isThisGameSession && session?.status === "reconnecting";
     const isRoomVisible = Boolean(isActive || isReconnecting);
+    const isRunning = isGameCurrentlyRunning(game.id);
+    const isJoinedThisGame = Boolean(isThisGameSession && session?.status === "joined");
     if (el.sgLaunchBtn) {
-      el.sgLaunchBtn.textContent =
-        isThisGameSession && session?.status === "joined"
-          ? "▶ Запустить и войти к хосту"
-          : "▶ Запустить игру";
+      if (isRunning && isJoinedThisGame) {
+        el.sgLaunchBtn.textContent = "▶ Присоединиться к хосту";
+      } else if (isRunning) {
+        el.sgLaunchBtn.textContent = "Игра запущена";
+      } else if (isJoinedThisGame) {
+        el.sgLaunchBtn.textContent = "▶ Запустить и войти к хосту";
+      } else {
+        el.sgLaunchBtn.textContent = "▶ Запустить игру";
+      }
+    }
+    if (el.sgJoinHostLobbyBtn) {
+      el.sgJoinHostLobbyBtn.textContent = isRunning
+        ? "▶ Присоединиться к хосту"
+        : "▶ Войти в лобби хоста";
     }
     const isModsOk =
       profile === "vanilla" ||
@@ -2276,6 +2320,29 @@
     }
     el.diagPortholePath.textContent =
       portholeStatus?.exePath || "Не найден (можно указать вручную)";
+
+    const isRunningPro = isGameCurrentlyRunning(game.id);
+    const isJoinedPro = Boolean(
+      state?.session &&
+        state.session.status === "joined" &&
+        (!state.session.gameId || state.session.gameId === game.id)
+    );
+    if (el.launchGameBtn) {
+      if (isRunningPro && isJoinedPro) {
+        el.launchGameBtn.textContent = "Присоединиться к хосту";
+      } else if (isRunningPro) {
+        el.launchGameBtn.textContent = "Игра запущена";
+      } else if (isJoinedPro) {
+        el.launchGameBtn.textContent = "Запустить и войти к хосту";
+      } else {
+        el.launchGameBtn.textContent = "Запустить игру";
+      }
+    }
+    if (el.joinHostLobbyBtnPro) {
+      el.joinHostLobbyBtnPro.textContent = isRunningPro
+        ? "▶ Присоединиться к хосту"
+        : "▶ Войти в лобби хоста";
+    }
 
     renderSession(game);
   }
@@ -2818,6 +2885,38 @@
     if (el.joinHostLobbyBtnPro) el.joinHostLobbyBtnPro.disabled = true;
     showError("");
     try {
+      const sess = state?.session;
+      const isJoinedThisGame = Boolean(
+        sess && sess.status === "joined" && (!sess.gameId || sess.gameId === game.id)
+      );
+      const connectLobbyId =
+        explicitLobbyId || (isJoinedThisGame && sess.gameLobbyId ? sess.gameLobbyId : null);
+
+      const live = await refreshRunningGameStatus(game.id);
+      if (live.running) {
+        if (isJoinedThisGame) {
+          if (!connectLobbyId) {
+            showError(
+              "Хост ещё не создал лобби внутри игры — подождите, пока хост создаст лобби, и нажмите «Присоединиться к хосту» снова."
+            );
+            return;
+          }
+          await invoke("join_running_game_lobby", {
+            gameId: game.id,
+            lobbyId: connectLobbyId,
+          });
+          appendLog(
+            `Отправлена команда входа в лобби хоста (${connectLobbyId}) в запущенную игру "${game.inspection.gameName}"`
+          );
+          showInfo(
+            `Запрос на вход в лобби хоста (${connectLobbyId}) отправлен — переключитесь на окно игры`
+          );
+          return;
+        }
+        showInfo(`Игра «${game.inspection.gameName}» уже запущена`);
+        return;
+      }
+
       const launchMode =
         explicitMode ||
         (el.launchModeSelect ? el.launchModeSelect.value : chooseGameCompatibility(game.inspection).mode);
@@ -2827,15 +2926,6 @@
         ? el.offlineCloudPatchCheck.checked
         : true;
       const modProfile = getModProfileForGame(game.id);
-      const sess = state?.session;
-      const connectLobbyId =
-        explicitLobbyId ||
-        (sess &&
-        sess.status === "joined" &&
-        sess.gameLobbyId &&
-        (!sess.gameId || sess.gameId === game.id)
-          ? sess.gameLobbyId
-          : null);
 
       await invoke("launch_game", {
         gameId: game.id,
@@ -2855,6 +2945,9 @@
       const lobbyNote = connectLobbyId ? `, вход в лобби ${connectLobbyId}` : "";
       appendLog(`Запущена игра "${game.inspection.gameName}" (${label}, профиль ${modProfile}${lobbyNote})`);
       showInfo(`Запуск «${game.inspection.gameName}» (${label}${lobbyNote})`);
+      setTimeout(() => {
+        refreshRunningGameStatus(game.id);
+      }, 1500);
     } catch (err) {
       showError(String(err));
     } finally {
@@ -4154,6 +4247,12 @@
       setDaemonStatus(true, "Сервис активен");
       appendLog(`Демон LocalMulti запущен (discovery UDP:${state.discoveryPort})`);
       renderAll();
+
+      setInterval(() => {
+        if (selectedGameId && currentView === "game") {
+          refreshRunningGameStatus(selectedGameId);
+        }
+      }, 2000);
 
       if (uiSettings.checkUpdatesOnStart) {
         runUpdateCheck(false);
