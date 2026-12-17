@@ -11,7 +11,8 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 use windows_sys::Win32::Foundation::{
-    CloseHandle, FreeLibrary, BOOL, HANDLE, HINSTANCE, HMODULE, INVALID_HANDLE_VALUE, TRUE,
+    CloseHandle, FreeLibrary, GetLastError, SetLastError, BOOL, HANDLE, HINSTANCE, HMODULE,
+    INVALID_HANDLE_VALUE, TRUE,
 };
 use windows_sys::Win32::Networking::WinSock::{
     WSAGetLastError, WSASetLastError, AF_INET, SOCKADDR, SOCKADDR_IN,
@@ -59,6 +60,8 @@ static ORIG_MANUAL_DISPATCH_FREE_LAST_CALLBACK: AtomicUsize = AtomicUsize::new(0
 
 static STEAM_BRIDGE_HMODULE: AtomicUsize = AtomicUsize::new(0);
 static EOS_BRIDGE_HMODULE: AtomicUsize = AtomicUsize::new(0);
+static LOGGED_STEAM_REDIRECT: AtomicBool = AtomicBool::new(false);
+static LOGGED_EOS_REDIRECT: AtomicBool = AtomicBool::new(false);
 static LAST_CAPTURED_LOBBY_ID: AtomicU64 = AtomicU64::new(0);
 static LAST_STEAM_USER_HANDLE: AtomicI32 = AtomicI32::new(1);
 static SYNTHETIC_CALLBACK_ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -104,6 +107,28 @@ static LAN_BROADCAST_TARGETS: OnceLock<Vec<u32>> = OnceLock::new();
 static BRIDGE_LOG_PATH: OnceLock<Mutex<String>> = OnceLock::new();
 static LOBBY_FILE_PATH: OnceLock<String> = OnceLock::new();
 static JOIN_CMD_FILE_PATH: OnceLock<String> = OnceLock::new();
+static GAME_DIR_PREFIX_NORM: OnceLock<String> = OnceLock::new();
+static ALLOWED_EXTRA_MODULE_NORMS: OnceLock<Vec<String>> = OnceLock::new();
+
+/// Restores the calling thread's Win32 `GetLastError()` code on drop so
+/// bridge logging, polling, and IAT inspection cannot clobber game error state.
+struct LastErrorGuard(u32);
+
+impl LastErrorGuard {
+    #[inline]
+    unsafe fn new() -> Self {
+        Self(GetLastError())
+    }
+}
+
+impl Drop for LastErrorGuard {
+    #[inline]
+    fn drop(&mut self) {
+        unsafe {
+            SetLastError(self.0);
+        }
+    }
+}
 
 type FnLoadLibraryA = unsafe extern "system" fn(*const u8) -> HMODULE;
 type FnLoadLibraryW = unsafe extern "system" fn(*const u16) -> HMODULE;
@@ -179,7 +204,10 @@ unsafe extern "system" fn hooked_manual_dispatch_get_next_callback(
         return real_res;
     }
 
-    if p_callback_msg.is_null() || SYNTHETIC_CALLBACK_ACTIVE.load(Ordering::Acquire) {
+    if h_steam_pipe == 0
+        || p_callback_msg.is_null()
+        || SYNTHETIC_CALLBACK_ACTIVE.load(Ordering::Acquire)
+    {
         return 0;
     }
 
@@ -189,6 +217,14 @@ unsafe extern "system" fn hooked_manual_dispatch_get_next_callback(
 
     // Poll every ~16 frames (~0.25s at 60 FPS) to avoid per-frame filesystem overhead.
     if (JOIN_POLL_COUNTER.fetch_add(1, Ordering::Relaxed) & 0x0F) != 0 {
+        return 0;
+    }
+
+    let _gle = LastErrorGuard::new();
+    if !is_readable_range(
+        p_callback_msg as usize,
+        std::mem::size_of::<SteamCallbackMsg>(),
+    ) {
         return 0;
     }
 
@@ -348,6 +384,7 @@ unsafe extern "system" fn hooked_get_proc_address(
     } else {
         std::ptr::null()
     };
+    let _gle = LastErrorGuard::new();
     if real_ptr.is_null() || (LOBBY_FILE_PATH.get().is_none() && JOIN_CMD_FILE_PATH.get().is_none())
     {
         return real_ptr;
@@ -423,6 +460,7 @@ unsafe extern "system" fn hooked_get_proc_address(
 
 fn log_bridge(msg: &str) {
     if let Some(lock) = BRIDGE_LOG_PATH.get() {
+        let _gle = unsafe { LastErrorGuard::new() };
         if let Ok(path) = lock.lock() {
             if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(&*path) {
                 let _ = writeln!(f, "[localmulti-bridge pid={}] {msg}", std::process::id());
@@ -486,6 +524,65 @@ pub fn is_system_module_path(path_lower: &str) -> bool {
         || path_lower.contains(r"\windows\syswow64\")
         || path_lower.contains(r"\windows\winsxs\")
         || path_lower.ends_with("localmulti_bridge.dll")
+}
+
+/// Returns true when a loaded module should never have its IAT patched
+/// (OS/AV/GPU/graphics drivers/overlays, or modules outside the game directory).
+pub fn should_skip_module_for_patching(path_lower: &str, game_dir_prefix: Option<&str>) -> bool {
+    if is_system_module_path(path_lower) {
+        return true;
+    }
+    if path_lower.contains(r"\windows\")
+        || path_lower.contains(r"\programdata\microsoft\windows defender\")
+        || path_lower.contains(r"\program files\windowsapps\")
+        || path_lower.contains(r"\common files\steam\")
+        || path_lower.contains(r"\steam\gameoverlayrenderer")
+        || path_lower.contains(r"\steam\steamclient")
+    {
+        return true;
+    }
+    let file_name = path_lower.rsplit(['\\', '/']).next().unwrap_or(path_lower);
+    if matches!(
+        file_name,
+        "d3d12core.dll"
+            | "d3d12.dll"
+            | "d3d11.dll"
+            | "dxgi.dll"
+            | "d3dcompiler_47.dll"
+            | "dstorage.dll"
+            | "dstoragecore.dll"
+            | "amdxc64.dll"
+            | "atio6axx.dll"
+            | "nvapi64.dll"
+            | "nvcuda.dll"
+            | "nvldumdx.dll"
+            | "nvwgf2umx.dll"
+            | "igc64.dll"
+            | "igd12umd64.dll"
+            | "vulkan-1.dll"
+            | "opengl32.dll"
+            | "xinput1_3.dll"
+            | "xinput1_4.dll"
+            | "xaudio2_9.dll"
+    ) {
+        return true;
+    }
+    if let Some(prefix) = game_dir_prefix {
+        if !prefix.is_empty() && !path_lower.starts_with(prefix) {
+            return true;
+        }
+    }
+    false
+}
+
+fn should_patch_module_path(norm_path: &str) -> bool {
+    if ALLOWED_EXTRA_MODULE_NORMS
+        .get()
+        .is_some_and(|list| list.iter().any(|p| p == norm_path))
+    {
+        return true;
+    }
+    !should_skip_module_for_patching(norm_path, GAME_DIR_PREFIX_NORM.get().map(String::as_str))
 }
 
 pub fn is_loader_dll(dll_name: &str) -> bool {
@@ -633,8 +730,13 @@ unsafe fn load_dll_bridge_redirect(
     via: &str,
     label: &str,
     redirect: &[u16],
+    logged_once: &AtomicBool,
 ) -> HMODULE {
-    log_bridge(&format!("Redirecting {via}({requested_path}) -> {label}"));
+    if !logged_once.swap(true, Ordering::AcqRel) {
+        log_bridge(&format!(
+            "Redirecting {via}({requested_path}) -> {label} (further redirects suppressed)"
+        ));
+    }
     let orig_ex_w = ORIG_LOAD_LIBRARY_EX_W.load(Ordering::Acquire);
     if orig_ex_w != 0 {
         // SAFETY: `ORIG_LOAD_LIBRARY_EX_W` holds kernel32!LoadLibraryExW.
@@ -676,7 +778,13 @@ unsafe fn load_steam_bridge_redirect(requested_path: &str, via: &str) -> Option<
                 &ORIG_STEAM_DLL_PATH,
                 &ORIG_STEAM_DLL_UTF16,
             );
-            let hmod = load_dll_bridge_redirect(requested_path, via, "Steam LAN bridge", redirect);
+            let hmod = load_dll_bridge_redirect(
+                requested_path,
+                via,
+                "Steam LAN bridge",
+                redirect,
+                &LOGGED_STEAM_REDIRECT,
+            );
             if hmod != 0 {
                 STEAM_BRIDGE_HMODULE.store(hmod as usize, Ordering::Release);
             }
@@ -691,7 +799,13 @@ unsafe fn load_steam_bridge_redirect(requested_path: &str, via: &str) -> Option<
                 &ORIG_EOS_DLL_PATH,
                 &ORIG_EOS_DLL_UTF16,
             );
-            let hmod = load_dll_bridge_redirect(requested_path, via, "EOS LAN bridge", redirect);
+            let hmod = load_dll_bridge_redirect(
+                requested_path,
+                via,
+                "EOS LAN bridge",
+                redirect,
+                &LOGGED_EOS_REDIRECT,
+            );
             if hmod != 0 {
                 EOS_BRIDGE_HMODULE.store(hmod as usize, Ordering::Release);
             }
@@ -765,18 +879,33 @@ unsafe fn patch_newly_loaded_module(hmod: HMODULE) {
     if hmod == 0 || ((hmod as usize) & 3) != 0 {
         return;
     }
+    let base = hmod as usize;
+    if base == STEAM_BRIDGE_HMODULE.load(Ordering::Acquire)
+        || base == EOS_BRIDGE_HMODULE.load(Ordering::Acquire)
+    {
+        return;
+    }
+    if let Some(lock) = PATCHED_MODULES.get() {
+        if let Ok(set) = lock.lock() {
+            if set.contains(&base) {
+                return;
+            }
+        }
+    }
     let mut buf = [0u16; 512];
     let n = GetModuleFileNameW(hmod, buf.as_mut_ptr(), buf.len() as u32) as usize;
     if n == 0 || n >= buf.len() {
         return;
     }
     let mod_path = String::from_utf16_lossy(&buf[..n]);
-    if is_system_module_path(&mod_path.to_ascii_lowercase()) {
+    let norm = normalize_windows_path(&mod_path);
+    if !should_patch_module_path(&norm) {
         return;
     }
-    patch_module_if_needed(hmod as usize, &mod_path);
-    // Also patch static DLL dependencies brought in by `hmod` (e.g. Unity IL2CPP `baselib.dll`).
-    patch_all_loaded_modules();
+    if patch_module_if_needed(base, &mod_path) {
+        // Also patch static DLL dependencies brought in by `hmod` (e.g. Unity IL2CPP `baselib.dll`).
+        patch_all_loaded_modules();
+    }
 }
 
 unsafe fn is_datafile_flags(dw_flags: LOAD_LIBRARY_FLAGS) -> bool {
@@ -1525,14 +1654,14 @@ unsafe fn patch_iat_slot<F: Fn(&str) -> bool>(
     patched_any
 }
 
-unsafe fn patch_module_if_needed(module_base: usize, label: &str) {
+unsafe fn patch_module_if_needed(module_base: usize, label: &str) -> bool {
     if module_base == 0 || (module_base & 3) != 0 {
-        return;
+        return false;
     }
     if module_base == STEAM_BRIDGE_HMODULE.load(Ordering::Acquire)
         || module_base == EOS_BRIDGE_HMODULE.load(Ordering::Acquire)
     {
-        return;
+        return false;
     }
     let mut pinned: HMODULE = 0;
     if GetModuleHandleExW(
@@ -1542,7 +1671,7 @@ unsafe fn patch_module_if_needed(module_base: usize, label: &str) {
     ) == 0
         || pinned == 0
     {
-        return;
+        return false;
     }
 
     struct ModulePinGuard(HMODULE);
@@ -1561,10 +1690,10 @@ unsafe fn patch_module_if_needed(module_base: usize, label: &str) {
     let lock = PATCHED_MODULES.get_or_init(|| Mutex::new(HashSet::new()));
     if let Ok(mut set) = lock.lock() {
         if !set.insert(module_base) {
-            return;
+            return false;
         }
     } else {
-        return;
+        return false;
     }
 
     let need_loader_hooks = STEAM_BRIDGE_PATH_UTF16.get().is_some()
@@ -1717,6 +1846,7 @@ unsafe fn patch_module_if_needed(module_base: usize, label: &str) {
             "Patched module '{label}' (base=0x{module_base:x}): loader_hooks={loader_hits}, file_hooks={file_hits}, winsock_hooks={sock_hits}"
         ));
     }
+    true
 }
 
 unsafe fn resolve_real_apis() {
@@ -1807,8 +1937,8 @@ unsafe fn patch_all_loaded_modules() {
             .position(|&c| c == 0)
             .unwrap_or(entry.szExePath.len());
         let mod_path = String::from_utf16_lossy(&entry.szExePath[..end]);
-        let lower = mod_path.to_ascii_lowercase();
-        if !is_system_module_path(&lower) && !entry.modBaseAddr.is_null() {
+        let norm = normalize_windows_path(&mod_path);
+        if should_patch_module_path(&norm) && !entry.modBaseAddr.is_null() {
             patch_module_if_needed(entry.modBaseAddr as usize, &mod_path);
         }
         ok = Module32NextW(snap, &mut entry);
@@ -1842,6 +1972,33 @@ pub unsafe extern "system" fn localmulti_bridge_init(_param: *mut c_void) -> u32
         if !trimmed.is_empty() {
             let _ = JOIN_CMD_FILE_PATH.set(trimmed.to_string());
         }
+    }
+    if let Ok(game_dir) = std::env::var("LOCALMULTI_GAME_DIR") {
+        let mut norm = normalize_windows_path(&game_dir);
+        if !norm.is_empty() {
+            if !norm.ends_with('\\') {
+                norm.push('\\');
+            }
+            let _ = GAME_DIR_PREFIX_NORM.set(norm);
+        }
+    }
+    let mut allowed_extra = Vec::new();
+    if let Ok(loader_dll) = std::env::var("LOCALMULTI_LOADER_DLL") {
+        let norm = normalize_windows_path(&loader_dll);
+        if !norm.is_empty() {
+            allowed_extra.push(norm);
+        }
+    }
+    if let Ok(native_mods) = std::env::var("LOCALMULTI_NATIVE_MODS") {
+        for mod_path in parse_native_mods_list(&native_mods) {
+            let norm = normalize_windows_path(&mod_path);
+            if !norm.is_empty() {
+                allowed_extra.push(norm);
+            }
+        }
+    }
+    if !allowed_extra.is_empty() {
+        let _ = ALLOWED_EXTRA_MODULE_NORMS.set(allowed_extra);
     }
     log_bridge("Bridge synchronous init started (Zero-Overwrite)");
 
@@ -2024,6 +2181,28 @@ mod tests {
         assert!(is_system_module_path(r"c:\windows\system32\kernel32.dll"));
         assert!(is_system_module_path(r"c:\tools\localmulti_bridge.dll"));
         assert!(!is_system_module_path(r"c:\games\game\unityplayer.dll"));
+
+        let prefix = Some(r"c:\games\carrot planet\");
+        assert!(!should_skip_module_for_patching(
+            r"c:\games\carrot planet\gameassembly.dll",
+            prefix
+        ));
+        assert!(should_skip_module_for_patching(
+            r"c:\games\carrot planet\d3d12\d3d12core.dll",
+            prefix
+        ));
+        assert!(should_skip_module_for_patching(
+            r"c:\games\carrot planet\dstorage.dll",
+            prefix
+        ));
+        assert!(should_skip_module_for_patching(
+            r"c:\programdata\microsoft\windows defender\platform\1.0\mpoav.dll",
+            prefix
+        ));
+        assert!(should_skip_module_for_patching(
+            r"c:\program files (x86)\steam\gameoverlayrenderer64.dll",
+            prefix
+        ));
     }
 
     #[test]

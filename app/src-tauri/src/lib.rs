@@ -2481,6 +2481,14 @@ async fn launch_game(
             } else {
                 None
             };
+            extra_env.push((
+                "LOCALMULTI_GAME_DIR".to_string(),
+                game.inspection.game_dir.clone(),
+            ));
+
+            let effective_overlay = enable_overlay.unwrap_or(true)
+                && !game_uses_dx12_agility_sdk(Path::new(&game.inspection.game_dir));
+
             let mut broadcast_ipv4s = Vec::new();
             if bridges.steam_bridge_present {
                 let params = steam_bridge::SteamBridgeLaunchParams {
@@ -2494,7 +2502,7 @@ async fn launch_game(
                     extra_broadcast_addrs: state.broadcast_addrs.clone(),
                     porthole_game_endpoint: client_porthole_game_ep.clone(),
                     custom_game_port: game_port,
-                    overlay_enabled: enable_overlay.unwrap_or(true),
+                    overlay_enabled: effective_overlay,
                 };
                 let prepared = steam_bridge::prepare_steam_bridge_runtime(
                     &local_data_root(),
@@ -2522,7 +2530,7 @@ async fn launch_game(
                 }
             }
 
-            if bridges.eos_bridge_present {
+            if has_eos_stack && bridges.eos_bridge_present {
                 let eos_params = eos_bridge::EosBridgeLaunchParams {
                     game_id: game.id.clone(),
                     player_name: state.player_name.clone(),
@@ -2530,7 +2538,7 @@ async fn launch_game(
                     host_addr: state.session.host_addr.clone(),
                     peer_addrs: peer_addrs.clone(),
                     porthole_game_endpoint: client_porthole_game_ep.clone(),
-                    overlay_enabled: enable_overlay.unwrap_or(true),
+                    overlay_enabled: effective_overlay,
                 };
                 let prepared_eos = eos_bridge::prepare_eos_bridge_runtime(
                     &local_data_root(),
@@ -3073,6 +3081,11 @@ pub fn run() {
     });
 }
 
+fn game_uses_dx12_agility_sdk(game_dir: &Path) -> bool {
+    game_dir.join("D3D12").join("D3D12Core.dll").is_file()
+        || game_dir.join("D3D12Core.dll").is_file()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3163,6 +3176,22 @@ mod tests {
             &allowed_art,
             &known_dirs
         ));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn detects_dx12_agility_sdk_games() {
+        let root = std::env::temp_dir().join(format!("localmulti_dx12_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let plain_dir = root.join("PlainGame");
+        let agility_dir = root.join("AgilityGame");
+        std::fs::create_dir_all(&plain_dir).unwrap();
+        std::fs::create_dir_all(agility_dir.join("D3D12")).unwrap();
+        std::fs::write(agility_dir.join("D3D12").join("D3D12Core.dll"), b"MZ").unwrap();
+
+        assert!(!game_uses_dx12_agility_sdk(&plain_dir));
+        assert!(game_uses_dx12_agility_sdk(&agility_dir));
 
         let _ = std::fs::remove_dir_all(&root);
     }

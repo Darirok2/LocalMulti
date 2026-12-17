@@ -308,8 +308,11 @@ pub fn prepare_steam_bridge_runtime(
     fs::write(settings_dir.join("configs.main.ini"), main_ini)
         .map_err(|e| format!("Ошибка записи configs.main.ini: {e}"))?;
 
-    let overlay_flag = if params.overlay_enabled { 1 } else { 0 };
-    let overlay_ini = format!("[overlay::general]\nenable_experimental_overlay={overlay_flag}\n");
+    let overlay_ini = if params.overlay_enabled {
+        "[overlay::general]\nenable_experimental_overlay=1\n".to_string()
+    } else {
+        "[overlay::general]\nenable_experimental_overlay=0\ndisable_achievement_notification=1\ndisable_friend_notification=1\n".to_string()
+    };
     fs::write(settings_dir.join("configs.overlay.ini"), overlay_ini)
         .map_err(|e| format!("Ошибка записи configs.overlay.ini: {e}"))?;
 
