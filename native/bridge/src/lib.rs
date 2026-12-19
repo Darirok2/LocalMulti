@@ -31,7 +31,14 @@ use windows_sys::Win32::System::Memory::{
     PAGE_PROTECTION_FLAGS, PAGE_READWRITE,
 };
 use windows_sys::Win32::System::SystemServices::DLL_PROCESS_ATTACH;
-use windows_sys::Win32::System::Threading::GetCurrentProcessId;
+use windows_sys::Win32::System::Threading::{
+    GetCurrentProcessId, GetCurrentThread, GetCurrentThreadId, OpenEventW, QueueUserAPC, SetEvent,
+    EVENT_MODIFY_STATE,
+};
+
+extern "system" {
+    fn GetEnvironmentVariableW(lp_name: *const u16, lp_buffer: *mut u16, n_size: u32) -> u32;
+}
 
 static INIT_DONE: AtomicBool = AtomicBool::new(false);
 static ORIG_LOAD_LIBRARY_A: AtomicUsize = AtomicUsize::new(0);
@@ -57,6 +64,9 @@ static ORIG_STEAM_SET_LOBBY_TYPE: AtomicUsize = AtomicUsize::new(0);
 static ORIG_STEAM_GET_NUM_LOBBY_MEMBERS: AtomicUsize = AtomicUsize::new(0);
 static ORIG_MANUAL_DISPATCH_GET_NEXT_CALLBACK: AtomicUsize = AtomicUsize::new(0);
 static ORIG_MANUAL_DISPATCH_FREE_LAST_CALLBACK: AtomicUsize = AtomicUsize::new(0);
+static ORIG_STEAM_REGISTER_CALLBACK: AtomicUsize = AtomicUsize::new(0);
+static ORIG_STEAM_UNREGISTER_CALLBACK: AtomicUsize = AtomicUsize::new(0);
+static ORIG_STEAM_RUN_CALLBACKS: AtomicUsize = AtomicUsize::new(0);
 
 static STEAM_BRIDGE_HMODULE: AtomicUsize = AtomicUsize::new(0);
 static EOS_BRIDGE_HMODULE: AtomicUsize = AtomicUsize::new(0);
@@ -89,6 +99,27 @@ struct SteamCallbackMsg {
 }
 
 const K_I_CALLBACK_GAME_LOBBY_JOIN_REQUESTED: i32 = 333;
+const BRIDGE_LOG_MAX_BYTES: u64 = 1_500_000;
+const BRIDGE_LOG_KEEP_BYTES: usize = 512 * 1024;
+
+/// MSVC x64 vtable layout for Steamworks `CCallbackBase`.
+/// Note: MSVC places overloaded virtual methods in reverse declaration order,
+/// so `Run(pvParam, bIOFailure, hSteamAPICall)` occupies slot 0 and `Run(pvParam)` slot 1.
+#[repr(C)]
+struct CCallbackBaseVTable {
+    run_call_result: unsafe extern "system" fn(*mut CCallbackBase, *mut c_void, u8, u64),
+    run: unsafe extern "system" fn(*mut CCallbackBase, *mut c_void),
+    get_callback_size_bytes: unsafe extern "system" fn(*mut CCallbackBase) -> i32,
+}
+
+#[repr(C)]
+struct CCallbackBase {
+    vtable: *const CCallbackBaseVTable,
+    m_n_callback_flags: u8,
+    m_i_callback: i32,
+}
+
+static REGISTERED_LOBBY_JOIN_CALLBACKS: OnceLock<Mutex<Vec<usize>>> = OnceLock::new();
 
 type FileRedirectEntry = (String, Vec<u16>);
 
@@ -164,6 +195,129 @@ type FnSteamSetLobbyType = unsafe extern "system" fn(*mut c_void, u64, i32) -> u
 type FnSteamGetNumLobbyMembers = unsafe extern "system" fn(*mut c_void, u64) -> i32;
 type FnManualDispatchGetNextCallback = unsafe extern "system" fn(i32, *mut SteamCallbackMsg) -> u8;
 type FnManualDispatchFreeLastCallback = unsafe extern "system" fn(i32);
+type FnSteamRegisterCallback = unsafe extern "system" fn(*mut CCallbackBase, i32);
+type FnSteamUnregisterCallback = unsafe extern "system" fn(*mut CCallbackBase);
+type FnSteamRunCallbacks = unsafe extern "system" fn();
+
+fn poll_pending_join_cmd() -> Option<(u64, u64)> {
+    let cmd_path = JOIN_CMD_FILE_PATH.get()?;
+    // Poll every ~16 frames (~0.25s at 60 FPS) to avoid per-frame filesystem overhead.
+    if (JOIN_POLL_COUNTER.fetch_add(1, Ordering::Relaxed) & 0x0F) != 0 {
+        return None;
+    }
+    let raw = fs::read_to_string(cmd_path).ok()?;
+    let _ = fs::remove_file(cmd_path);
+    parse_join_cmd_contents(&raw)
+}
+
+unsafe fn dispatch_lobby_join_to_callbacks(
+    callbacks: &[usize],
+    lobby_id: u64,
+    friend_id: u64,
+) -> usize {
+    JOIN_PAYLOAD_BUF
+        .steam_id_lobby
+        .store(lobby_id, Ordering::Release);
+    JOIN_PAYLOAD_BUF
+        .steam_id_friend
+        .store(friend_id, Ordering::Release);
+    let expected_size = std::mem::size_of::<JoinLobbyPayloadBuf>() as i32;
+    let payload_ptr = (&JOIN_PAYLOAD_BUF as *const JoinLobbyPayloadBuf) as *mut c_void;
+    let mut dispatched = 0usize;
+    for &cb_addr in callbacks {
+        if cb_addr == 0 || !is_readable_range(cb_addr, std::mem::size_of::<CCallbackBase>()) {
+            continue;
+        }
+        let cb = cb_addr as *mut CCallbackBase;
+        let vtable = (*cb).vtable;
+        if vtable.is_null()
+            || !is_readable_range(vtable as usize, std::mem::size_of::<CCallbackBaseVTable>())
+        {
+            continue;
+        }
+        let reported_size = ((*vtable).get_callback_size_bytes)(cb);
+        if reported_size != expected_size {
+            continue;
+        }
+        ((*vtable).run)(cb, payload_ptr);
+        dispatched += 1;
+    }
+    dispatched
+}
+
+unsafe extern "system" fn hooked_steam_register_callback(
+    p_callback: *mut CCallbackBase,
+    i_callback: i32,
+) {
+    if i_callback == K_I_CALLBACK_GAME_LOBBY_JOIN_REQUESTED && !p_callback.is_null() {
+        let _gle = LastErrorGuard::new();
+        let lock = REGISTERED_LOBBY_JOIN_CALLBACKS.get_or_init(|| Mutex::new(Vec::new()));
+        if let Ok(mut list) = lock.lock() {
+            let addr = p_callback as usize;
+            if !list.contains(&addr) {
+                list.push(addr);
+            }
+        }
+    }
+    let orig = ORIG_STEAM_REGISTER_CALLBACK.load(Ordering::Acquire);
+    if orig != 0 {
+        let f: FnSteamRegisterCallback = std::mem::transmute(orig);
+        f(p_callback, i_callback);
+    }
+}
+
+unsafe extern "system" fn hooked_steam_unregister_callback(p_callback: *mut CCallbackBase) {
+    if !p_callback.is_null() {
+        let _gle = LastErrorGuard::new();
+        if let Some(lock) = REGISTERED_LOBBY_JOIN_CALLBACKS.get() {
+            if let Ok(mut list) = lock.lock() {
+                let addr = p_callback as usize;
+                list.retain(|&x| x != addr);
+            }
+        }
+    }
+    let orig = ORIG_STEAM_UNREGISTER_CALLBACK.load(Ordering::Acquire);
+    if orig != 0 {
+        let f: FnSteamUnregisterCallback = std::mem::transmute(orig);
+        f(p_callback);
+    }
+}
+
+unsafe extern "system" fn hooked_steam_run_callbacks() {
+    let orig = ORIG_STEAM_RUN_CALLBACKS.load(Ordering::Acquire);
+    if orig != 0 {
+        let f: FnSteamRunCallbacks = std::mem::transmute(orig);
+        f();
+    }
+    if JOIN_CMD_FILE_PATH.get().is_none() {
+        return;
+    }
+    let has_callbacks = REGISTERED_LOBBY_JOIN_CALLBACKS
+        .get()
+        .and_then(|l| l.lock().ok())
+        .is_some_and(|v| !v.is_empty());
+    if !has_callbacks {
+        return;
+    }
+    let _gle = LastErrorGuard::new();
+    let Some((lobby_id, friend_id)) = poll_pending_join_cmd() else {
+        return;
+    };
+    let snapshot = REGISTERED_LOBBY_JOIN_CALLBACKS
+        .get()
+        .and_then(|l| l.lock().ok())
+        .map(|v| v.clone())
+        .unwrap_or_default();
+    if snapshot.is_empty() {
+        return;
+    }
+    let dispatched = dispatch_lobby_join_to_callbacks(&snapshot, lobby_id, friend_id);
+    if dispatched > 0 {
+        log_bridge(&format!(
+            "Injected GameLobbyJoinRequested_t for lobby {lobby_id} via SteamAPI_RunCallbacks ({dispatched} listener(s))"
+        ));
+    }
+}
 
 /// Parses a join command payload (`<lobby_id>` or `<lobby_id>,<friend_id>`).
 pub fn parse_join_cmd_contents(raw: &str) -> Option<(u64, u64)> {
@@ -211,15 +365,6 @@ unsafe extern "system" fn hooked_manual_dispatch_get_next_callback(
         return 0;
     }
 
-    let Some(cmd_path) = JOIN_CMD_FILE_PATH.get() else {
-        return 0;
-    };
-
-    // Poll every ~16 frames (~0.25s at 60 FPS) to avoid per-frame filesystem overhead.
-    if (JOIN_POLL_COUNTER.fetch_add(1, Ordering::Relaxed) & 0x0F) != 0 {
-        return 0;
-    }
-
     let _gle = LastErrorGuard::new();
     if !is_readable_range(
         p_callback_msg as usize,
@@ -228,12 +373,7 @@ unsafe extern "system" fn hooked_manual_dispatch_get_next_callback(
         return 0;
     }
 
-    let Ok(raw) = fs::read_to_string(cmd_path) else {
-        return 0;
-    };
-    let _ = fs::remove_file(cmd_path);
-
-    let Some((lobby_id, friend_id)) = parse_join_cmd_contents(&raw) else {
+    let Some((lobby_id, friend_id)) = poll_pending_join_cmd() else {
         return 0;
     };
 
@@ -414,6 +554,24 @@ unsafe extern "system" fn hooked_get_proc_address(
                 }
                 return hooked_manual_dispatch_free_last_callback as *const () as *const c_void;
             }
+            "SteamAPI_RegisterCallback" if JOIN_CMD_FILE_PATH.get().is_some() => {
+                if ORIG_STEAM_REGISTER_CALLBACK.swap(real_ptr as usize, Ordering::AcqRel) == 0 {
+                    log_bridge(&format!("Hooked Steam callback export: {name}"));
+                }
+                return hooked_steam_register_callback as *const () as *const c_void;
+            }
+            "SteamAPI_UnregisterCallback" if JOIN_CMD_FILE_PATH.get().is_some() => {
+                if ORIG_STEAM_UNREGISTER_CALLBACK.swap(real_ptr as usize, Ordering::AcqRel) == 0 {
+                    log_bridge(&format!("Hooked Steam callback export: {name}"));
+                }
+                return hooked_steam_unregister_callback as *const () as *const c_void;
+            }
+            "SteamAPI_RunCallbacks" if JOIN_CMD_FILE_PATH.get().is_some() => {
+                if ORIG_STEAM_RUN_CALLBACKS.swap(real_ptr as usize, Ordering::AcqRel) == 0 {
+                    log_bridge(&format!("Hooked Steam callback export: {name}"));
+                }
+                return hooked_steam_run_callbacks as *const () as *const c_void;
+            }
             "SteamAPI_ISteamFriends_ActivateGameOverlayInviteDialog"
                 if LOBBY_FILE_PATH.get().is_some() =>
             {
@@ -456,6 +614,37 @@ unsafe extern "system" fn hooked_get_proc_address(
         }
     }
     real_ptr
+}
+
+/// Rotates `path` in-place when its size exceeds `max_bytes`, keeping at most the
+/// last `keep_bytes` aligned to the next newline boundary so lines remain valid.
+pub fn rotate_log_if_oversized(path: &Path, max_bytes: u64, keep_bytes: usize) {
+    let Ok(meta) = fs::metadata(path) else {
+        return;
+    };
+    if meta.len() <= max_bytes {
+        return;
+    }
+    let Ok(data) = fs::read(path) else {
+        return;
+    };
+    if (data.len() as u64) <= max_bytes {
+        return;
+    }
+    let raw_start = data.len().saturating_sub(keep_bytes);
+    let aligned_start = if raw_start > 0 {
+        match data[raw_start..].iter().position(|&b| b == b'\n') {
+            Some(off) if raw_start + off + 1 < data.len() => raw_start + off + 1,
+            _ => raw_start,
+        }
+    } else {
+        0
+    };
+    let mut trimmed = data[aligned_start..].to_vec();
+    while !trimmed.is_empty() && std::str::from_utf8(&trimmed).is_err() {
+        trimmed.remove(0);
+    }
+    let _ = fs::write(path, &trimmed);
 }
 
 fn log_bridge(msg: &str) {
@@ -1950,15 +2139,47 @@ unsafe fn patch_all_loaded_modules() {
 /// Called by the launcher injector before resuming the main thread so Unity/Unreal
 /// runtimes loaded later inherit Steamworks redirection and LAN broadcast fixes.
 ///
+unsafe fn signal_init_event() {
+    let Ok(event_name) = std::env::var("LOCALMULTI_INIT_EVENT") else {
+        return;
+    };
+    let trimmed = event_name.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    let name_w = to_utf16_nul(trimmed);
+    let handle = OpenEventW(EVENT_MODIFY_STATE, 0, name_w.as_ptr());
+    if handle != 0 && handle != INVALID_HANDLE_VALUE {
+        let _ = SetEvent(handle);
+        let _ = CloseHandle(handle);
+    }
+}
+
+struct InitEventGuard;
+impl Drop for InitEventGuard {
+    fn drop(&mut self) {
+        // SAFETY: Best-effort signaling of the launcher's named Win32 event handle.
+        unsafe {
+            signal_init_event();
+        }
+    }
+}
+
 /// # Safety
 /// Must be invoked inside the target Windows process outside the OS loader lock.
 #[no_mangle]
 pub unsafe extern "system" fn localmulti_bridge_init(_param: *mut c_void) -> u32 {
+    let _event_guard = InitEventGuard;
     if INIT_DONE.swap(true, Ordering::AcqRel) {
         return 0;
     }
 
     if let Ok(log_path) = std::env::var("LOCALMULTI_BRIDGE_LOG") {
+        rotate_log_if_oversized(
+            Path::new(&log_path),
+            BRIDGE_LOG_MAX_BYTES,
+            BRIDGE_LOG_KEEP_BYTES,
+        );
         let _ = BRIDGE_LOG_PATH.set(Mutex::new(log_path));
     }
     if let Ok(lobby_file) = std::env::var("LOCALMULTI_LOBBY_FILE") {
@@ -2144,19 +2365,67 @@ pub unsafe extern "system" fn localmulti_bridge_init(_param: *mut c_void) -> u32
         }
     }
 
+    log_bridge(&format!(
+        "Bridge synchronous init finished on tid={}",
+        GetCurrentThreadId()
+    ));
+
     0
 }
 
+/// Early Bird APC entry point executed on the game's real main thread before `WinMain`.
+///
 /// # Safety
-/// Standard Windows DLL entry point invoked by the OS loader; initialization runs
-/// synchronously via `localmulti_bridge_init` outside the loader lock.
+/// Invoked by Windows APC delivery outside the loader lock on the target process main thread.
+#[no_mangle]
+pub unsafe extern "system" fn localmulti_bridge_init_apc(param: usize) {
+    let _ = localmulti_bridge_init(param as *mut c_void);
+}
+
+const APC_ENV_NAME_UTF16: [u16; 20] = [
+    b'L' as u16,
+    b'O' as u16,
+    b'C' as u16,
+    b'A' as u16,
+    b'L' as u16,
+    b'M' as u16,
+    b'U' as u16,
+    b'L' as u16,
+    b'T' as u16,
+    b'I' as u16,
+    b'_' as u16,
+    b'A' as u16,
+    b'P' as u16,
+    b'C' as u16,
+    b'_' as u16,
+    b'I' as u16,
+    b'N' as u16,
+    b'I' as u16,
+    b'T' as u16,
+    0,
+];
+
+/// # Safety
+/// Standard Windows DLL entry point invoked by the OS loader; when Early Bird APC mode
+/// is requested (`LOCALMULTI_APC_INIT=1`), queues `localmulti_bridge_init_apc` on the
+/// current (main) thread and returns immediately without allocating or acquiring locks.
 #[no_mangle]
 pub unsafe extern "system" fn DllMain(
     _hinst_dll: HINSTANCE,
     fdw_reason: u32,
     _lpv_reserved: *mut c_void,
 ) -> BOOL {
-    let _ = fdw_reason == DLL_PROCESS_ATTACH;
+    if fdw_reason == DLL_PROCESS_ATTACH {
+        let mut buf = [0u16; 8];
+        let len = GetEnvironmentVariableW(
+            APC_ENV_NAME_UTF16.as_ptr(),
+            buf.as_mut_ptr(),
+            buf.len() as u32,
+        );
+        if len > 0 && buf[0] == b'1' as u16 {
+            let _ = QueueUserAPC(Some(localmulti_bridge_init_apc), GetCurrentThread(), 0);
+        }
+    }
     TRUE
 }
 
@@ -2323,5 +2592,98 @@ mod tests {
         );
         assert_eq!(parse_join_cmd_contents("76561198000000000"), None);
         assert_eq!(parse_join_cmd_contents(""), None);
+    }
+
+    #[test]
+    fn rotates_oversized_bridge_log_at_line_boundary() {
+        let dir = std::env::temp_dir().join(format!("localmulti_logrot_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("bridge.log");
+
+        // Small file untouched
+        fs::write(&path, "line1\nline2\n").unwrap();
+        rotate_log_if_oversized(&path, 1024, 256);
+        assert_eq!(fs::read_to_string(&path).unwrap(), "line1\nline2\n");
+
+        // Oversized file trimmed cleanly to line boundary <= keep_bytes
+        let mut big = String::new();
+        for i in 0..200 {
+            big.push_str(&format!("[pid=1] entry-{i:04}-payload\n"));
+        }
+        fs::write(&path, &big).unwrap();
+        rotate_log_if_oversized(&path, 500, 200);
+        let after = fs::read_to_string(&path).unwrap();
+        assert!(after.len() <= 200);
+        assert!(after.starts_with("[pid=1] entry-"));
+        assert!(after.ends_with("entry-0199-payload\n"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dispatches_lobby_join_to_classic_ccallback_base() {
+        static CALL_COUNT: AtomicU32 = AtomicU32::new(0);
+        static GOT_LOBBY: AtomicU64 = AtomicU64::new(0);
+        static GOT_FRIEND: AtomicU64 = AtomicU64::new(0);
+
+        unsafe extern "system" fn stub_run_call_result(
+            _this: *mut CCallbackBase,
+            _param: *mut c_void,
+            _io_fail: u8,
+            _api_call: u64,
+        ) {
+        }
+        unsafe extern "system" fn stub_run(_this: *mut CCallbackBase, param: *mut c_void) {
+            let p = &*(param as *const JoinLobbyPayloadBuf);
+            GOT_LOBBY.store(p.steam_id_lobby.load(Ordering::Acquire), Ordering::Release);
+            GOT_FRIEND.store(p.steam_id_friend.load(Ordering::Acquire), Ordering::Release);
+            CALL_COUNT.fetch_add(1, Ordering::AcqRel);
+        }
+        unsafe extern "system" fn stub_size(_this: *mut CCallbackBase) -> i32 {
+            16
+        }
+        unsafe extern "system" fn stub_wrong_size(_this: *mut CCallbackBase) -> i32 {
+            8
+        }
+
+        let vtable_ok = CCallbackBaseVTable {
+            run_call_result: stub_run_call_result,
+            run: stub_run,
+            get_callback_size_bytes: stub_size,
+        };
+        let vtable_bad = CCallbackBaseVTable {
+            run_call_result: stub_run_call_result,
+            run: stub_run,
+            get_callback_size_bytes: stub_wrong_size,
+        };
+        let cb_ok = CCallbackBase {
+            vtable: &vtable_ok,
+            m_n_callback_flags: 0,
+            m_i_callback: K_I_CALLBACK_GAME_LOBBY_JOIN_REQUESTED,
+        };
+        let cb_bad = CCallbackBase {
+            vtable: &vtable_bad,
+            m_n_callback_flags: 0,
+            m_i_callback: K_I_CALLBACK_GAME_LOBBY_JOIN_REQUESTED,
+        };
+
+        assert_eq!(std::mem::size_of::<CCallbackBaseVTable>(), 24);
+        assert_eq!(std::mem::size_of::<CCallbackBase>(), 16);
+
+        let count = unsafe {
+            dispatch_lobby_join_to_callbacks(
+                &[
+                    (&cb_bad as *const CCallbackBase) as usize,
+                    (&cb_ok as *const CCallbackBase) as usize,
+                ],
+                109775240967234373,
+                76561198000000001,
+            )
+        };
+        assert_eq!(count, 1);
+        assert_eq!(CALL_COUNT.load(Ordering::Acquire), 1);
+        assert_eq!(GOT_LOBBY.load(Ordering::Acquire), 109775240967234373);
+        assert_eq!(GOT_FRIEND.load(Ordering::Acquire), 76561198000000001);
     }
 }

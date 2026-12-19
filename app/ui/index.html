@@ -122,6 +122,7 @@
         <div class="crash-guard-actions">
           <button id="crashLaunchVanillaBtn" class="btn btn-primary btn-sm" type="button">Запустить Ваниллу</button>
           <button id="crashRestoreSaveBtn" class="btn btn-secondary btn-sm hidden" type="button">Откатить сохранение</button>
+          <button id="crashExportBundleBtn" class="btn btn-secondary btn-sm" type="button">Собрать отчёт (.zip)</button>
           <button id="crashDismissBtn" class="btn btn-secondary btn-sm" type="button">Скрыть</button>
         </div>
       </div>
@@ -653,6 +654,8 @@
                 <button id="importBepInExBtn" class="btn btn-secondary btn-sm" type="button">BepInEx (.zip)</button>
                 <button id="openPortholeGuiBtn" class="btn btn-secondary btn-sm" type="button">Porthole</button>
                 <button id="pickPortholeBtn" class="btn btn-secondary btn-sm" type="button">Путь CLI</button>
+                <button id="diagFirewallBtn" class="btn btn-secondary btn-sm" type="button">Брандмауэр</button>
+                <button id="clearRuntimeCacheBtn" class="btn btn-secondary btn-sm" type="button">Сброс runtime-кэша</button>
               </div>
               <p class="muted sg-help-text">
                 Photon-сервер уже встроен в LocalMulti и запускается сам для Photon-игр (например, REPO). Для игр, требующих EOS LAN, импортируйте <span class="mono">.7z/.zip</span> или <span class="mono">EOSSDK-Win64-Shipping.dll</span> (NemirtingasEpicEmu) кнопкой «EOS (.7z)» либо получите мост у хоста по P2P.
@@ -669,6 +672,7 @@
               <h3>Журнал событий</h3>
               <div class="btn-row">
                 <button id="readBridgeLogBtn" class="btn btn-secondary btn-sm" type="button">Лог моста</button>
+                <button id="exportDiagBundleBtn" class="btn btn-secondary btn-sm" type="button">Отчёт (.zip)</button>
                 <button id="clearLogBtn" class="btn btn-secondary btn-sm" type="button">Очистить</button>
               </div>
             </div>
@@ -897,13 +901,15 @@
               <div class="card-header-row">
                 <div>
                   <h3>Обновления LocalMulti</h3>
-                  <span id="settingsUpdateStatusText" class="muted">Текущая версия: v0.1.0</span>
+                  <span id="settingsUpdateStatusText" class="muted">Текущая версия: v0.5.4</span>
                 </div>
                 <div class="btn-row">
                   <button id="checkUpdatesNowBtn" class="btn btn-secondary btn-sm" type="button">Проверить сейчас</button>
-                  <button id="openReleasePageBtn" class="btn btn-primary btn-sm hidden" type="button">Открыть релиз GitHub</button>
+                  <button id="installUpdateNowBtn" class="btn btn-primary btn-sm hidden" type="button">Обновить в 1 клик</button>
+                  <button id="openReleasePageBtn" class="btn btn-secondary btn-sm hidden" type="button">Релиз GitHub</button>
                 </div>
               </div>
+              <div id="updateProgressText" class="mode-desc av-status hidden"></div>
             </div>
 
             <div class="card av-card">
@@ -946,6 +952,20 @@
                 <div id="setNetDiagSummary" class="netdiag-summary"></div>
                 <div id="setNetDiagList" class="diag-check-list"></div>
               </div>
+            </div>
+
+            <div class="card av-card">
+              <div>
+                <h3>Сетевой Доктор (Брандмауэр Windows)</h3>
+                <span class="muted">Проверяет и добавляет разрешающие правила входящего и исходящего трафика для демона, лаунчера и выбранной игры. Брандмауэр не отключается.</span>
+              </div>
+              <div id="fwRulesList" class="kv-list"></div>
+              <div class="btn-row">
+                <button id="fwAddRulesBtn" class="btn btn-primary btn-sm" type="button">Разрешить в Брандмауэре</button>
+                <button id="fwCheckRulesBtn" class="btn btn-secondary btn-sm" type="button">Проверить правила</button>
+                <button id="fwOpenSettingsBtn" class="btn btn-secondary btn-sm" type="button">Открыть Брандмауэр</button>
+              </div>
+              <div id="fwStatusText" class="mode-desc av-status hidden"></div>
             </div>
           </section>
         </div>

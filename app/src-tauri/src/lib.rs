@@ -2,7 +2,9 @@ mod av_exclusions;
 mod cloud_save_server;
 mod console_text;
 mod daemon_client;
+mod diagnostics;
 mod eos_bridge;
+mod firewall;
 mod http_client;
 mod injector;
 mod invite;
@@ -14,6 +16,7 @@ mod save_manager;
 mod settings;
 mod steam_bridge;
 mod unity_patcher;
+mod updater;
 
 use base64::Engine;
 use daemon_client::DaemonClient;
@@ -34,8 +37,6 @@ use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent}
 use tauri::{Emitter, Manager, RunEvent, State, WindowEvent};
 
 const MAX_ARTWORK_BYTES: u64 = 5 * 1024 * 1024;
-const GITHUB_RELEASES_API: &str =
-    "https://api.github.com/repos/Darirok2/LocalMulti/releases/latest";
 const GITHUB_REPO_PREFIX: &str = "https://github.com/Darirok2/LocalMulti/";
 
 struct AppState {
@@ -94,16 +95,6 @@ struct RunningGameStatus {
     game_id: String,
     running: bool,
     pid: Option<u32>,
-}
-
-#[derive(Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-struct UpdateCheckResult {
-    current_version: String,
-    latest_version: Option<String>,
-    update_available: bool,
-    release_url: Option<String>,
-    error: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -206,7 +197,7 @@ fn compute_bridges_status() -> BridgesStatus {
         steam_bridge_dir: steam_dir.to_string_lossy().to_string(),
         steam_bridge_present: steam_dll.is_file(),
         eos_bridge_dir: eos_dir.to_string_lossy().to_string(),
-        eos_bridge_present: eos_dll.is_file(),
+        eos_bridge_present: eos_bridge::is_valid_eos_dll(&eos_dll).is_ok(),
         bepinex_loader_dir: bepinex_dir.to_string_lossy().to_string(),
         bepinex_loader_present: mod_loader::is_bepinex_loader_present(&local_data_root()),
     }
@@ -791,15 +782,19 @@ fn publish_host_bridges_if_ready_with_daemon(daemon: &DaemonClient) -> Option<Da
     ) {
         latest = Some(snap);
     }
-    if let Some(snap) = publish_one_bridge(
-        daemon,
-        "eos",
-        &root.join("bridges").join("eos"),
-        "EOSSDK-Win64-Shipping.dll",
-        "shared_eos_bridge.lmbridge",
-        "EOS LAN-мост",
-    ) {
-        latest = Some(snap);
+    let eos_dir = root.join("bridges").join("eos");
+    let eos_dll = eos_dir.join("EOSSDK-Win64-Shipping.dll");
+    if eos_bridge::is_valid_eos_dll(&eos_dll).is_ok() {
+        if let Some(snap) = publish_one_bridge(
+            daemon,
+            "eos",
+            &eos_dir,
+            "EOSSDK-Win64-Shipping.dll",
+            "shared_eos_bridge.lmbridge",
+            "EOS LAN-мост",
+        ) {
+            latest = Some(snap);
+        }
     }
     if let Some(snap) = publish_one_bridge(
         daemon,
@@ -1263,6 +1258,7 @@ fn resolve_unreal_shipping_exe(game_dir: &Path, fallback_exe: &Path) -> PathBuf 
         .unwrap_or_else(|| fallback_exe.to_path_buf())
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn parse_semver_triplet(raw: &str) -> Option<(u64, u64, u64)> {
     let clean = raw
         .trim()
@@ -1637,67 +1633,55 @@ async fn install_bepinex_loader(
 }
 
 #[tauri::command]
-async fn check_github_update() -> UpdateCheckResult {
+async fn check_github_update() -> updater::UpdateCheckResult {
     let current_version = env!("CARGO_PKG_VERSION").to_string();
     let current_clone = current_version.clone();
-    let res = tauri::async_runtime::spawn_blocking(move || {
-        let (tag, html_url) =
-            match steam_bridge::fetch_github_release_via_web("Darirok2/LocalMulti") {
-                Ok(web_rel) => (web_rel.tag_name, Some(web_rel.html_url)),
-                Err(_) => {
-                    let bytes = http_client::https_get_bytes(
-                        GITHUB_RELEASES_API,
-                        256 * 1024,
-                        Some("application/vnd.github+json"),
-                    )?;
-                    let json: serde_json::Value = serde_json::from_slice(&bytes)
-                        .map_err(|e| format!("Некорректный JSON ответа: {e}"))?;
-                    let api_tag = json
-                        .get("tag_name")
-                        .and_then(|v| v.as_str())
-                        .ok_or_else(|| "В ответе GitHub отсутствует tag_name".to_string())?
-                        .to_string();
-                    let api_url = json
-                        .get("html_url")
-                        .and_then(|v| v.as_str())
-                        .filter(|u| u.starts_with(GITHUB_REPO_PREFIX))
-                        .map(|s| s.to_string());
-                    (api_tag, api_url)
-                }
-            };
-        let latest_num = parse_semver_triplet(&tag);
-        let cur_num = parse_semver_triplet(&current_clone);
-        let update_available = match (latest_num, cur_num) {
-            (Some(l), Some(c)) => l > c,
-            _ => false,
-        };
-        Ok::<UpdateCheckResult, String>(UpdateCheckResult {
-            current_version: current_clone.clone(),
-            latest_version: Some(tag.trim_start_matches(['v', 'V']).to_string()),
-            update_available,
-            release_url: html_url,
-            error: None,
-        })
-    })
-    .await;
-
-    match res {
-        Ok(Ok(r)) => r,
-        Ok(Err(err)) => UpdateCheckResult {
+    match tauri::async_runtime::spawn_blocking(move || updater::check_latest_update(&current_clone))
+        .await
+    {
+        Ok(r) => r,
+        Err(err) => updater::UpdateCheckResult {
             current_version,
             latest_version: None,
             update_available: false,
             release_url: None,
-            error: Some(err),
-        },
-        Err(err) => UpdateCheckResult {
-            current_version,
-            latest_version: None,
-            update_available: false,
-            release_url: None,
+            setup_asset_name: None,
+            setup_download_url: None,
+            checksums_download_url: None,
+            can_auto_update: false,
             error: Some(format!("Ошибка фоновой проверки обновлений: {err}")),
         },
     }
+}
+
+#[tauri::command]
+async fn install_github_update(
+    app_handle: tauri::AppHandle,
+    setup_url: String,
+    setup_name: String,
+    checksums_url: String,
+) -> Result<String, String> {
+    let target_install_dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(Path::to_path_buf))
+        .ok_or_else(|| "Не удалось определить папку установки LocalMulti".to_string())?;
+    let updates_dir = local_data_root().join("updates");
+    let emitter = app_handle.clone();
+    let msg = tauri::async_runtime::spawn_blocking(move || {
+        updater::download_verify_and_launch_update(
+            &setup_url,
+            &setup_name,
+            &checksums_url,
+            &updates_dir,
+            &target_install_dir,
+            |ev| {
+                let _ = emitter.emit("app-update-progress", ev);
+            },
+        )
+    })
+    .await
+    .map_err(|e| format!("Ошибка фонового обновления: {e}"))??;
+    Ok(msg)
 }
 
 #[tauri::command]
@@ -2792,6 +2776,179 @@ fn open_defender_settings() -> Result<(), String> {
     av_exclusions::open_defender_settings()
 }
 
+fn launcher_firewall_targets(
+    daemon: &Arc<DaemonClient>,
+    game_id: Option<&str>,
+) -> Vec<firewall::FirewallTarget> {
+    let mut targets = Vec::new();
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let daemon_exe = dir.join("localmulti-daemon.exe");
+            if daemon_exe.is_file() {
+                targets.push(firewall::FirewallTarget {
+                    display_name: "Daemon".to_string(),
+                    exe_path: daemon_exe,
+                });
+            }
+        }
+        if exe.is_file() {
+            targets.push(firewall::FirewallTarget {
+                display_name: "Launcher".to_string(),
+                exe_path: exe,
+            });
+        }
+    }
+    if let Some(gid) = game_id.filter(|s| !s.trim().is_empty()) {
+        if let Ok(payload) = daemon.send_command(IpcCommand::GetState) {
+            if let Ok(snap) = expect_state(payload) {
+                if let Some(game) = snap.games.iter().find(|g| g.id == gid) {
+                    let game_exe = PathBuf::from(&game.inspection.executable_path);
+                    if game_exe.is_file() {
+                        targets.push(firewall::FirewallTarget {
+                            display_name: game.inspection.game_name.clone(),
+                            exe_path: game_exe,
+                        });
+                    }
+                }
+            }
+        }
+    }
+    targets
+}
+
+#[tauri::command]
+async fn check_firewall_status(
+    state: tauri::State<'_, AppState>,
+    game_id: Option<String>,
+) -> Result<firewall::FirewallStatusReport, String> {
+    let targets = launcher_firewall_targets(&state.daemon, game_id.as_deref());
+    tauri::async_runtime::spawn_blocking(move || firewall::check_firewall_status(&targets))
+        .await
+        .map_err(|e| format!("Ошибка проверки Брандмауэра: {e}"))
+}
+
+#[tauri::command]
+async fn add_firewall_rules(
+    state: tauri::State<'_, AppState>,
+    game_id: Option<String>,
+) -> Result<firewall::FirewallOutcome, String> {
+    let targets = launcher_firewall_targets(&state.daemon, game_id.as_deref());
+    tauri::async_runtime::spawn_blocking(move || firewall::add_firewall_rules(&targets))
+        .await
+        .map_err(|e| format!("Ошибка настройки Брандмауэра: {e}"))?
+}
+
+#[tauri::command]
+fn open_firewall_settings() -> Result<(), String> {
+    firewall::open_firewall_settings()
+}
+
+#[tauri::command]
+fn clear_game_runtime_cache(
+    state: tauri::State<'_, AppState>,
+    game_id: String,
+) -> Result<String, String> {
+    let snap = expect_state(state.daemon.send_command(IpcCommand::GetState)?)?;
+    let game = snap
+        .games
+        .iter()
+        .find(|g| g.id == game_id)
+        .ok_or_else(|| "Игра не найдена в библиотеке".to_string())?;
+    if !game.inspection.executable_path.is_empty()
+        && injector::find_running_process_by_exe(Path::new(&game.inspection.executable_path))
+            .is_some()
+    {
+        return Err(
+            "Нельзя очистить runtime-кэш, пока игра запущена — сначала закройте её.".to_string(),
+        );
+    }
+    let slug = steam_bridge::sanitize_game_slug(&game.id);
+    let rt_dir = local_data_root().join("runtime").join(&slug);
+    if rt_dir.exists() {
+        std::fs::remove_dir_all(&rt_dir)
+            .map_err(|e| format!("Не удалось очистить runtime-кэш: {e}"))?;
+        Ok(format!(
+            "Runtime-кэш для «{}» очищен. При следующем запуске он пересоздастся автоматически.",
+            game.inspection.game_name
+        ))
+    } else {
+        Ok("Runtime-кэш для этой игры уже пуст.".to_string())
+    }
+}
+
+#[tauri::command]
+async fn export_crash_report_bundle(
+    state: tauri::State<'_, AppState>,
+    game_id: Option<String>,
+    exit_code: Option<u32>,
+    elapsed_secs: Option<u64>,
+    summary: Option<String>,
+) -> Result<String, String> {
+    let daemon = Arc::clone(&state.daemon);
+    let snap = expect_state(daemon.send_command(IpcCommand::GetState)?)?;
+    let game_opt = game_id
+        .as_deref()
+        .and_then(|gid| snap.games.iter().find(|g| g.id == gid).cloned());
+    let reports_dir = local_data_root().join("reports");
+    let bridge_log = local_data_root().join("bridge.log");
+    let app_version = env!("CARGO_PKG_VERSION").to_string();
+
+    let archive = tauri::async_runtime::spawn_blocking(move || {
+        let (slug, game_name, engine, stack, player_log, ss_dir) = if let Some(game) = game_opt {
+            let slug = steam_bridge::sanitize_game_slug(&game.id);
+            let plog = find_unity_player_log(Path::new(&game.inspection.game_dir));
+            let ss = local_data_root()
+                .join("runtime")
+                .join(&slug)
+                .join("steam_settings");
+            (
+                slug,
+                game.inspection.game_name,
+                game.inspection.engine,
+                if game.inspection.networking_stack.is_empty() {
+                    "—".to_string()
+                } else {
+                    game.inspection.networking_stack.join(", ")
+                },
+                plog,
+                if ss.is_dir() { Some(ss) } else { None },
+            )
+        } else {
+            (
+                "general".to_string(),
+                "Не выбрана".to_string(),
+                "—".to_string(),
+                "—".to_string(),
+                None,
+                None,
+            )
+        };
+        diagnostics::export_crash_bundle(diagnostics::CrashBundleRequest {
+            app_version: &app_version,
+            game_slug: &slug,
+            game_name: &game_name,
+            engine: &engine,
+            network_stack: &stack,
+            exit_code,
+            elapsed_secs,
+            summary: summary
+                .as_deref()
+                .unwrap_or("Ручная выгрузка отчёта из лаунчера"),
+            reports_dir: &reports_dir,
+            bridge_log_path: if bridge_log.is_file() {
+                Some(&bridge_log)
+            } else {
+                None
+            },
+            player_log_path: player_log.as_deref(),
+            steam_settings_dir: ss_dir.as_deref(),
+        })
+    })
+    .await
+    .map_err(|e| format!("Ошибка сборки отчёта: {e}"))??;
+    Ok(archive.to_string_lossy().to_string())
+}
+
 static NEXT_EXTRA_INSTANCE_ID: AtomicU32 = AtomicU32::new(2);
 
 #[tauri::command]
@@ -3017,7 +3174,13 @@ pub fn run() {
             import_bepinex_loader,
             install_bepinex_loader,
             check_github_update,
+            install_github_update,
             open_release_url,
+            export_crash_report_bundle,
+            clear_game_runtime_cache,
+            check_firewall_status,
+            add_firewall_rules,
+            open_firewall_settings,
             pick_game_folder,
             pick_bridge_file,
             pick_mod_file,

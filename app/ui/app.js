@@ -142,6 +142,7 @@
     crashGuardDetails: document.getElementById("crashGuardDetails"),
     crashGuardLogPre: document.getElementById("crashGuardLogPre"),
     crashLaunchVanillaBtn: document.getElementById("crashLaunchVanillaBtn"),
+    crashExportBundleBtn: document.getElementById("crashExportBundleBtn"),
     crashRestoreSaveBtn: document.getElementById("crashRestoreSaveBtn"),
     crashDismissBtn: document.getElementById("crashDismissBtn"),
 
@@ -333,6 +334,9 @@
     openPortholeGuiBtn: document.getElementById("openPortholeGuiBtn"),
     pickPortholeBtn: document.getElementById("pickPortholeBtn"),
     readBridgeLogBtn: document.getElementById("readBridgeLogBtn"),
+    exportDiagBundleBtn: document.getElementById("exportDiagBundleBtn"),
+    clearRuntimeCacheBtn: document.getElementById("clearRuntimeCacheBtn"),
+    diagFirewallBtn: document.getElementById("diagFirewallBtn"),
     clearLogBtn: document.getElementById("clearLogBtn"),
     logOutput: document.getElementById("logOutput"),
 
@@ -387,7 +391,14 @@
     chkCheckUpdatesOnStart: document.getElementById("chkCheckUpdatesOnStart"),
     settingsUpdateStatusText: document.getElementById("settingsUpdateStatusText"),
     checkUpdatesNowBtn: document.getElementById("checkUpdatesNowBtn"),
+    installUpdateNowBtn: document.getElementById("installUpdateNowBtn"),
     openReleasePageBtn: document.getElementById("openReleasePageBtn"),
+    updateProgressText: document.getElementById("updateProgressText"),
+    fwRulesList: document.getElementById("fwRulesList"),
+    fwAddRulesBtn: document.getElementById("fwAddRulesBtn"),
+    fwCheckRulesBtn: document.getElementById("fwCheckRulesBtn"),
+    fwOpenSettingsBtn: document.getElementById("fwOpenSettingsBtn"),
+    fwStatusText: document.getElementById("fwStatusText"),
 
     setNetBridgeDll: document.getElementById("setNetBridgeDll"),
     setNetSteam: document.getElementById("setNetSteam"),
@@ -2621,6 +2632,9 @@
     el.setTabTray.classList.toggle("hidden", tab !== "tray");
     el.setTabNetwork.classList.toggle("hidden", tab !== "network");
     el.paletteFooterActions.classList.toggle("hidden", tab !== "appearance");
+    if (tab === "network") {
+      refreshFirewallStatus();
+    }
   }
 
   function renderSettingsModalControls() {
@@ -2750,11 +2764,17 @@
       el.settingsUpdatePill.classList.remove("hidden");
       el.settingsUpdatePill.textContent = `v${updateResult.latestVersion}`;
       el.settingsUpdateStatusText.textContent = `Доступна новая версия v${updateResult.latestVersion} (сейчас v${cur})`;
+      if (el.installUpdateNowBtn) {
+        el.installUpdateNowBtn.classList.toggle("hidden", !updateResult.canAutoUpdate);
+      }
       el.openReleasePageBtn.classList.toggle("hidden", !updateResult.releaseUrl);
     } else {
       el.updateBadgeDot.classList.add("hidden");
       el.updateBadgePill.classList.add("hidden");
       el.settingsUpdatePill.classList.add("hidden");
+      if (el.installUpdateNowBtn) {
+        el.installUpdateNowBtn.classList.add("hidden");
+      }
       el.openReleasePageBtn.classList.add("hidden");
       if (updateResult?.error) {
         el.settingsUpdateStatusText.textContent = `Текущая версия v${cur} · не удалось проверить GitHub`;
@@ -3096,6 +3116,131 @@
     } finally {
       isAddingAvExclusions = false;
       el.avAddExclusionsBtn.disabled = false;
+    }
+  }
+
+  let isInstallingUpdate = false;
+  let isCheckingFirewall = false;
+  let isAddingFirewallRules = false;
+
+  function setUpdateProgress(msg, ok) {
+    if (!el.updateProgressText) return;
+    el.updateProgressText.textContent = msg || "";
+    el.updateProgressText.classList.toggle("hidden", !msg);
+    el.updateProgressText.classList.toggle("is-ok", ok === true);
+    el.updateProgressText.classList.toggle("is-err", ok === false);
+  }
+
+  async function installUpdateNow() {
+    if (
+      isInstallingUpdate ||
+      !updateResult?.canAutoUpdate ||
+      !updateResult.setupDownloadUrl ||
+      !updateResult.setupAssetName ||
+      !updateResult.checksumsDownloadUrl
+    ) {
+      return;
+    }
+    isInstallingUpdate = true;
+    if (el.installUpdateNowBtn) el.installUpdateNowBtn.disabled = true;
+    if (el.checkUpdatesNowBtn) el.checkUpdatesNowBtn.disabled = true;
+    setUpdateProgress("Подготовка к загрузке обновления…", null);
+    try {
+      const msg = await invoke("install_github_update", {
+        setupUrl: updateResult.setupDownloadUrl,
+        setupName: updateResult.setupAssetName,
+        checksumsUrl: updateResult.checksumsDownloadUrl,
+      });
+      setUpdateProgress(msg, true);
+      appendLog(msg);
+    } catch (err) {
+      setUpdateProgress(String(err), false);
+    } finally {
+      isInstallingUpdate = false;
+      if (el.installUpdateNowBtn) el.installUpdateNowBtn.disabled = false;
+      if (el.checkUpdatesNowBtn) el.checkUpdatesNowBtn.disabled = false;
+    }
+  }
+
+  function setFwStatus(msg, ok) {
+    if (!el.fwStatusText) return;
+    el.fwStatusText.textContent = msg || "";
+    el.fwStatusText.classList.toggle("hidden", !msg);
+    el.fwStatusText.classList.toggle("is-ok", ok === true);
+    el.fwStatusText.classList.toggle("is-err", ok === false);
+  }
+
+  function renderFirewallRules(report) {
+    if (!el.fwRulesList) return;
+    while (el.fwRulesList.firstChild) {
+      el.fwRulesList.removeChild(el.fwRulesList.firstChild);
+    }
+    const rules = report?.rules || [];
+    for (const r of rules) {
+      const row = document.createElement("div");
+      row.className = "kv-row";
+      const k = document.createElement("span");
+      k.className = "muted";
+      k.textContent = r.displayName;
+      const v = document.createElement("span");
+      v.className = "mono";
+      v.textContent = r.allowed ? "Разрешено" : "Нет правила";
+      row.appendChild(k);
+      row.appendChild(v);
+      el.fwRulesList.appendChild(row);
+    }
+    if (report?.summary) {
+      setFwStatus(report.summary, report.allAllowed === true);
+    }
+  }
+
+  async function refreshFirewallStatus() {
+    if (isCheckingFirewall) return;
+    isCheckingFirewall = true;
+    try {
+      const report = await invoke("check_firewall_status", {
+        gameId: selectedGameId || null,
+      });
+      renderFirewallRules(report);
+    } catch (err) {
+      setFwStatus(String(err), false);
+    } finally {
+      isCheckingFirewall = false;
+    }
+  }
+
+  async function addFirewallRulesNow() {
+    if (isAddingFirewallRules || !el.fwAddRulesBtn) return;
+    isAddingFirewallRules = true;
+    el.fwAddRulesBtn.disabled = true;
+    setFwStatus("Подтвердите запрос прав администратора (UAC)…", null);
+    try {
+      const res = await invoke("add_firewall_rules", {
+        gameId: selectedGameId || null,
+      });
+      setFwStatus(res.message, true);
+      appendLog(res.message);
+      await refreshFirewallStatus();
+    } catch (err) {
+      setFwStatus(String(err), false);
+    } finally {
+      isAddingFirewallRules = false;
+      el.fwAddRulesBtn.disabled = false;
+    }
+  }
+
+  async function exportReportBundle(opts = {}) {
+    try {
+      const zipPath = await invoke("export_crash_report_bundle", {
+        gameId: opts.gameId || selectedGameId || null,
+        exitCode: opts.exitCode ?? null,
+        elapsedSecs: opts.elapsedSecs ?? null,
+        summary: opts.summary || null,
+      });
+      showInfo(`Отчёт собран и открыт в Проводнике: ${zipPath}`);
+      appendLog(`Диагностический архив создан: ${zipPath}`);
+    } catch (err) {
+      showError(String(err));
     }
   }
 
@@ -4029,6 +4174,9 @@
     });
 
     el.checkUpdatesNowBtn.addEventListener("click", () => runUpdateCheck(true));
+    if (el.installUpdateNowBtn) {
+      el.installUpdateNowBtn.addEventListener("click", installUpdateNow);
+    }
     el.openReleasePageBtn.addEventListener("click", async () => {
       if (!updateResult?.releaseUrl) return;
       try {
@@ -4063,6 +4211,57 @@
     }
     if (el.avAddExclusionsBtn) {
       el.avAddExclusionsBtn.addEventListener("click", addAvExclusionsNow);
+    }
+    if (el.fwAddRulesBtn) {
+      el.fwAddRulesBtn.addEventListener("click", addFirewallRulesNow);
+    }
+    if (el.fwCheckRulesBtn) {
+      el.fwCheckRulesBtn.addEventListener("click", refreshFirewallStatus);
+    }
+    if (el.fwOpenSettingsBtn) {
+      el.fwOpenSettingsBtn.addEventListener("click", async () => {
+        try {
+          await invoke("open_firewall_settings");
+        } catch (err) {
+          setFwStatus(String(err), false);
+        }
+      });
+    }
+    if (el.diagFirewallBtn) {
+      el.diagFirewallBtn.addEventListener("click", () => openSettingsModal("network"));
+    }
+    if (el.clearRuntimeCacheBtn) {
+      el.clearRuntimeCacheBtn.addEventListener("click", async () => {
+        if (!selectedGameId) {
+          showError("Сначала выберите игру.");
+          return;
+        }
+        el.clearRuntimeCacheBtn.disabled = true;
+        try {
+          const msg = await invoke("clear_game_runtime_cache", { gameId: selectedGameId });
+          showInfo(msg);
+          appendLog(msg);
+        } catch (err) {
+          showError(String(err));
+        } finally {
+          el.clearRuntimeCacheBtn.disabled = false;
+        }
+      });
+    }
+    if (el.exportDiagBundleBtn) {
+      el.exportDiagBundleBtn.addEventListener("click", () =>
+        exportReportBundle({ summary: "Ручная выгрузка из вкладки Диагностика" })
+      );
+    }
+    if (el.crashExportBundleBtn) {
+      el.crashExportBundleBtn.addEventListener("click", () =>
+        exportReportBundle({
+          gameId: lastCrashReport?.gameId || selectedGameId || null,
+          exitCode: lastCrashReport?.exitCode ?? null,
+          elapsedSecs: lastCrashReport?.elapsedSecs ?? null,
+          summary: lastCrashReport?.summary || null,
+        })
+      );
     }
     if (el.avOpenDefenderBtn) {
       el.avOpenDefenderBtn.addEventListener("click", async () => {
@@ -4151,6 +4350,12 @@
       showCrashGuard(event.payload);
       if (event.payload?.gameName) {
         appendLog(`Crash Guard: «${event.payload.gameName}» завершилась (код 0x${(event.payload.exitCode || 0).toString(16)})`);
+      }
+    });
+    await listen("app-update-progress", (event) => {
+      const p = event.payload;
+      if (p?.detail) {
+        setUpdateProgress(`${p.detail} (${p.percent ?? 0}%)`, null);
       }
     });
 

@@ -167,6 +167,153 @@ fn collect_eos_candidates(
     }
 }
 
+fn pe_exports_any_symbol(bytes: &[u8], expected: &[&str]) -> bool {
+    let read_u16 = |off: usize| -> Option<u16> {
+        let s = bytes.get(off..off.checked_add(2)?)?;
+        Some(u16::from_le_bytes([s[0], s[1]]))
+    };
+    let read_u32 = |off: usize| -> Option<u32> {
+        let s = bytes.get(off..off.checked_add(4)?)?;
+        Some(u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
+    };
+
+    if bytes.len() < 0x40 || &bytes[0..2] != b"MZ" {
+        return false;
+    }
+    let e_lfanew = match read_u32(0x3C) {
+        Some(v) => v as usize,
+        None => return false,
+    };
+    if bytes.get(e_lfanew..e_lfanew.saturating_add(4)) != Some(b"PE\0\0") {
+        return false;
+    }
+    let file_hdr = e_lfanew.checked_add(4);
+    let (num_sections, size_of_opt) = match file_hdr.and_then(|fh| {
+        Some((
+            read_u16(fh.checked_add(2)?)? as usize,
+            read_u16(fh.checked_add(16)?)? as usize,
+        ))
+    }) {
+        Some(v) => v,
+        None => return false,
+    };
+    let opt_off = match e_lfanew.checked_add(24) {
+        Some(v) => v,
+        None => return false,
+    };
+    let magic = match read_u16(opt_off) {
+        Some(v) => v,
+        None => return false,
+    };
+    let export_dir_off = match magic {
+        0x020B => opt_off.checked_add(112), // PE32+
+        0x010B => opt_off.checked_add(96),  // PE32
+        _ => None,
+    };
+    let Some(exp_dir_off) = export_dir_off else {
+        return false;
+    };
+    let (Some(exp_rva), Some(exp_sz)) = (
+        read_u32(exp_dir_off),
+        read_u32(exp_dir_off.saturating_add(4)),
+    ) else {
+        return false;
+    };
+    if exp_rva == 0 || exp_sz < 40 {
+        return false;
+    }
+
+    let sec_table_off = match opt_off.checked_add(size_of_opt) {
+        Some(v) => v,
+        None => return false,
+    };
+    let mut sections: Vec<(u32, u32, u32, u32)> = Vec::with_capacity(num_sections.min(128));
+    for idx in 0..num_sections.min(128) {
+        let Some(off) = sec_table_off.checked_add(idx * 40) else {
+            break;
+        };
+        let (Some(vsz), Some(va), Some(rsz), Some(rptr)) = (
+            read_u32(off + 8),
+            read_u32(off + 12),
+            read_u32(off + 16),
+            read_u32(off + 20),
+        ) else {
+            break;
+        };
+        sections.push((va, vsz, rptr, rsz));
+    }
+
+    let rva_to_off = |rva: u32| -> Option<usize> {
+        for &(va, vsz, rptr, rsz) in &sections {
+            let span = vsz.max(rsz);
+            if rva >= va && rva < va.saturating_add(span) {
+                let delta = rva - va;
+                if delta < rsz {
+                    return rptr.checked_add(delta).map(|v| v as usize);
+                }
+            }
+        }
+        None
+    };
+
+    let Some(exp_off) = rva_to_off(exp_rva) else {
+        return false;
+    };
+    let (Some(num_names), Some(names_rva)) = (
+        read_u32(exp_off.saturating_add(24)),
+        read_u32(exp_off.saturating_add(32)),
+    ) else {
+        return false;
+    };
+    let Some(names_off) = rva_to_off(names_rva) else {
+        return false;
+    };
+
+    for idx in 0..num_names.min(65_536) as usize {
+        let Some(entry_off) = names_off.checked_add(idx * 4) else {
+            break;
+        };
+        let Some(name_rva) = read_u32(entry_off) else {
+            break;
+        };
+        let Some(name_off) = rva_to_off(name_rva) else {
+            continue;
+        };
+        let Some(slice) = bytes.get(name_off..) else {
+            continue;
+        };
+        let limit = slice.len().min(256);
+        let Some(nul) = slice[..limit].iter().position(|&b| b == 0) else {
+            continue;
+        };
+        if let Ok(name) = std::str::from_utf8(&slice[..nul]) {
+            if expected.contains(&name) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Verifies that `path` is a valid PE DLL and exports EOS SDK entry points
+/// (`EOS_Initialize` or `EOS_Platform_Create`).
+pub fn is_valid_eos_dll(path: &Path) -> Result<(), String> {
+    validate_pe_dll_file(path)?;
+    let bytes = fs::read(path).map_err(|e| {
+        format!(
+            "Не удалось прочитать библиотеку EOS {}: {e}",
+            path.display()
+        )
+    })?;
+    if !pe_exports_any_symbol(&bytes, &["EOS_Initialize", "EOS_Platform_Create"]) {
+        return Err(
+            "Выбранная DLL не является библиотекой EOS SDK (отсутствует экспорт EOS_Initialize)"
+                .to_string(),
+        );
+    }
+    Ok(())
+}
+
 pub(crate) fn install_eos_from_extracted(
     extract_dir: &Path,
     eos_bridge_dir: &Path,
@@ -179,7 +326,7 @@ pub(crate) fn install_eos_from_extracted(
         .into_iter()
         .next()
         .ok_or_else(|| "В архиве не найден EOSSDK-Win64-Shipping.dll".to_string())?;
-    validate_pe_dll_file(&src64)?;
+    is_valid_eos_dll(&src64)?;
 
     fs::create_dir_all(eos_bridge_dir)
         .map_err(|e| format!("Не удалось создать папку EOS-моста: {e}"))?;
@@ -189,7 +336,7 @@ pub(crate) fn install_eos_from_extracted(
     installed_files.push("EOSSDK-Win64-Shipping.dll".to_string());
 
     if let Some(src32) = cands_32.into_iter().next() {
-        if validate_pe_dll_file(&src32).is_ok() {
+        if is_valid_eos_dll(&src32).is_ok() {
             fs::copy(&src32, eos_bridge_dir.join("EOSSDK-Win32-Shipping.dll"))
                 .map_err(|e| format!("Не удалось скопировать EOSSDK-Win32-Shipping.dll: {e}"))?;
             installed_files.push("EOSSDK-Win32-Shipping.dll".to_string());
@@ -212,7 +359,7 @@ pub fn import_eos_bridge_from_path(
     let lower = file_name.to_ascii_lowercase();
 
     if lower.ends_with(".dll") {
-        validate_pe_dll_file(source_path)?;
+        is_valid_eos_dll(source_path)?;
         fs::create_dir_all(eos_bridge_dir)
             .map_err(|e| format!("Не удалось создать папку EOS-моста: {e}"))?;
         let target_name = if lower.contains("win32") {
@@ -313,6 +460,46 @@ mod tests {
         let _ = fs::remove_dir_all(&temp_root);
     }
 
+    fn make_minimal_pe64_with_exports(exports: &[&str]) -> Vec<u8> {
+        let mut buf = vec![0u8; 40 * 1024];
+        buf[0] = b'M';
+        buf[1] = b'Z';
+        let e_lfanew = 0x80usize;
+        buf[0x3C..0x40].copy_from_slice(&(e_lfanew as u32).to_le_bytes());
+        buf[e_lfanew..e_lfanew + 4].copy_from_slice(b"PE\0\0");
+        // NumberOfSections = 1, SizeOfOptionalHeader = 0xF0 (PE32+)
+        buf[e_lfanew + 6..e_lfanew + 8].copy_from_slice(&1u16.to_le_bytes());
+        buf[e_lfanew + 20..e_lfanew + 22].copy_from_slice(&0xF0u16.to_le_bytes());
+        let opt = e_lfanew + 24;
+        buf[opt..opt + 2].copy_from_slice(&0x020Bu16.to_le_bytes()); // PE32+
+        let sec_rva = 0x1000u32;
+        let sec_raw = 0x400u32;
+        let sec_size = 0x1000u32;
+        buf[opt + 112..opt + 116].copy_from_slice(&sec_rva.to_le_bytes());
+        buf[opt + 116..opt + 120].copy_from_slice(&0x200u32.to_le_bytes());
+        let sec = opt + 0xF0;
+        buf[sec..sec + 6].copy_from_slice(b".rdata");
+        buf[sec + 8..sec + 12].copy_from_slice(&sec_size.to_le_bytes());
+        buf[sec + 12..sec + 16].copy_from_slice(&sec_rva.to_le_bytes());
+        buf[sec + 16..sec + 20].copy_from_slice(&sec_size.to_le_bytes());
+        buf[sec + 20..sec + 24].copy_from_slice(&sec_raw.to_le_bytes());
+
+        let exp = sec_raw as usize;
+        let num = exports.len() as u32;
+        let names_rva = sec_rva + 40;
+        buf[exp + 24..exp + 28].copy_from_slice(&num.to_le_bytes());
+        buf[exp + 32..exp + 36].copy_from_slice(&names_rva.to_le_bytes());
+        let mut cursor = exp + 40 + exports.len() * 4;
+        for (i, sym) in exports.iter().enumerate() {
+            let sym_rva = sec_rva + (cursor - exp) as u32;
+            buf[exp + 40 + i * 4..exp + 40 + (i + 1) * 4].copy_from_slice(&sym_rva.to_le_bytes());
+            buf[cursor..cursor + sym.len()].copy_from_slice(sym.as_bytes());
+            buf[cursor + sym.len()] = 0;
+            cursor += sym.len() + 1;
+        }
+        buf
+    }
+
     #[test]
     fn imports_eos_bridge_from_dll_file() {
         let temp_root =
@@ -323,10 +510,11 @@ mod tests {
         fs::create_dir_all(&temp_root).unwrap();
 
         let src_dll = temp_root.join("EOSSDK-Win64-Shipping.dll");
-        let mut fake = vec![0u8; 40 * 1024];
-        fake[0] = b'M';
-        fake[1] = b'Z';
-        fs::write(&src_dll, &fake).unwrap();
+        fs::write(
+            &src_dll,
+            make_minimal_pe64_with_exports(&["EOS_Initialize"]),
+        )
+        .unwrap();
 
         let res = import_eos_bridge_from_path(&data_root, &eos_dst, &src_dll).unwrap();
         assert_eq!(
@@ -334,6 +522,15 @@ mod tests {
             vec!["EOSSDK-Win64-Shipping.dll".to_string()]
         );
         assert!(eos_dst.join("EOSSDK-Win64-Shipping.dll").is_file());
+
+        // Reject unrelated PE64 DLLs (e.g. localmulti_bridge.dll accidentally renamed)
+        let bad_dll = temp_root.join("wrong.dll");
+        fs::write(
+            &bad_dll,
+            make_minimal_pe64_with_exports(&["DllMain", "localmulti_bridge_init"]),
+        )
+        .unwrap();
+        assert!(is_valid_eos_dll(&bad_dll).is_err());
 
         let _ = fs::remove_dir_all(&temp_root);
     }

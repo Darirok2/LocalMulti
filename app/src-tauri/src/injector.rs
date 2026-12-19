@@ -1,26 +1,32 @@
 use std::ffi::c_void;
 use std::mem::MaybeUninit;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use windows_sys::Win32::Foundation::{
-    CloseHandle, FreeLibrary, FALSE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0,
+    CloseHandle, FALSE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 use windows_sys::Win32::System::Diagnostics::Debug::WriteProcessMemory;
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, Module32FirstW, Module32NextW, Process32FirstW, Process32NextW,
     MODULEENTRY32W, PROCESSENTRY32W, TH32CS_SNAPMODULE, TH32CS_SNAPPROCESS,
 };
-use windows_sys::Win32::System::LibraryLoader::{
-    GetModuleHandleW, GetProcAddress, LoadLibraryExW, DONT_RESOLVE_DLL_REFERENCES,
-};
+use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows_sys::Win32::System::Memory::{
     VirtualAllocEx, VirtualFreeEx, MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE,
 };
 use windows_sys::Win32::System::Threading::{
-    CreateProcessW, CreateRemoteThread, GetExitCodeProcess, OpenProcess,
-    QueryFullProcessImageNameW, ResumeThread, TerminateProcess, WaitForSingleObject,
+    CreateEventW, CreateProcessW, GetExitCodeProcess, OpenProcess, QueryFullProcessImageNameW,
+    QueueUserAPC, ResumeThread, TerminateProcess, WaitForMultipleObjects, WaitForSingleObject,
     CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, PROCESS_INFORMATION,
     PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, STARTUPINFOW,
 };
+
+static INIT_EVENT_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn make_init_event_name() -> String {
+    let seq = INIT_EVENT_SEQ.fetch_add(1, Ordering::Relaxed);
+    format!(r"Local\LocalMultiInit_{}_{}", std::process::id(), seq)
+}
 
 /// Returns the PID of a currently running process whose full executable path matches `exe_path`
 /// (case-insensitive, normalized slashes). Avoids false positives for generic names like `Game.exe`.
@@ -201,9 +207,10 @@ fn validate_pe64_executable(exe_path: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// Launches `exe_path` suspended, injects `bridge_dll` via LoadLibraryW, synchronously invokes
-/// `localmulti_bridge_init` before main thread execution, and then resumes the game process.
-/// Never modifies any file inside `game_dir`.
+/// Launches `exe_path` suspended and injects `bridge_dll` via Early Bird `QueueUserAPC`
+/// onto the game's real main thread (`pi.hThread`), ensuring OS loader initialization and
+/// allocators such as Unity 6's `mimalloc` record the main thread's TEB as `thread_main_id`.
+/// Never creates a remote thread and never modifies any file inside `game_dir`.
 pub fn launch_game_with_bridge(
     exe_path: &Path,
     game_dir: &Path,
@@ -222,15 +229,40 @@ pub fn launch_game_with_bridge(
     }
     validate_pe64_executable(exe_path)?;
 
+    let init_event_name = make_init_event_name();
+    let init_event_w = to_utf16_nul(&init_event_name);
+
+    let mut merged_env = extra_env.to_vec();
+    merged_env.push(("LOCALMULTI_APC_INIT".to_string(), "1".to_string()));
+    merged_env.push(("LOCALMULTI_INIT_EVENT".to_string(), init_event_name));
+
     let exe_w = to_utf16_nul(&exe_path.to_string_lossy());
     let mut cmdline_w = format_quoted_command_line(exe_path, extra_args);
     let dir_w = to_utf16_nul(&game_dir.to_string_lossy());
-    let env_block = build_unicode_env_block(extra_env);
+    let env_block = build_unicode_env_block(&merged_env);
     let dll_w = to_utf16_nul(&bridge_dll.to_string_lossy());
     let dll_byte_len = dll_w.len() * std::mem::size_of::<u16>();
 
-    // SAFETY: Win32 suspended child process creation + two-step bridge DLL injection & init.
+    // SAFETY: Win32 suspended child process creation + Early Bird APC bridge injection.
     unsafe {
+        let init_event = CreateEventW(std::ptr::null(), 1, FALSE, init_event_w.as_ptr());
+        if init_event == 0 || init_event == INVALID_HANDLE_VALUE {
+            return Err(
+                "Не удалось создать событие синхронизации моста (CreateEventW)".to_string(),
+            );
+        }
+        struct EventGuard(windows_sys::Win32::Foundation::HANDLE);
+        impl Drop for EventGuard {
+            fn drop(&mut self) {
+                if self.0 != 0 && self.0 != INVALID_HANDLE_VALUE {
+                    unsafe {
+                        let _ = CloseHandle(self.0);
+                    }
+                }
+            }
+        }
+        let _event_guard = EventGuard(init_event);
+
         let mut si = MaybeUninit::<STARTUPINFOW>::zeroed().assume_init();
         si.cb = std::mem::size_of::<STARTUPINFOW>() as u32;
         let mut pi = MaybeUninit::<PROCESS_INFORMATION>::zeroed().assume_init();
@@ -252,39 +284,71 @@ pub fn launch_game_with_bridge(
             return Err("Не удалось создать процесс игры (CreateProcessW)".to_string());
         }
 
-        if let Err(err) = inject_dll_into_suspended_process(pi.hProcess, &dll_w, dll_byte_len) {
-            let _ = TerminateProcess(pi.hProcess, 1);
-            let _ = CloseHandle(pi.hThread);
-            let _ = CloseHandle(pi.hProcess);
-            return Err(err);
-        }
-
-        if let Err(err) = invoke_bridge_init_synchronously(pi.hProcess, pi.dwProcessId, &dll_w) {
-            let _ = TerminateProcess(pi.hProcess, 1);
-            let _ = CloseHandle(pi.hThread);
-            let _ = CloseHandle(pi.hProcess);
-            return Err(err);
-        }
+        let remote_mem =
+            match queue_early_bird_apc_load(pi.hProcess, pi.hThread, &dll_w, dll_byte_len) {
+                Ok(mem) => mem,
+                Err(err) => {
+                    let _ = TerminateProcess(pi.hProcess, 1);
+                    let _ = CloseHandle(pi.hThread);
+                    let _ = CloseHandle(pi.hProcess);
+                    return Err(err);
+                }
+            };
 
         if ResumeThread(pi.hThread) == u32::MAX {
+            let _ = VirtualFreeEx(pi.hProcess, remote_mem, 0, MEM_RELEASE);
             let _ = TerminateProcess(pi.hProcess, 1);
             let _ = CloseHandle(pi.hThread);
             let _ = CloseHandle(pi.hProcess);
             return Err("Не удалось возобновить главный поток игры (ResumeThread)".to_string());
         }
 
+        let wait_handles = [init_event, pi.hProcess];
+        let wait_res = WaitForMultipleObjects(2, wait_handles.as_ptr(), FALSE, 15_000);
         let pid = pi.dwProcessId;
+
+        if wait_res == WAIT_OBJECT_0 {
+            let _ = VirtualFreeEx(pi.hProcess, remote_mem, 0, MEM_RELEASE);
+            let _ = CloseHandle(pi.hThread);
+            let _ = CloseHandle(pi.hProcess);
+            return Ok(pid);
+        }
+
+        if wait_res == WAIT_OBJECT_0 + 1 {
+            let _ = CloseHandle(pi.hThread);
+            let _ = CloseHandle(pi.hProcess);
+            return Err(
+                "Процесс игры завершился до завершения инициализации localmulti_bridge.dll"
+                    .to_string(),
+            );
+        }
+
+        if wait_res == WAIT_TIMEOUT {
+            // Do not free remote_mem while the target process may still read it in LoadLibraryW.
+            if find_remote_module_base(pid, "localmulti_bridge.dll").is_ok() {
+                let _ = CloseHandle(pi.hThread);
+                let _ = CloseHandle(pi.hProcess);
+                return Ok(pid);
+            }
+            let _ = TerminateProcess(pi.hProcess, 1);
+            let _ = CloseHandle(pi.hThread);
+            let _ = CloseHandle(pi.hProcess);
+            return Err("Таймаут инициализации localmulti_bridge.dll через APC".to_string());
+        }
+
+        let _ = TerminateProcess(pi.hProcess, 1);
         let _ = CloseHandle(pi.hThread);
         let _ = CloseHandle(pi.hProcess);
-        Ok(pid)
+        Err("Ошибка ожидания инициализации localmulti_bridge.dll".to_string())
     }
 }
 
-unsafe fn inject_dll_into_suspended_process(
+unsafe fn queue_early_bird_apc_load(
     process_handle: windows_sys::Win32::Foundation::HANDLE,
+    main_thread_handle: windows_sys::Win32::Foundation::HANDLE,
     dll_w: &[u16],
     dll_byte_len: usize,
-) -> Result<(), String> {
+) -> Result<*mut c_void, String> {
     let remote_mem = VirtualAllocEx(
         process_handle,
         std::ptr::null(),
@@ -311,55 +375,37 @@ unsafe fn inject_dll_into_suspended_process(
 
     let k32_w = to_utf16_nul("kernel32.dll");
     let k32 = GetModuleHandleW(k32_w.as_ptr());
-    let load_lib_addr = GetProcAddress(k32, c"LoadLibraryW".as_ptr() as *const u8);
-    let Some(load_lib_fn) = load_lib_addr else {
+    let Some(load_lib_addr) = GetProcAddress(k32, c"LoadLibraryW".as_ptr() as *const u8) else {
         let _ = VirtualFreeEx(process_handle, remote_mem, 0, MEM_RELEASE);
         return Err("Не найден LoadLibraryW в kernel32.dll".to_string());
     };
 
-    let start_routine: unsafe extern "system" fn(*mut c_void) -> u32 =
-        std::mem::transmute(load_lib_fn);
-
-    let thread_handle = CreateRemoteThread(
-        process_handle,
-        std::ptr::null(),
-        0,
-        Some(start_routine),
-        remote_mem,
-        0,
-        std::ptr::null_mut(),
-    );
-    if thread_handle == 0 {
+    let ntdll_w = to_utf16_nul("ntdll.dll");
+    let ntdll = GetModuleHandleW(ntdll_w.as_ptr());
+    let Some(test_alert_addr) = GetProcAddress(ntdll, c"NtTestAlert".as_ptr() as *const u8) else {
         let _ = VirtualFreeEx(process_handle, remote_mem, 0, MEM_RELEASE);
-        return Err("Не удалось запустить поток загрузки моста (CreateRemoteThread)".to_string());
-    }
+        return Err("Не найден NtTestAlert в ntdll.dll".to_string());
+    };
 
-    let wait = WaitForSingleObject(thread_handle, 5000);
-    let _ = CloseHandle(thread_handle);
-    // Only release the path buffer once LoadLibraryW has returned; freeing it while the
-    // remote thread may still read it is a use-after-free inside the target process.
-    if wait == WAIT_OBJECT_0 {
+    let load_lib_apc: unsafe extern "system" fn(usize) = std::mem::transmute(load_lib_addr);
+    let test_alert_apc: unsafe extern "system" fn(usize) = std::mem::transmute(test_alert_addr);
+
+    if QueueUserAPC(Some(load_lib_apc), main_thread_handle, remote_mem as usize) == 0 {
         let _ = VirtualFreeEx(process_handle, remote_mem, 0, MEM_RELEASE);
+        return Err(
+            "Не удалось поставить загрузку моста в очередь главного потока (QueueUserAPC)"
+                .to_string(),
+        );
+    }
+    if QueueUserAPC(Some(test_alert_apc), main_thread_handle, 0) == 0 {
+        let _ = VirtualFreeEx(process_handle, remote_mem, 0, MEM_RELEASE);
+        return Err(
+            "Не удалось поставить инициализацию моста в очередь главного потока (QueueUserAPC)"
+                .to_string(),
+        );
     }
 
-    if wait != WAIT_OBJECT_0 {
-        return Err("Таймаут загрузки localmulti_bridge.dll в процесс игры".to_string());
-    }
-
-    Ok(())
-}
-
-unsafe fn resolve_bridge_init_rva(dll_w: &[u16]) -> Result<usize, String> {
-    let local_mod = LoadLibraryExW(dll_w.as_ptr(), 0, DONT_RESOLVE_DLL_REFERENCES);
-    if local_mod == 0 {
-        return Err("Не удалось прочитать таблицу экспортов localmulti_bridge.dll".to_string());
-    }
-    let proc = GetProcAddress(local_mod, c"localmulti_bridge_init".as_ptr() as *const u8);
-    let rva = proc.map(|addr| (addr as usize).saturating_sub(local_mod as usize));
-    let _ = FreeLibrary(local_mod);
-    rva.filter(|&offset| offset > 0).ok_or_else(|| {
-        "В localmulti_bridge.dll отсутствует экспорт localmulti_bridge_init".to_string()
-    })
+    Ok(remote_mem)
 }
 
 unsafe fn find_remote_module_base(pid: u32, module_name: &str) -> Result<usize, String> {
@@ -395,39 +441,6 @@ unsafe fn find_remote_module_base(pid: u32, module_name: &str) -> Result<usize, 
     Err(format!(
         "Модуль {module_name} не найден в адресном пространстве процесса игры"
     ))
-}
-
-unsafe fn invoke_bridge_init_synchronously(
-    process_handle: windows_sys::Win32::Foundation::HANDLE,
-    pid: u32,
-    dll_w: &[u16],
-) -> Result<(), String> {
-    let init_rva = resolve_bridge_init_rva(dll_w)?;
-    let remote_base = find_remote_module_base(pid, "localmulti_bridge.dll")?;
-    let remote_init_addr = remote_base + init_rva;
-
-    let start_routine: unsafe extern "system" fn(*mut c_void) -> u32 =
-        std::mem::transmute(remote_init_addr);
-    let thread_handle = CreateRemoteThread(
-        process_handle,
-        std::ptr::null(),
-        0,
-        Some(start_routine),
-        std::ptr::null_mut(),
-        0,
-        std::ptr::null_mut(),
-    );
-    if thread_handle == 0 {
-        return Err("Не удалось запустить localmulti_bridge_init в процессе игры".to_string());
-    }
-
-    let wait = WaitForSingleObject(thread_handle, 5000);
-    let _ = CloseHandle(thread_handle);
-    if wait != WAIT_OBJECT_0 {
-        return Err("Таймаут инициализации localmulti_bridge_init".to_string());
-    }
-
-    Ok(())
 }
 
 #[cfg(test)]
@@ -529,5 +542,14 @@ mod tests {
         assert!(validate_pe64_executable(&pe64).is_ok());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn generates_unique_local_init_event_names() {
+        let a = make_init_event_name();
+        let b = make_init_event_name();
+        assert!(a.starts_with(r"Local\LocalMultiInit_"));
+        assert!(b.starts_with(r"Local\LocalMultiInit_"));
+        assert_ne!(a, b);
     }
 }

@@ -242,13 +242,56 @@ where
 }
 
 pub fn silent_install(dest_dir: &Path) -> Result<InstallResult, String> {
+    silent_install_with_options(dest_dir, false)
+}
+
+pub fn silent_install_with_options(
+    dest_dir: &Path,
+    relaunch: bool,
+) -> Result<InstallResult, String> {
     let opts = InstallOptions {
         install_dir: dest_dir.to_string_lossy().to_string(),
         create_desktop_shortcut: false,
         create_start_menu_shortcut: false,
         register_uninstaller: false,
     };
-    perform_install(&opts, |_| {})
+    let result = perform_install(&opts, |_| {});
+    match result {
+        Ok(res) => {
+            #[cfg(windows)]
+            {
+                use winreg::enums::{HKEY_CURRENT_USER, KEY_READ, KEY_WRITE};
+                use winreg::RegKey;
+                let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+                if let Ok(key) =
+                    hkcu.open_subkey_with_flags(UNINSTALL_REG_SUBKEY, KEY_READ | KEY_WRITE)
+                {
+                    if let Ok(loc) = key.get_value::<String, _>("InstallLocation") {
+                        if same_windows_path(Path::new(&loc), Path::new(&res.install_dir)) {
+                            let _ = key.set_value("DisplayVersion", &env!("CARGO_PKG_VERSION"));
+                        }
+                    }
+                }
+            }
+            if relaunch {
+                let _ = Command::new(&res.executable_path)
+                    .current_dir(&res.install_dir)
+                    .spawn();
+            }
+            Ok(res)
+        }
+        Err(err) => {
+            #[cfg(windows)]
+            if relaunch {
+                show_message_box(
+                    "Обновление LocalMulti",
+                    &format!("Не удалось завершить обновление: {err}"),
+                    MB_OK | MB_ICONERROR,
+                );
+            }
+            Err(err)
+        }
+    }
 }
 
 pub fn perform_uninstall() -> Result<(), String> {
