@@ -443,12 +443,26 @@ impl PortholeManager {
     }
 
     fn find_porthole_exe_with_custom(custom: Option<&Path>) -> Option<PathBuf> {
+        // 1. Standalone Porthole installed by LocalMulti (no Steam dependency)
+        if let Ok(local_app) = std::env::var("LOCALAPPDATA") {
+            let standalone = Path::new(&local_app)
+                .join("LocalMulti")
+                .join("tunnels")
+                .join("porthole")
+                .join("porthole.exe");
+            if standalone.is_file() {
+                return Some(standalone);
+            }
+        }
+
+        // 2. Manually selected path in settings
         if let Some(custom) = custom {
             if custom.is_file() {
                 return Some(custom.to_path_buf());
             }
         }
 
+        // 3. PATH
         if let Ok(path_var) = std::env::var("PATH") {
             for dir in std::env::split_paths(&path_var) {
                 let candidate = dir.join("porthole.exe");
@@ -458,17 +472,7 @@ impl PortholeManager {
             }
         }
 
-        for lib_root in discover_steam_library_roots() {
-            let steam_porthole = lib_root
-                .join("steamapps")
-                .join("common")
-                .join("porthole")
-                .join("porthole.exe");
-            if steam_porthole.is_file() {
-                return Some(steam_porthole);
-            }
-        }
-
+        // 4. Standalone Porthole common install folders
         if let Ok(local_app) = std::env::var("LOCALAPPDATA") {
             let c1 = Path::new(&local_app)
                 .join("Programs")
@@ -480,6 +484,18 @@ impl PortholeManager {
             let c2 = Path::new(&local_app).join("Porthole").join("porthole.exe");
             if c2.is_file() {
                 return Some(c2);
+            }
+        }
+
+        // 5. Legacy Steam library fallback
+        for lib_root in discover_steam_library_roots() {
+            let steam_porthole = lib_root
+                .join("steamapps")
+                .join("common")
+                .join("porthole")
+                .join("porthole.exe");
+            if steam_porthole.is_file() {
+                return Some(steam_porthole);
             }
         }
 
@@ -824,14 +840,113 @@ fn spawn_pipe_collector(
 
 pub fn format_porthole_error(default_prefix: &str, lines: &[String]) -> String {
     let joined = lines.join(" | ");
-    if joined.contains("We're not logged into Steam") || joined.contains("Cert failure") {
-        return "Porthole: Steam не в сети (ошибка сертификата 5005 — клиент Steam в автономном режиме или нет связи с серверами Steam). Переведите Steam в статус «В сети» и повторите попытку.".to_string();
+    let lower = joined.to_ascii_lowercase();
+    if lower.contains("we're not logged into steam")
+        || lower.contains("cert failure")
+        || lower.contains("invalid cert")
+        || lower.contains("steam datagram")
+        || lower.contains("sdr")
+    {
+        return "Porthole: Steam SDR недоступен (Valve отключила SDR для Porthole 15.12.2026). Переключитесь на встроенный P2P-туннель (iroh) или установите standalone SeStudio/porthole с поддержкой STUN/TURN.".to_string();
     }
-    if joined.contains("Steam is not running") || joined.contains("SteamAPI_Init") {
-        return "Porthole: клиент Steam не запущен. Откройте Steam (онлайн) и повторите попытку."
+    if lower.contains("steam is not running") || lower.contains("steamapi_init") {
+        return "Porthole: старая Steam-версия требует запущенный Steam (и его SDR отключён 15.12.2026). Рекомендуем встроенный P2P-туннель (iroh) или standalone Porthole из Настроек."
             .to_string();
     }
     format!("{default_prefix} ({joined})")
+}
+
+/// Downloads and installs the latest Windows standalone release of `SeStudio/porthole`
+/// into `<data_root>/tunnels/porthole/porthole.exe` (no Steam dependency).
+pub fn install_standalone_porthole<F: FnMut(String)>(
+    data_root: &Path,
+    mut on_progress: F,
+) -> Result<PathBuf, String> {
+    use crate::http_client;
+    use crate::steam_bridge;
+
+    on_progress("Поиск последнего релиза SeStudio/porthole на GitHub…".to_string());
+    let release = steam_bridge::fetch_github_release_via_web("SeStudio/porthole")?;
+    let asset = release
+        .assets
+        .iter()
+        .find(|a| {
+            let l = a.name.to_ascii_lowercase();
+            (l.contains("win") || l.contains("windows"))
+                && (l.ends_with(".zip") || l.ends_with(".exe"))
+                && l.contains("porthole")
+        })
+        .or_else(|| {
+            release.assets.iter().find(|a| {
+                let l = a.name.to_ascii_lowercase();
+                l.ends_with(".zip") || l.ends_with(".exe")
+            })
+        })
+        .ok_or_else(|| {
+            "В последнем релизе SeStudio/porthole не найден Windows-архив или .exe".to_string()
+        })?;
+
+    let install_dir = data_root.join("tunnels").join("porthole");
+    fs::create_dir_all(&install_dir)
+        .map_err(|e| format!("Не удалось создать папку для standalone Porthole: {e}"))?;
+    let tmp_dir = data_root
+        .join("tmp")
+        .join(format!("porthole_dl_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp_dir);
+    fs::create_dir_all(&tmp_dir)
+        .map_err(|e| format!("Не удалось создать временную папку загрузки Porthole: {e}"))?;
+    let _guard = steam_bridge::TempDirGuard {
+        path: tmp_dir.clone(),
+    };
+
+    let dst_tmp = tmp_dir.join(&asset.name);
+    on_progress(format!("Загрузка {}…", asset.name));
+    http_client::https_download_to_file_with_progress(
+        &asset.download_url,
+        &dst_tmp,
+        64 * 1024 * 1024,
+        |_, _| {},
+    )?;
+
+    let target_exe = install_dir.join("porthole.exe");
+    let lower_name = asset.name.to_ascii_lowercase();
+    if lower_name.ends_with(".exe") {
+        fs::copy(&dst_tmp, &target_exe)
+            .map_err(|e| format!("Не удалось сохранить porthole.exe: {e}"))?;
+    } else {
+        on_progress("Распаковка standalone Porthole…".to_string());
+        let extract_dir = tmp_dir.join("extracted");
+        steam_bridge::extract_archive_to_dir(&dst_tmp, &asset.name, &extract_dir)?;
+        let found = find_file_recursive(&extract_dir, "porthole.exe", 5)
+            .ok_or_else(|| "В архиве SeStudio/porthole не найден porthole.exe".to_string())?;
+        fs::copy(&found, &target_exe)
+            .map_err(|e| format!("Не удалось скопировать porthole.exe: {e}"))?;
+    }
+    on_progress("Standalone Porthole установлен".to_string());
+    Ok(target_exe)
+}
+
+fn find_file_recursive(dir: &Path, target_name: &str, max_depth: usize) -> Option<PathBuf> {
+    if max_depth == 0 {
+        return None;
+    }
+    let entries = fs::read_dir(dir).ok()?;
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if p.is_file()
+            && p.file_name()
+                .and_then(|s| s.to_str())
+                .is_some_and(|n| n.eq_ignore_ascii_case(target_name))
+        {
+            return Some(p);
+        }
+        if p.is_dir() {
+            if let Some(found) = find_file_recursive(&p, target_name, max_depth - 1) {
+                return Some(found);
+            }
+        }
+    }
+    None
 }
 
 fn wait_for_share_code(
@@ -1259,7 +1374,7 @@ mod tests {
             "Err",
             &["(5005) Cert failure: We're not logged into Steam".to_string()]
         )
-        .contains("Steam не в сети"));
+        .contains("Steam SDR недоступен"));
         assert_eq!(
             build_expose_backends("0.0.0.0", 27150, None, None, false),
             "udp/127.0.0.1:27150"

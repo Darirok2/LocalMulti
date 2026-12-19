@@ -70,7 +70,7 @@
         </label>
 
         <div id="quickInviteBar" class="quick-join-pill simple-only">
-          <input id="quickInviteInput" class="quick-join-input mono" type="text" placeholder="Код приглашения LM-…" />
+          <input id="quickInviteInput" class="quick-join-input mono" type="text" placeholder="Код LM-… или ссылка" />
           <button id="quickInviteJoinBtn" class="btn btn-primary btn-sm" type="button">Войти</button>
         </div>
 
@@ -112,6 +112,14 @@
 
     <div id="errorBanner" class="alert alert-error global-alert hidden"></div>
     <div id="infoBanner" class="alert alert-ok global-alert hidden"></div>
+
+    <div id="clipboardInviteBanner" class="alert alert-ok global-alert hidden">
+      <span id="clipboardInviteText">В буфере найден код приглашения LM-…</span>
+      <div class="btn-row">
+        <button id="clipboardInviteJoinBtn" class="btn btn-primary btn-sm" type="button">Присоединиться</button>
+        <button id="clipboardInviteDismissBtn" class="btn btn-secondary btn-sm" type="button">Скрыть</button>
+      </div>
+    </div>
 
     <div id="crashGuardBanner" class="crash-guard-banner global-alert hidden">
       <div class="crash-guard-head">
@@ -277,7 +285,7 @@
                   <h3>Войти к другу</h3>
                   <p class="muted sg-help-text">Вставьте код <span class="mono">LM-…</span> или код Porthole.</p>
                   <div class="direct-join-row">
-                    <input id="sgJoinCodeInput" type="text" class="mono" placeholder="Код приглашения LM-…" />
+                    <input id="sgJoinCodeInput" type="text" class="mono" placeholder="Код LM-… или ссылка" />
                     <button id="sgJoinCodeBtn" class="btn btn-secondary" type="button">Войти</button>
                   </div>
                   <div class="sg-lan-header">
@@ -324,14 +332,15 @@
                   <div id="sgInviteCodeText" class="invite-code-big mono">LM-…</div>
                 </div>
                 <div class="invite-btns-b">
-                  <button id="sgCopyInviteBtn" class="btn btn-primary" type="button">Копировать приглашение</button>
+                  <button id="sgCopyLinkBtn" class="btn btn-primary" type="button" title="Скопировать кликабельную https:// ссылку для Discord и Telegram">Копировать ссылку</button>
+                  <button id="sgCopyInviteBtn" class="btn btn-secondary" type="button" title="Скопировать только код LM-…">Код</button>
                   <button id="sgShareSaveBtn" class="btn btn-secondary" type="button" title="Сохранить копию мира и открыть папку для отправки другу">Передать мир</button>
                   <button id="sgLeaveCloseBtn" class="btn btn-danger-outline" type="button">Закрыть</button>
                 </div>
               </div>
 
               <div id="sgActiveHint" class="muted sg-help-text">
-                Друг вставляет этот код на главном экране — LocalMulti сам выберет игру, туннель и докачает моды.
+                Ссылка кликабельна в Discord/Telegram и сразу подключает друга к комнате. Кнопка «Код» копирует чистый LM-….
               </div>
             </div>
 
@@ -356,7 +365,7 @@
                 <button id="sgReconnectBtn" class="btn btn-sm" type="button" disabled>Переподключиться</button>
               </div>
               <div class="reconnect-right">
-                <input id="sgQuickJoinCodeInput" type="text" class="mono" placeholder="Другой код LM-…" />
+                <input id="sgQuickJoinCodeInput" type="text" class="mono" placeholder="Код или ссылка…" />
                 <button id="sgQuickJoinCodeBtn" class="btn btn-primary btn-sm" type="button">Войти</button>
               </div>
             </div>
@@ -901,7 +910,7 @@
               <div class="card-header-row">
                 <div>
                   <h3>Обновления LocalMulti</h3>
-                  <span id="settingsUpdateStatusText" class="muted">Текущая версия: v0.5.4</span>
+                  <span id="settingsUpdateStatusText" class="muted">Текущая версия: v0.6.0</span>
                 </div>
                 <div class="btn-row">
                   <button id="checkUpdatesNowBtn" class="btn btn-secondary btn-sm" type="button">Проверить сейчас</button>
@@ -937,10 +946,12 @@
                 <div class="kv-row"><span class="muted">EOS LAN-мост (Nemirtingas)</span><span id="setNetEos" class="mono">—</span></div>
                 <div class="kv-row"><span class="muted">Локальный Photon-сервер</span><span id="setNetPhoton" class="mono">—</span></div>
                 <div class="kv-row"><span class="muted">Zero-Overwrite BepInEx</span><span id="setNetBepInEx" class="mono">—</span></div>
-                <div class="kv-row"><span class="muted">Porthole CLI</span><span id="setNetPorthole" class="mono">—</span></div>
+                <div class="kv-row"><span class="muted">Встроенный P2P (iroh)</span><span id="setNetIroh" class="mono">Готов</span></div>
+                <div class="kv-row"><span class="muted">Porthole CLI (standalone)</span><span id="setNetPorthole" class="mono">—</span></div>
               </div>
               <div class="btn-row">
                 <button id="setRunNetDiagBtn" class="btn btn-secondary btn-sm" type="button">Проверить связь</button>
+                <button id="setInstallPortholeBtn" class="btn btn-secondary btn-sm" type="button">Скачать Porthole (GitHub)</button>
                 <button id="setImportEosBridgeBtn" class="btn btn-secondary btn-sm" type="button">Импорт EOS (.7z / .dll)</button>
                 <button id="setOpenBridgesFolderBtn" class="btn btn-secondary btn-sm" type="button">Открыть папку мостов</button>
                 <button id="setOpenProModeBtn" class="btn btn-primary btn-sm" type="button">Переключиться в Pro-режим</button>
@@ -966,6 +977,17 @@
                 <button id="fwOpenSettingsBtn" class="btn btn-secondary btn-sm" type="button">Открыть Брандмауэр</button>
               </div>
               <div id="fwStatusText" class="mode-desc av-status hidden"></div>
+            </div>
+
+            <div class="card av-card">
+              <div>
+                <h3>Свои релеи P2P (iroh, необязательно)</h3>
+                <span class="muted">По умолчанию используются встроенные публичные релеи iroh. При желании укажите свои HTTPS-релеи через запятую (по одному URL на строку или через запятую).</span>
+              </div>
+              <input id="tunnelRelayUrlsInput" type="text" class="mono" placeholder="https://relay.example.org, https://backup-relay.example.org" />
+              <div class="btn-row">
+                <button id="saveTunnelRelaysBtn" class="btn btn-primary btn-sm" type="button">Сохранить релеи</button>
+              </div>
             </div>
           </section>
         </div>

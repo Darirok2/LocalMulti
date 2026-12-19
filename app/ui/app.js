@@ -3,6 +3,7 @@
 
   const { invoke } = window.__TAURI__.core;
   const { listen } = window.__TAURI__.event;
+  const WEB_JOIN_BASE_URL = "https://darirok2.github.io/LocalMulti/join/#";
 
   const PRESET_PALETTES = {
     "1A_electric_cobalt": {
@@ -47,8 +48,9 @@
     lastSession: null,
     modProfiles: {},
     customSaveDirs: {},
-    hostTransport: "porthole",
+    hostTransport: "iroh",
     hostAdapterIp: "",
+    tunnelRelayUrls: [],
   };
   let draftSettings = null;
   let updateResult = {
@@ -205,6 +207,7 @@
     sgActiveSubInfo: document.getElementById("sgActiveSubInfo"),
     sgActiveRoleBadge: document.getElementById("sgActiveRoleBadge"),
     sgInviteCodeText: document.getElementById("sgInviteCodeText"),
+    sgCopyLinkBtn: document.getElementById("sgCopyLinkBtn"),
     sgCopyInviteBtn: document.getElementById("sgCopyInviteBtn"),
     sgShareSaveBtn: document.getElementById("sgShareSaveBtn"),
     sgLeaveCloseBtn: document.getElementById("sgLeaveCloseBtn"),
@@ -406,7 +409,15 @@
     setNetPhoton: document.getElementById("setNetPhoton"),
     setImportEosBridgeBtn: document.getElementById("setImportEosBridgeBtn"),
     setNetBepInEx: document.getElementById("setNetBepInEx"),
+    setNetIroh: document.getElementById("setNetIroh"),
     setNetPorthole: document.getElementById("setNetPorthole"),
+    setInstallPortholeBtn: document.getElementById("setInstallPortholeBtn"),
+    tunnelRelayUrlsInput: document.getElementById("tunnelRelayUrlsInput"),
+    saveTunnelRelaysBtn: document.getElementById("saveTunnelRelaysBtn"),
+    clipboardInviteBanner: document.getElementById("clipboardInviteBanner"),
+    clipboardInviteText: document.getElementById("clipboardInviteText"),
+    clipboardInviteJoinBtn: document.getElementById("clipboardInviteJoinBtn"),
+    clipboardInviteDismissBtn: document.getElementById("clipboardInviteDismissBtn"),
     setOpenBridgesFolderBtn: document.getElementById("setOpenBridgesFolderBtn"),
     setOpenProModeBtn: document.getElementById("setOpenProModeBtn"),
     setRunNetDiagBtn: document.getElementById("setRunNetDiagBtn"),
@@ -763,8 +774,36 @@
     el.daemonStatusText.textContent = text;
   }
 
+  let tunnelStatus = null;
+  let detectedClipboardInvite = "";
+  let dismissedClipboardInvite = "";
+
+  function formatTunnelKind(st) {
+    if (!st || !st.activeMode) return "Готов";
+    const kind = st.connectionKind === "direct_p2p" ? "P2P" : st.connectionKind === "relay" ? "Relay" : "Туннель";
+    const rtt = Number.isFinite(st.rttMs) ? ` · ${st.rttMs} мс` : "";
+    return `${kind}${rtt}`;
+  }
+
   function renderPortholeTunnelBar() {
     if (!el.portholeTunnelBar) return;
+    if (tunnelStatus?.activeMode && tunnelStatus.provider === "iroh") {
+      el.portholeTunnelBar.classList.remove("hidden");
+      const kindLabel = formatTunnelKind(tunnelStatus);
+      const role = tunnelStatus.activeMode === "expose" ? "хост" : "подключение";
+      el.ptBarStatusText.textContent = `P2P-туннель iroh (${role} · ${kindLabel})`;
+      if (tunnelStatus.activeMode === "expose" && tunnelStatus.shareToken) {
+        el.ptBarCodeChip.textContent = tunnelStatus.shareToken.slice(0, 22) + "…";
+        el.ptBarCodeChip.classList.remove("hidden");
+        el.ptBarCopyBtn.classList.remove("hidden");
+      } else {
+        const ep = tunnelStatus.endpoints?.session || "";
+        el.ptBarCodeChip.textContent = ep;
+        el.ptBarCodeChip.classList.toggle("hidden", !ep);
+        el.ptBarCopyBtn.classList.add("hidden");
+      }
+      return;
+    }
     const mode = portholeStatus?.activeMode;
     if (!mode) {
       el.portholeTunnelBar.classList.add("hidden");
@@ -1059,8 +1098,12 @@
 
   // --- Connection method (Porthole / Radmin / LAN) ---
 
+  function wantsIrohTransport() {
+    return String(uiSettings.hostTransport || "iroh") === "iroh";
+  }
+
   function wantsPortholeTransport() {
-    return String(uiSettings.hostTransport || "porthole") === "porthole";
+    return String(uiSettings.hostTransport || "iroh") === "porthole";
   }
 
   function isNoiseAdapter(adapter) {
@@ -1164,12 +1207,25 @@
   function buildTransportOptions() {
     const ph = portholeBadgeInfo();
     const directAdapter = pickDirectInviteAdapter();
+    const irohBadge =
+      tunnelStatus?.provider === "iroh" && tunnelStatus.activeMode
+        ? formatTunnelKind(tunnelStatus)
+        : "Готов";
     return [
+      {
+        id: "iroh",
+        kind: "iroh",
+        title: "Встроенный P2P (iroh)",
+        subtitle: "Из коробки · QUIC P2P + релей, без сторонних программ",
+        badgeText: irohBadge,
+        badgeClass: "transport-badge-ok",
+        disabled: false,
+      },
       {
         id: "porthole",
         kind: "porthole",
-        title: "Porthole",
-        subtitle: "Через интернет · без VPN и настройки роутера",
+        title: "Porthole (standalone)",
+        subtitle: "Внешний CLI SeStudio/porthole · STUN/TURN",
         badgeText: ph.text,
         badgeClass: ph.cls,
         disabled: false,
@@ -1187,18 +1243,22 @@
   }
 
   function selectedTransportId() {
+    if (wantsIrohTransport()) return "iroh";
     return wantsPortholeTransport() ? "porthole" : "direct";
   }
 
   function transportHintText(opt) {
     if (!opt) return "";
+    if (opt.kind === "iroh") {
+      return "Встроенный зашифрованный QUIC-туннель с авто-переключением порта игры и реконнектом.";
+    }
     if (opt.kind === "porthole") {
       if (!portholeStatus?.available) {
-        return "Porthole CLI не найден. Установите его или выберите прямое подключение.";
+        return "Porthole CLI не найден. Скачайте standalone-версию в Настройках или выберите P2P (iroh).";
       }
       return "При создании комнаты туннель откроется сам; в код LM-… попадёт portholeCode.";
     }
-    return "Локальная сеть, Radmin, ZeroTier и похожие клиенты. Porthole не нужен.";
+    return "Локальная сеть, Radmin, ZeroTier и похожие клиенты. Туннель не нужен.";
   }
 
   function renderTransportListInto(container, hintEl) {
@@ -1254,8 +1314,8 @@
   }
 
   async function setHostTransport(kind) {
-    const nextKind = kind === "direct" ? "direct" : "porthole";
-    const prevKind = String(uiSettings.hostTransport || "porthole");
+    const nextKind = kind === "direct" ? "direct" : kind === "porthole" ? "porthole" : "iroh";
+    const prevKind = String(uiSettings.hostTransport || "iroh");
     const nextIp = "";
     const prevIp = String(uiSettings.hostAdapterIp || "");
     if (prevKind === nextKind && prevIp === nextIp) {
@@ -1278,22 +1338,68 @@
     renderTransportSelectors();
     const game = getSelectedGame();
     if (game && state?.session && (state.session.status === "hosting" || state.session.status === "joined")) {
+      if (state.session.status === "hosting") {
+        const sessionPort = state.session.sessionPort || clampPort(el.sessionPortInput?.value, 47821);
+        const gamePort = clampPort(el.gamePortInput?.value, 47584);
+        if (nextKind === "direct") {
+          try {
+            tunnelStatus = await invoke("tunnel_stop");
+            portholeStatus = await invoke("get_porthole_status");
+          } catch {}
+        } else if (
+          nextKind === "iroh" &&
+          !(tunnelStatus?.provider === "iroh" && tunnelStatus.activeMode === "expose")
+        ) {
+          try {
+            await ensurePortholeExposedForHost(sessionPort, gamePort);
+          } catch (err) {
+            showError("Не удалось открыть P2P-туннель iroh: " + err);
+          }
+        } else if (nextKind === "porthole" && portholeStatus?.activeMode !== "expose") {
+          try {
+            await ensurePortholeExposedForHost(sessionPort, gamePort);
+          } catch (err) {
+            showError("Не удалось открыть туннель Porthole: " + err);
+          }
+        }
+      }
       lastInvitePayloadKey = "";
       await refreshCurrentInviteCode(game);
       renderAll();
     }
   }
 
-  async function copyInviteNow(successMsg) {
+  async function copyInviteNow(successMsg, asDeepLink = false) {
     const game = getSelectedGame();
     showError("");
     try {
       portholeStatus = await invoke("get_porthole_status");
     } catch {}
+    try {
+      tunnelStatus = await invoke("get_tunnel_status");
+    } catch {}
+
+    const hosting = state?.session?.status === "hosting";
+    if (hosting && wantsIrohTransport()) {
+      const irohReady =
+        tunnelStatus?.provider === "iroh" &&
+        tunnelStatus.activeMode === "expose" &&
+        Boolean(tunnelStatus.shareToken);
+      if (!irohReady) {
+        try {
+          const sessionPort = state.session.sessionPort || clampPort(el.sessionPortInput?.value, 47821);
+          const gamePort = clampPort(el.gamePortInput?.value, 47584);
+          await ensurePortholeExposedForHost(sessionPort, gamePort);
+        } catch (err) {
+          showError("P2P-туннель iroh не готов: " + err);
+          return;
+        }
+      }
+    }
+
     lastInvitePayloadKey = "";
     await refreshCurrentInviteCode(game);
 
-    const hosting = state?.session?.status === "hosting";
     if (hosting && wantsPortholeTransport()) {
       if (!portholeStatus?.available) {
         showError("Porthole не найден — выберите прямое подключение или установите Porthole");
@@ -1308,19 +1414,49 @@
       showError("Код приглашения ещё не готов");
       return;
     }
-    if (!navigator.clipboard) {
-      showError("Буфер обмена недоступен");
-      return;
+    const textToCopy = asDeepLink
+      ? `${WEB_JOIN_BASE_URL}${currentInviteCode}`
+      : currentInviteCode;
+    const ok = await copyTextToClipboard(textToCopy);
+    if (ok) {
+      showInfo(
+        successMsg ||
+          (asDeepLink
+            ? "Кликабельная ссылка скопирована — отправьте её в Discord или Telegram"
+            : "Код приглашения LM-… скопирован — отправьте его другу")
+      );
+    } else {
+      showError(
+        asDeepLink
+          ? "Не удалось скопировать ссылку в буфер обмена"
+          : "Не удалось скопировать код в буфер обмена"
+      );
     }
+  }
+
+  async function copyTextToClipboard(text) {
     try {
-      await navigator.clipboard.writeText(currentInviteCode);
-      showInfo(successMsg || "Код приглашения LM-… скопирован — отправьте его другу");
+      await invoke("write_clipboard_text", { text: String(text || "") });
+      return true;
     } catch {
-      showError("Не удалось скопировать код в буфер обмена");
+      return false;
     }
   }
 
   async function ensurePortholeExposedForHost(sessionPort, gamePort) {
+    if (wantsIrohTransport()) {
+      showInfo("Открываю встроенный P2P-туннель iroh…");
+      tunnelStatus = await invoke("tunnel_expose", {
+        provider: "iroh",
+        port: sessionPort,
+        gamePort,
+      });
+      if (!tunnelStatus?.shareToken || tunnelStatus.activeMode !== "expose") {
+        throw new Error("Не удалось получить тикет P2P-туннеля iroh");
+      }
+      renderPortholeTunnelBar();
+      return tunnelStatus;
+    }
     try {
       portholeStatus = await invoke("get_porthole_status");
     } catch {}
@@ -1396,8 +1532,25 @@
     // - Porthole mode: only use THIS room's expose shareCode.
     // - Direct mode: keep portholeCode null so friend joins via directAddr.
     let pCode = null;
+    let tProvider = null;
+    let tTicket = null;
     if (session.status === "hosting") {
-      if (wantsPortholeTransport()) {
+      if (wantsIrohTransport()) {
+        tProvider = "iroh";
+        tTicket =
+          tunnelStatus?.provider === "iroh" && tunnelStatus.activeMode === "expose"
+            ? tunnelStatus.shareToken || null
+            : null;
+        if (!tTicket) {
+          currentInviteCode = "";
+          lastInvitePayloadKey = "";
+          if (el.sgInviteCodeText) {
+            el.sgInviteCodeText.textContent = "Открываю туннель…";
+            el.sgInviteCodeText.title = "";
+          }
+          return;
+        }
+      } else if (wantsPortholeTransport()) {
         pCode =
           portholeStatus?.activeMode === "expose"
             ? portholeStatus.shareCode || null
@@ -1411,24 +1564,28 @@
           }
           return;
         }
-      } else {
-        pCode = null;
       }
     } else {
       pCode = portholeStatus?.shareCode || null;
+      if (tunnelStatus?.provider === "iroh" && tunnelStatus.shareToken) {
+        tProvider = "iroh";
+        tTicket = tunnelStatus.shareToken;
+      }
     }
-    if (!pCode && !directAddr) {
+    if (!pCode && !tTicket && !directAddr) {
       currentInviteCode = "";
       lastInvitePayloadKey = "";
       return;
     }
     const payload = {
-      v: 1,
+      v: tTicket ? 2 : 1,
       appId: insp.steamAppId || null,
       gameName: insp.gameName,
       roomName: session.roomName || "Комната",
       portholeCode: pCode,
       directAddr,
+      tunnelProvider: tProvider,
+      tunnelTicket: tTicket,
       launchMode: compat.mode,
       manifestHash: insp.modManifest?.manifestHash || null,
     };
@@ -1528,9 +1685,13 @@
   }
 
   async function joinByUniversalCode(rawInput, fallbackGameId) {
-    const code = (rawInput || "").trim();
+    let code = (rawInput || "").trim();
+    const deepMatch = code.match(/localmulti:\/\/join\/(LM-[A-Za-z0-9_-]{8,})|(LM-[A-Za-z0-9_-]{8,})/i);
+    if (deepMatch) {
+      code = deepMatch[1] || deepMatch[2] || code;
+    }
     if (!code) {
-      showError("Вставьте код приглашения LM-… или SHARE_CODE из Porthole.");
+      showError("Вставьте ссылку localmulti://join/…, код LM-… или SHARE_CODE из Porthole.");
       return;
     }
     if (isJoiningCode || isBusyOverlayVisible) return;
@@ -1552,7 +1713,50 @@
         }
         await openGamePage(matchedGame.id);
 
-        if (payload.portholeCode) {
+        if (payload.tunnelTicket && (!payload.tunnelProvider || payload.tunnelProvider === "iroh")) {
+          try {
+            updateBusyOverlay("Подключение к встроенному P2P-туннелю iroh…");
+            tunnelStatus = await invoke("tunnel_connect", {
+              provider: "iroh",
+              shareToken: payload.tunnelTicket,
+              expectedSessionPort: null,
+            });
+            const sessionEp = tunnelStatus?.endpoints?.session;
+            if (!sessionEp) {
+              throw new Error("Туннель iroh не выдал локальный порт сессии");
+            }
+            const { hostIp, sessionPort } = parseHostPort(sessionEp);
+            updateBusyOverlay("Отправка запроса на вход в комнату…");
+            state = await invoke("join_room", {
+              hostIp,
+              sessionPort,
+              gameId: matchedGame.id,
+            });
+            renderPortholeTunnelBar();
+          } catch (irohErr) {
+            try {
+              tunnelStatus = await invoke("tunnel_stop");
+            } catch {}
+            if (payload.directAddr) {
+              appendLog(`Туннель iroh недоступен (${irohErr}) — пробую прямой адрес ${payload.directAddr}`);
+              showInfo("Туннель iroh недоступен, пробую прямое подключение по LAN / Radmin VPN…");
+              updateBusyOverlay("Туннель iroh недоступен — пробую прямое подключение…");
+              try {
+                const { hostIp, sessionPort } = parseHostPort(payload.directAddr);
+                updateBusyOverlay("Отправка запроса на вход в комнату…");
+                state = await invoke("join_room", {
+                  hostIp,
+                  sessionPort,
+                  gameId: matchedGame.id,
+                });
+              } catch {
+                throw irohErr;
+              }
+            } else {
+              throw irohErr;
+            }
+          }
+        } else if (payload.portholeCode) {
           let expectedSessionPort = 47821;
           if (payload.directAddr && payload.directAddr.includes(":")) {
             const parsedPort = Number.parseInt(payload.directAddr.split(":").pop(), 10);
@@ -2028,10 +2232,20 @@
 
     if (el.sgReconnectBanner) el.sgReconnectBanner.classList.add("hidden");
     let tunnelLabel;
-    if (portholeStatus?.activeMode === "expose") {
+    if (tunnelStatus?.provider === "iroh" && tunnelStatus.activeMode === "expose") {
+      const kind = tunnelStatus.connectionKind === "direct_p2p" ? "P2P" : "Relay";
+      const rtt = typeof tunnelStatus.rttMs === "number" ? ` · ${tunnelStatus.rttMs} мс` : "";
+      tunnelLabel = `Встроенный P2P-туннель iroh (${kind}${rtt}) · Авто-реконнект активен`;
+    } else if (tunnelStatus?.provider === "iroh" && tunnelStatus.activeMode === "connect") {
+      const kind = tunnelStatus.connectionKind === "direct_p2p" ? "P2P" : "Relay";
+      const rtt = typeof tunnelStatus.rttMs === "number" ? ` · ${tunnelStatus.rttMs} мс` : "";
+      tunnelLabel = `Подключён через iroh (${kind}${rtt}) · Авто-реконнект активен`;
+    } else if (portholeStatus?.activeMode === "expose") {
       tunnelLabel = "Туннель Porthole поднят · Авто-реконнект активен";
     } else if (portholeStatus?.activeMode === "connect") {
       tunnelLabel = "Подключён через Porthole · Авто-реконнект активен";
+    } else if (wantsIrohTransport()) {
+      tunnelLabel = "Встроенный P2P-туннель iroh · ожидание запуска";
     } else if (!wantsPortholeTransport()) {
       const a = pickDirectInviteAdapter();
       tunnelLabel = a?.ip
@@ -2710,6 +2924,12 @@
       }
     }
     el.setNetPorthole.textContent = portholeStatus?.available ? "Готов" : "Не найден";
+    if (el.setNetIroh) {
+      el.setNetIroh.textContent = formatTunnelKind(tunnelStatus);
+    }
+    if (el.tunnelRelayUrlsInput) {
+      el.tunnelRelayUrlsInput.value = (uiSettings.tunnelRelayUrls || []).join(", ");
+    }
   }
 
   function bindColorPair(picker, hexInput, key) {
@@ -3258,6 +3478,7 @@
       }
       prevSessionStatus = state?.session?.status || "idle";
       portholeStatus = await invoke("get_porthole_status");
+      tunnelStatus = await invoke("get_tunnel_status");
       renderAll();
     } catch (err) {
       showError(String(err));
@@ -3562,7 +3783,15 @@
         }
         lastInvitePayloadKey = "";
         currentInviteCode = "";
-        if (wantsPortholeTransport()) {
+        if (wantsIrohTransport()) {
+          try {
+            updateBusyOverlay("Открытие встроенного P2P-туннеля iroh… Подождите пару секунд");
+            await ensurePortholeExposedForHost(sessionPort, gamePort);
+            appendLog("Встроенный P2P-туннель iroh открыт");
+          } catch (err) {
+            showError("Комната создана, но P2P-туннель iroh не открылся: " + err);
+          }
+        } else if (wantsPortholeTransport()) {
           try {
             updateBusyOverlay("Открытие туннеля Porthole… Подождите несколько секунд");
             await ensurePortholeExposedForHost(sessionPort, gamePort);
@@ -3573,6 +3802,9 @@
         } else {
           try {
             portholeStatus = await invoke("get_porthole_status");
+          } catch {}
+          try {
+            tunnelStatus = await invoke("get_tunnel_status");
           } catch {}
           appendLog(directLog);
         }
@@ -3613,8 +3845,16 @@
       }
     });
 
+    if (el.sgCopyLinkBtn) {
+      el.sgCopyLinkBtn.addEventListener("click", async () => {
+        await copyInviteNow(
+          "Кликабельная ссылка скопирована — друг нажмёт в Discord/Telegram и войдёт в лобби",
+          true
+        );
+      });
+    }
     el.sgCopyInviteBtn.addEventListener("click", async () => {
-      await copyInviteNow("Код приглашения LM-… скопирован — отправьте его другу");
+      await copyInviteNow("Код приглашения LM-… скопирован — отправьте его другу", false);
     });
     el.sgLeaveCloseBtn.addEventListener("click", leaveOrCloseActiveRoom);
     el.sgSyncModsBtn.addEventListener("click", syncModsNow);
@@ -3764,15 +4004,15 @@
           (state?.session?.status === "hosting" && currentInviteCode) ||
           portholeStatus?.shareCode ||
           "";
-        if (!text || !navigator.clipboard) return;
-        try {
-          await navigator.clipboard.writeText(text);
+        if (!text) return;
+        const ok = await copyTextToClipboard(text);
+        if (ok) {
           showInfo(
             text.startsWith("LM-")
               ? "Код приглашения LM-… скопирован"
               : `Код Porthole скопирован: ${text}`
           );
-        } catch {
+        } else {
           showError("Не удалось скопировать код в буфер обмена");
         }
       });
@@ -3809,9 +4049,10 @@
         el.ptBarCloseBtn.disabled = true;
         showError("");
         try {
-          portholeStatus = await invoke("porthole_stop");
-          appendLog("Туннель Porthole закрыт вручную");
-          showInfo("Туннель Porthole закрыт");
+          tunnelStatus = await invoke("tunnel_stop");
+          portholeStatus = await invoke("get_porthole_status");
+          appendLog("Туннель закрыт вручную");
+          showInfo("Туннель закрыт");
           renderAll();
         } catch (err) {
           showError(String(err));
@@ -3820,26 +4061,92 @@
         }
       });
     }
+    if (el.setInstallPortholeBtn) {
+      el.setInstallPortholeBtn.addEventListener("click", async () => {
+        el.setInstallPortholeBtn.disabled = true;
+        isDownloadingBridge = true;
+        try {
+          await invoke("install_standalone_porthole");
+          portholeStatus = await invoke("get_porthole_status");
+          showInfo("Standalone SeStudio/porthole установлен");
+          renderSettingsModalControls();
+          renderTransportSelectors();
+        } catch (err) {
+          showError(String(err));
+        } finally {
+          isDownloadingBridge = false;
+          el.setInstallPortholeBtn.disabled = false;
+        }
+      });
+    }
+    if (el.saveTunnelRelaysBtn) {
+      el.saveTunnelRelaysBtn.addEventListener("click", async () => {
+        const raw = String(el.tunnelRelayUrlsInput?.value || "");
+        const list = raw
+          .split(/[\s,;]+/)
+          .map((s) => s.trim())
+          .filter((s) => s.startsWith("https://"));
+        uiSettings.tunnelRelayUrls = list;
+        try {
+          uiSettings = await invoke("save_ui_settings", { newSettings: uiSettings });
+          showInfo(
+            list.length
+              ? `Сохранено своих релеев iroh: ${list.length}`
+              : "Используются публичные релеи iroh по умолчанию"
+          );
+        } catch (err) {
+          showError(String(err));
+        }
+      });
+    }
+    if (el.clipboardInviteJoinBtn) {
+      el.clipboardInviteJoinBtn.addEventListener("click", () => {
+        const code = detectedClipboardInvite;
+        if (el.clipboardInviteBanner) el.clipboardInviteBanner.classList.add("hidden");
+        if (code) joinByUniversalCode(code);
+      });
+    }
+    if (el.clipboardInviteDismissBtn) {
+      el.clipboardInviteDismissBtn.addEventListener("click", () => {
+        dismissedClipboardInvite = detectedClipboardInvite;
+        if (el.clipboardInviteBanner) el.clipboardInviteBanner.classList.add("hidden");
+      });
+    }
+    async function checkClipboardForInvite() {
+      if (!el.clipboardInviteBanner) return;
+      try {
+        const found = String((await invoke("read_clipboard_invite")) || "").trim();
+        if (
+          !found ||
+          found === currentInviteCode ||
+          found === dismissedClipboardInvite ||
+          state?.session?.status === "hosting" ||
+          state?.session?.status === "joined"
+        ) {
+          return;
+        }
+        detectedClipboardInvite = found;
+        if (el.clipboardInviteText) {
+          el.clipboardInviteText.textContent = `В буфере найден код комнаты (${found.slice(0, 14)}…) — присоединиться?`;
+        }
+        el.clipboardInviteBanner.classList.remove("hidden");
+      } catch {}
+    }
+    window.addEventListener("focus", checkClipboardForInvite);
 
     el.leaveOrCloseBtn.addEventListener("click", leaveOrCloseActiveRoom);
 
     el.copyAddrBtn.addEventListener("click", async () => {
       const txt = el.activeRoomAddr.textContent;
-      if (txt && navigator.clipboard) {
-        try {
-          await navigator.clipboard.writeText(txt);
-          showInfo(`Скопировано: ${txt}`);
-        } catch {}
+      if (txt && (await copyTextToClipboard(txt))) {
+        showInfo(`Скопировано: ${txt}`);
       }
     });
 
     el.copyPortholeCodeBtn.addEventListener("click", async () => {
       const txt = el.portholeShareCodeText.textContent;
-      if (txt && navigator.clipboard) {
-        try {
-          await navigator.clipboard.writeText(txt);
-          showInfo(`Код Porthole скопирован: ${txt}`);
-        } catch {}
+      if (txt && (await copyTextToClipboard(txt))) {
+        showInfo(`Код Porthole скопирован: ${txt}`);
       }
     });
 
@@ -4150,9 +4457,10 @@
         const code = await invoke("encode_palette_code", {
           palette: getActivePaletteForSettings(draftSettings),
         });
-        if (navigator.clipboard) {
-          await navigator.clipboard.writeText(code);
+        if (await copyTextToClipboard(code)) {
           showInfo(`Код палитры скопирован: ${code}`);
+        } else {
+          showError("Не удалось скопировать код палитры в буфер обмена");
         }
       } catch (err) {
         showError(String(err));
@@ -4274,14 +4582,14 @@
     }
     if (el.avCopyPathsBtn) {
       el.avCopyPathsBtn.addEventListener("click", async () => {
-        if (!avExclusionPaths.length || !navigator.clipboard) {
+        if (!avExclusionPaths.length) {
           setAvStatus("Нет путей для копирования", false);
           return;
         }
-        try {
-          await navigator.clipboard.writeText(avExclusionPaths.join("\r\n"));
+        const ok = await copyTextToClipboard(avExclusionPaths.join("\r\n"));
+        if (ok) {
           setAvStatus("Пути скопированы — вставьте их в исключения вашего антивируса", true);
-        } catch {
+        } else {
           setAvStatus("Не удалось скопировать пути в буфер обмена", false);
         }
       });
@@ -4403,8 +4711,12 @@
       const loaded = await invoke("get_ui_settings");
       if (loaded) {
         uiSettings = loaded;
-        if (uiSettings.hostTransport !== "porthole" && uiSettings.hostTransport !== "direct") {
-          uiSettings.hostTransport = "porthole";
+        if (
+          uiSettings.hostTransport !== "iroh" &&
+          uiSettings.hostTransport !== "porthole" &&
+          uiSettings.hostTransport !== "direct"
+        ) {
+          uiSettings.hostTransport = "iroh";
         }
         if (uiSettings.hostTransport === "direct") {
           uiSettings.hostAdapterIp = "";
@@ -4457,7 +4769,59 @@
         if (selectedGameId && currentView === "game") {
           refreshRunningGameStatus(selectedGameId);
         }
-      }, 2000);
+        invoke("get_tunnel_status")
+          .then((st) => {
+            tunnelStatus = st;
+            renderPortholeTunnelBar();
+            renderTransportSelectors();
+          })
+          .catch(() => {});
+      }, 2500);
+
+      const handleDeepLinkInvite = async (rawCode) => {
+        const text = String(rawCode || "").trim();
+        const m = text.match(/localmulti:\/\/join\/(LM-[A-Za-z0-9_-]{8,})|(LM-[A-Za-z0-9_-]{8,})/i);
+        const code = m ? (m[1] || m[2] || "") : "";
+        if (!code) return;
+        const activeStatus = state?.session?.status;
+        if (activeStatus === "hosting" || activeStatus === "joined") {
+          if (code === currentInviteCode) {
+            showInfo("Вы уже находитесь в этой комнате");
+            return;
+          }
+          detectedClipboardInvite = code;
+          if (el.clipboardInviteText) {
+            el.clipboardInviteText.textContent = `Получена новая ссылка приглашения (${code.slice(0, 14)}…) — переключиться?`;
+          }
+          if (el.clipboardInviteBanner) {
+            el.clipboardInviteBanner.classList.remove("hidden");
+          }
+          return;
+        }
+        dismissedClipboardInvite = "";
+        detectedClipboardInvite = "";
+        if (el.clipboardInviteBanner) {
+          el.clipboardInviteBanner.classList.add("hidden");
+        }
+        await joinByUniversalCode(code, null);
+      };
+
+      await listen("deep-link-invite", async (event) => {
+        const incoming = String(event?.payload || "").trim();
+        try {
+          await invoke("take_pending_deep_link_invite");
+        } catch {}
+        if (incoming) {
+          await handleDeepLinkInvite(incoming);
+        }
+      });
+
+      try {
+        const pendingInvite = await invoke("take_pending_deep_link_invite");
+        if (pendingInvite) {
+          await handleDeepLinkInvite(pendingInvite);
+        }
+      } catch {}
 
       if (uiSettings.checkUpdatesOnStart) {
         runUpdateCheck(false);

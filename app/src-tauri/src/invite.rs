@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use std::net::SocketAddr;
 
 const INVITE_PREFIX: &str = "LM-";
-const MAX_INVITE_RAW_LEN: usize = 1024;
+const MAX_INVITE_RAW_LEN: usize = 4096;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -18,9 +18,48 @@ pub struct InvitePayload {
     pub porthole_code: Option<String>,
     #[serde(default)]
     pub direct_addr: Option<String>,
+    #[serde(default)]
+    pub tunnel_provider: Option<String>,
+    #[serde(default)]
+    pub tunnel_ticket: Option<String>,
     pub launch_mode: String,
     #[serde(default)]
     pub manifest_hash: Option<String>,
+}
+
+/// Extracts a candidate `LM-...` invite code from plain text, clipboard content,
+/// or a `localmulti://join/<LM-...>` deep link.
+pub fn extract_invite_code_from_text(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > MAX_INVITE_RAW_LEN + 64 {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let candidate = if let Some(idx) = lower.find("localmulti://join/") {
+        let rest = &trimmed[idx + "localmulti://join/".len()..];
+        rest.split(['?', '#', '&', ' ', '\r', '\n', '\t', '"', '\''])
+            .next()?
+            .trim()
+            .trim_end_matches('/')
+    } else {
+        let idx = trimmed.find(INVITE_PREFIX)?;
+        trimmed[idx..]
+            .split([' ', '\r', '\n', '\t', '"', '\'', '<', '>', ')'])
+            .next()?
+            .trim()
+    };
+    let candidate = candidate.strip_prefix("%20").unwrap_or(candidate);
+    if candidate.starts_with(INVITE_PREFIX)
+        && candidate.len() >= 8
+        && candidate.len() <= MAX_INVITE_RAW_LEN
+        && candidate
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        Some(candidate.to_string())
+    } else {
+        None
+    }
 }
 
 fn validate_porthole_token(raw: &str) -> Result<String, String> {
@@ -36,7 +75,7 @@ fn validate_porthole_token(raw: &str) -> Result<String, String> {
 }
 
 fn normalize_payload(mut payload: InvitePayload) -> Result<InvitePayload, String> {
-    if payload.v == 0 || payload.v > 1 {
+    if payload.v == 0 || payload.v > 2 {
         return Err("Неподдерживаемая версия кода приглашения".to_string());
     }
 
@@ -78,8 +117,37 @@ fn normalize_payload(mut payload: InvitePayload) -> Result<InvitePayload, String
         _ => None,
     };
 
-    if payload.porthole_code.is_none() && payload.direct_addr.is_none() {
-        return Err("В приглашении нет ни кода Porthole, ни адреса комнаты".to_string());
+    payload.tunnel_provider = payload.tunnel_provider.and_then(|p| {
+        let clean = p.trim().to_ascii_lowercase();
+        if clean.is_empty()
+            || clean.len() > 32
+            || !clean
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+        {
+            None
+        } else {
+            Some(clean)
+        }
+    });
+
+    payload.tunnel_ticket = match payload.tunnel_ticket {
+        Some(t) if !t.trim().is_empty() => {
+            let trimmed = t.trim();
+            if trimmed.len() > 1800 || trimmed.chars().any(|c| c.is_whitespace() || c.is_control())
+            {
+                return Err("Некорректный тикет туннеля внутри приглашения".to_string());
+            }
+            Some(trimmed.to_string())
+        }
+        _ => None,
+    };
+
+    if payload.porthole_code.is_none()
+        && payload.direct_addr.is_none()
+        && payload.tunnel_ticket.is_none()
+    {
+        return Err("В приглашении нет ни кода туннеля, ни адреса комнаты".to_string());
     }
 
     payload.launch_mode = match payload.launch_mode.as_str() {
@@ -150,6 +218,8 @@ mod tests {
             room_name: "Coop\tSession".to_string(),
             porthole_code: Some("SHARE-91AB".to_string()),
             direct_addr: Some("192.168.1.25:47821".to_string()),
+            tunnel_provider: None,
+            tunnel_ticket: None,
             launch_mode: "bridge".to_string(),
             manifest_hash: Some("9f84b2c1".to_string()),
         };
@@ -162,6 +232,35 @@ mod tests {
         assert_eq!(decoded.app_id.as_deref(), Some("5288650"));
         assert_eq!(decoded.porthole_code.as_deref(), Some("SHARE-91AB"));
         assert_eq!(decoded.direct_addr.as_deref(), Some("192.168.1.25:47821"));
+
+        let v2 = InvitePayload {
+            v: 2,
+            app_id: Some("5520870".to_string()),
+            game_name: "Carrot Planet".to_string(),
+            room_name: "Iroh Room".to_string(),
+            porthole_code: None,
+            direct_addr: None,
+            tunnel_provider: Some("iroh".to_string()),
+            tunnel_ticket: Some("LMIROH-AAAA_BBBB".to_string()),
+            launch_mode: "bridge".to_string(),
+            manifest_hash: None,
+        };
+        let v2_code = encode_invite_code(&v2).unwrap();
+        let v2_dec = decode_invite_code(&v2_code).unwrap();
+        assert_eq!(v2_dec.v, 2);
+        assert_eq!(v2_dec.tunnel_provider.as_deref(), Some("iroh"));
+        assert_eq!(v2_dec.tunnel_ticket.as_deref(), Some("LMIROH-AAAA_BBBB"));
+        assert_eq!(
+            extract_invite_code_from_text(&format!("localmulti://join/{v2_code}")).as_deref(),
+            Some(v2_code.as_str())
+        );
+        assert_eq!(
+            extract_invite_code_from_text(&format!(
+                "https://darirok2.github.io/LocalMulti/join/#{v2_code}"
+            ))
+            .as_deref(),
+            Some(v2_code.as_str())
+        );
     }
 
     #[test]
@@ -179,6 +278,8 @@ mod tests {
             room_name: "Room".to_string(),
             porthole_code: None,
             direct_addr: Some("127.0.0.1:80".to_string()),
+            tunnel_provider: None,
+            tunnel_ticket: None,
             launch_mode: "bridge".to_string(),
             manifest_hash: None,
         };

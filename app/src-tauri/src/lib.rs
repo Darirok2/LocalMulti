@@ -2,6 +2,7 @@ mod av_exclusions;
 mod cloud_save_server;
 mod console_text;
 mod daemon_client;
+mod deeplink;
 mod diagnostics;
 mod eos_bridge;
 mod firewall;
@@ -17,6 +18,10 @@ mod settings;
 mod steam_bridge;
 mod unity_patcher;
 mod updater;
+
+use localmulti_tunnel::{
+    IrohTunnelProvider, TunnelPortSpec, TunnelProto, TunnelProvider, TunnelStatus,
+};
 
 use base64::Engine;
 use daemon_client::DaemonClient;
@@ -43,6 +48,8 @@ struct AppState {
     instance_id: u32,
     daemon: Arc<DaemonClient>,
     porthole: Arc<PortholeManager>,
+    iroh_tunnel: Arc<IrohTunnelProvider>,
+    pending_deep_link: Arc<Mutex<Option<String>>>,
     settings_lock: Arc<Mutex<settings::UiSettings>>,
     minimize_to_tray: Arc<AtomicBool>,
     cloud_save_server: Arc<Mutex<Option<cloud_save_server::LocalCloudSaveServer>>>,
@@ -921,6 +928,7 @@ fn host_room(
 fn close_room(app: State<'_, AppState>) -> Result<DaemonStateSnapshot, String> {
     stop_photon_server(&app);
     app.porthole.stop();
+    app.iroh_tunnel.stop();
     let _ = app
         .daemon
         .send_command(IpcCommand::SetModSyncEndpoint { endpoint: None });
@@ -960,6 +968,7 @@ fn join_room(
 fn leave_room(app: State<'_, AppState>) -> Result<DaemonStateSnapshot, String> {
     stop_photon_server(&app);
     app.porthole.stop();
+    app.iroh_tunnel.stop();
     let _ = app
         .daemon
         .send_command(IpcCommand::SetModSyncEndpoint { endpoint: None });
@@ -1050,6 +1059,218 @@ fn porthole_stop(app: State<'_, AppState>) -> PortholeStatus {
 #[tauri::command]
 fn open_porthole_gui(app: State<'_, AppState>) -> Result<(), String> {
     app.porthole.open_gui()
+}
+
+#[tauri::command]
+fn get_tunnel_status(app: State<'_, AppState>) -> TunnelStatus {
+    let iroh = app.iroh_tunnel.status();
+    if iroh.active_mode.is_some() {
+        return iroh;
+    }
+    let ph = app.porthole.status();
+    if ph.active_mode.is_some() {
+        let mut endpoints = std::collections::HashMap::new();
+        if let Some(ep) = ph.local_endpoint {
+            endpoints.insert("session".to_string(), ep);
+        }
+        if let Some(ep) = ph.game_endpoint {
+            endpoints.insert("game".to_string(), ep);
+        }
+        if let Some(ep) = ph.transfer_endpoint {
+            endpoints.insert("transfer".to_string(), ep);
+        }
+        return TunnelStatus {
+            provider: "porthole".to_string(),
+            available: ph.available,
+            active_mode: ph.active_mode,
+            share_token: ph.share_code,
+            connection_kind: Some("relay".to_string()),
+            rtt_ms: None,
+            endpoints,
+        };
+    }
+    iroh
+}
+
+#[tauri::command]
+async fn tunnel_expose(
+    app: State<'_, AppState>,
+    provider: Option<String>,
+    port: u16,
+    game_port: Option<u16>,
+) -> Result<TunnelStatus, String> {
+    let kind = provider
+        .unwrap_or_else(|| "iroh".to_string())
+        .to_ascii_lowercase();
+    if kind == "porthole" {
+        let ph = porthole_expose(app, port, game_port).await?;
+        let mut endpoints = std::collections::HashMap::new();
+        if let Some(ep) = ph.local_endpoint {
+            endpoints.insert("session".to_string(), ep);
+        }
+        if let Some(ep) = ph.game_endpoint {
+            endpoints.insert("game".to_string(), ep);
+        }
+        if let Some(ep) = ph.transfer_endpoint {
+            endpoints.insert("transfer".to_string(), ep);
+        }
+        return Ok(TunnelStatus {
+            provider: "porthole".to_string(),
+            available: ph.available,
+            active_mode: ph.active_mode,
+            share_token: ph.share_code,
+            connection_kind: Some("relay".to_string()),
+            rtt_ms: None,
+            endpoints,
+        });
+    }
+
+    let relay_urls = app
+        .settings_lock
+        .lock()
+        .map(|s| s.tunnel_relay_urls.clone())
+        .unwrap_or_default();
+    app.iroh_tunnel.set_relay_urls(relay_urls);
+    app.porthole.stop();
+
+    let daemon = Arc::clone(&app.daemon);
+    let iroh = Arc::clone(&app.iroh_tunnel);
+    tauri::async_runtime::spawn_blocking(move || {
+        let hosted = daemon
+            .send_command(IpcCommand::GetState)
+            .ok()
+            .and_then(|p| expect_state(p).ok())
+            .filter(|s| s.session.status == "hosting");
+        let session_port = hosted
+            .as_ref()
+            .and_then(|s| s.session.session_port)
+            .unwrap_or(port);
+        let transfer_port = hosted.as_ref().and_then(|s| s.session.mod_sync_port);
+        let effective_game = game_port
+            .filter(|&gp| gp >= 1024 && gp != session_port)
+            .unwrap_or(steam_bridge::STEAM_LAN_DEFAULT_PORT);
+
+        let mut specs = vec![
+            TunnelPortSpec {
+                id: "session".to_string(),
+                proto: TunnelProto::Udp,
+                local_addr: std::net::SocketAddr::from(([127, 0, 0, 1], session_port)),
+            },
+            TunnelPortSpec {
+                id: "game".to_string(),
+                proto: TunnelProto::Udp,
+                local_addr: std::net::SocketAddr::from(([127, 0, 0, 1], effective_game)),
+            },
+        ];
+        if let Some(tp) = transfer_port.filter(|&p| p >= 1024) {
+            specs.push(TunnelPortSpec {
+                id: "transfer".to_string(),
+                proto: TunnelProto::Tcp,
+                local_addr: std::net::SocketAddr::from(([127, 0, 0, 1], tp)),
+            });
+        }
+        iroh.expose(&specs)
+    })
+    .await
+    .map_err(|e| format!("Ошибка запуска P2P-туннеля iroh: {e}"))?
+}
+
+#[tauri::command]
+async fn tunnel_connect(
+    app: State<'_, AppState>,
+    provider: Option<String>,
+    share_token: String,
+    expected_session_port: Option<u16>,
+) -> Result<TunnelStatus, String> {
+    let trimmed = share_token.trim().to_string();
+    let is_iroh = provider
+        .as_deref()
+        .is_some_and(|p| p.eq_ignore_ascii_case("iroh"))
+        || trimmed.starts_with(localmulti_tunnel::ticket::IROH_TICKET_PREFIX);
+    if !is_iroh {
+        let ph = porthole_connect(app, trimmed, expected_session_port).await?;
+        let mut endpoints = std::collections::HashMap::new();
+        if let Some(ep) = ph.local_endpoint {
+            endpoints.insert("session".to_string(), ep);
+        }
+        if let Some(ep) = ph.game_endpoint {
+            endpoints.insert("game".to_string(), ep);
+        }
+        if let Some(ep) = ph.transfer_endpoint {
+            endpoints.insert("transfer".to_string(), ep);
+        }
+        return Ok(TunnelStatus {
+            provider: "porthole".to_string(),
+            available: ph.available,
+            active_mode: ph.active_mode,
+            share_token: ph.share_code,
+            connection_kind: Some("relay".to_string()),
+            rtt_ms: None,
+            endpoints,
+        });
+    }
+
+    let relay_urls = app
+        .settings_lock
+        .lock()
+        .map(|s| s.tunnel_relay_urls.clone())
+        .unwrap_or_default();
+    app.iroh_tunnel.set_relay_urls(relay_urls);
+    app.porthole.stop();
+
+    let iroh = Arc::clone(&app.iroh_tunnel);
+    let daemon = Arc::clone(&app.daemon);
+    let status = tauri::async_runtime::spawn_blocking(move || iroh.connect(&trimmed))
+        .await
+        .map_err(|e| format!("Ошибка подключения через iroh: {e}"))??;
+    let _ = daemon.send_command(IpcCommand::SetModSyncEndpoint {
+        endpoint: status.endpoints.get("transfer").cloned(),
+    });
+    Ok(status)
+}
+
+#[tauri::command]
+fn tunnel_update_game_port(app: State<'_, AppState>, game_port: u16) -> Result<(), String> {
+    app.iroh_tunnel.update_game_port(game_port)
+}
+
+#[tauri::command]
+fn tunnel_stop(app: State<'_, AppState>) -> TunnelStatus {
+    app.porthole.stop();
+    let st = app.iroh_tunnel.stop();
+    let _ = app
+        .daemon
+        .send_command(IpcCommand::SetModSyncEndpoint { endpoint: None });
+    st
+}
+
+#[tauri::command]
+async fn install_standalone_porthole(app_handle: tauri::AppHandle) -> Result<String, String> {
+    let data_root = local_data_root();
+    let emitter = app_handle.clone();
+    let path = tauri::async_runtime::spawn_blocking(move || {
+        porthole::install_standalone_porthole(&data_root, |msg| {
+            let _ = emitter.emit("bridge-download-progress", msg);
+        })
+    })
+    .await
+    .map_err(|e| format!("Ошибка фоновой установки standalone Porthole: {e}"))??;
+    Ok(path.to_string_lossy().to_string())
+}
+
+#[tauri::command]
+fn take_pending_deep_link_invite(app: State<'_, AppState>) -> Option<String> {
+    app.pending_deep_link.lock().ok().and_then(|mut g| g.take())
+}
+
+#[tauri::command]
+fn read_clipboard_invite() -> Option<String> {
+    deeplink::read_clipboard_invite_code()
+}
+
+#[tauri::command]
+fn write_clipboard_text(text: String) -> Result<(), String> {
+    deeplink::write_clipboard_text(&text)
 }
 
 #[tauri::command]
@@ -2173,6 +2394,7 @@ async fn launch_game(
     let instance_id = app.instance_id;
     let daemon = Arc::clone(&app.daemon);
     let porthole = Arc::clone(&app.porthole);
+    let iroh_tunnel = Arc::clone(&app.iroh_tunnel);
     let settings_lock = Arc::clone(&app.settings_lock);
     let cloud_save_server = Arc::clone(&app.cloud_save_server);
     let photon_server = Arc::clone(&app.photon_server);
@@ -2459,8 +2681,16 @@ async fn launch_game(
                 );
             }
 
-            let client_porthole_game_ep = if porthole_status.active_mode.as_deref() == Some("connect")
-            {
+            let iroh_status = iroh_tunnel.status();
+            if iroh_status.active_mode.as_deref() == Some("expose") {
+                let effective_gp = game_port.unwrap_or(steam_bridge::STEAM_LAN_DEFAULT_PORT);
+                if effective_gp >= 1024 {
+                    let _ = iroh_tunnel.update_game_port(effective_gp);
+                }
+            }
+            let client_porthole_game_ep = if iroh_status.active_mode.as_deref() == Some("connect") {
+                iroh_status.endpoints.get("game").cloned()
+            } else if porthole_status.active_mode.as_deref() == Some("connect") {
                 porthole_status.game_endpoint.clone()
             } else {
                 None
@@ -2981,7 +3211,7 @@ fn make_instance_wake_token() -> String {
     )
 }
 
-fn try_wake_existing_primary_instance(lock_path: &Path) -> bool {
+fn try_wake_existing_primary_instance(lock_path: &Path, invite_code: Option<&str>) -> bool {
     let Ok(raw) = std::fs::read_to_string(lock_path) else {
         return false;
     };
@@ -3003,7 +3233,11 @@ fn try_wake_existing_primary_instance(lock_path: &Path) -> bool {
     };
     let _ = stream.set_read_timeout(Some(std::time::Duration::from_millis(500)));
     let _ = stream.set_write_timeout(Some(std::time::Duration::from_millis(500)));
-    if writeln!(stream, "WAKE {token}").is_err() || stream.flush().is_err() {
+    let write_res = match invite_code {
+        Some(code) => writeln!(stream, "WAKE {token} {code}"),
+        None => writeln!(stream, "WAKE {token}"),
+    };
+    if write_res.is_err() || stream.flush().is_err() {
         return false;
     }
     let mut reader = BufReader::new(stream);
@@ -3047,9 +3281,11 @@ fn show_main_window(app: &tauri::AppHandle) {
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let instance_id = parse_instance_id();
+    let cli_args: Vec<String> = std::env::args().collect();
+    let pending_deep_link_val = deeplink::extract_pending_invite_from_args(&cli_args);
     let primary_lock_path = if instance_id == 1 {
         let lock_path = instance_lock_path();
-        if try_wake_existing_primary_instance(&lock_path) {
+        if try_wake_existing_primary_instance(&lock_path, pending_deep_link_val.as_deref()) {
             return;
         }
         let listener_pair = bind_primary_instance_wake_listener(&lock_path);
@@ -3059,8 +3295,12 @@ pub fn run() {
     };
 
     let initial_settings = settings::load_ui_settings(&local_data_root());
+    let initial_relays = initial_settings.tunnel_relay_urls.clone();
     let minimize_flag = Arc::new(AtomicBool::new(initial_settings.minimize_to_tray));
     let tray_flag = Arc::clone(&minimize_flag);
+    if instance_id == 1 {
+        let _ = deeplink::register_localmulti_protocol();
+    }
 
     let wake_setup_pair = primary_lock_path.as_ref().and_then(|(_, pair)| {
         pair.as_ref()
@@ -3077,6 +3317,8 @@ pub fn run() {
                 instance_id,
                 daemon,
                 porthole: Arc::new(PortholeManager::new()),
+                iroh_tunnel: Arc::new(IrohTunnelProvider::new(initial_relays)),
+                pending_deep_link: Arc::new(Mutex::new(pending_deep_link_val)),
                 settings_lock: Arc::new(Mutex::new(initial_settings)),
                 minimize_to_tray: tray_flag,
                 cloud_save_server: Arc::new(Mutex::new(None)),
@@ -3094,14 +3336,32 @@ pub fn run() {
                         let Ok(mut write_stream) = stream.try_clone() else {
                             continue;
                         };
-                        let mut reader = BufReader::new(stream);
+                        let mut reader = std::io::Read::take(BufReader::new(stream), 8192);
                         let mut line = String::new();
                         if reader.read_line(&mut line).is_ok() {
+                            let trimmed = line.trim();
                             let expected = format!("WAKE {expected_token}");
-                            if line.trim() == expected {
+                            let expected_with_arg = format!("{expected} ");
+                            let matched_arg = if trimmed == expected {
+                                Some(None)
+                            } else {
+                                trimmed.strip_prefix(&expected_with_arg).map(Some)
+                            };
+                            if let Some(maybe_arg) = matched_arg {
                                 let _ = writeln!(write_stream, "OK");
                                 let _ = write_stream.flush();
                                 show_main_window(&handle);
+                                if let Some(rest) = maybe_arg {
+                                    if let Some(code) = invite::extract_invite_code_from_text(rest)
+                                    {
+                                        if let Some(st) = handle.try_state::<AppState>() {
+                                            if let Ok(mut pending) = st.pending_deep_link.lock() {
+                                                *pending = Some(code.clone());
+                                            }
+                                        }
+                                        let _ = handle.emit("deep-link-invite", code);
+                                    }
+                                }
                             }
                         }
                     }
@@ -3207,6 +3467,15 @@ pub fn run() {
             porthole_connect,
             porthole_stop,
             open_porthole_gui,
+            get_tunnel_status,
+            tunnel_expose,
+            tunnel_connect,
+            tunnel_update_game_port,
+            tunnel_stop,
+            install_standalone_porthole,
+            take_pending_deep_link_invite,
+            read_clipboard_invite,
+            write_clipboard_text,
             read_bridge_log,
             install_steam_bridge,
             import_steam_bridge,
@@ -3235,6 +3504,7 @@ pub fn run() {
                 }
                 stop_photon_server(&state);
                 state.porthole.stop();
+                state.iroh_tunnel.stop();
                 state.daemon.shutdown();
             }
             if let Some((ref lock_path, _)) = primary_lock_path {

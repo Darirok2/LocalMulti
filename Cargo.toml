@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "core/protocol",
     "core/transport",
+    "core/tunnel",
     "core/photon",
     "core/daemon",
     "native/bridge",
@@ -11,5 +12,5 @@ members = [
 ]
 
 [workspace.package]
-version = "0.5.4"
+version = "0.6.0"
 edition = "2021"

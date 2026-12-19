@@ -1565,8 +1565,14 @@ select:focus {
 .invite-btns-b {
   display: flex;
   align-items: center;
-  gap: 7px;
+  gap: 6px;
   flex-shrink: 0;
+}
+
+.invite-btns-b .btn {
+  padding: 8px 10px;
+  font-size: 12.5px;
+  white-space: nowrap;
 }
 
 .sg-peers-card {

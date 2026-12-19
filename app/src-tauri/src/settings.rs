@@ -52,7 +52,7 @@ fn default_true() -> bool {
 }
 
 fn default_host_transport() -> String {
-    "porthole".to_string()
+    "iroh".to_string()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -74,12 +74,15 @@ pub struct UiSettings {
     pub mod_profiles: BTreeMap<String, String>,
     #[serde(default)]
     pub custom_save_dirs: BTreeMap<String, String>,
-    /// How the host shares a room: "porthole" (internet tunnel) or "direct" (LAN/VPN adapter).
+    /// How the host shares a room: "iroh" (built-in P2P), "porthole" (external CLI), or "direct" (LAN/VPN).
     #[serde(default = "default_host_transport")]
     pub host_transport: String,
     /// Preferred adapter IPv4 for direct invites; empty or "0.0.0.0" means auto-pick.
     #[serde(default)]
     pub host_adapter_ip: String,
+    /// Optional custom HTTPS iroh relay URLs (overrides default public relays when non-empty).
+    #[serde(default)]
+    pub tunnel_relay_urls: Vec<String>,
 }
 
 impl Default for UiSettings {
@@ -95,6 +98,7 @@ impl Default for UiSettings {
             custom_save_dirs: BTreeMap::new(),
             host_transport: default_host_transport(),
             host_adapter_ip: String::new(),
+            tunnel_relay_urls: Vec::new(),
         }
     }
 }
@@ -352,7 +356,7 @@ mod tests {
         )
         .unwrap();
         let loaded = load_ui_settings(&root);
-        assert_eq!(loaded.host_transport, "porthole");
+        assert_eq!(loaded.host_transport, "iroh");
         assert!(loaded.host_adapter_ip.is_empty());
         let _ = fs::remove_dir_all(&root);
     }

@@ -1,0 +1,60 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; base-uri 'none'; form-action 'none';" />
+  <meta name="referrer" content="no-referrer" />
+  <title>LocalMulti — Приглашение в комнату</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <main class="shell">
+    <section class="card">
+      <div class="brand-row">
+        <span class="brand-mark" aria-hidden="true">L</span>
+        <span class="brand-name">LocalMulti</span>
+        <span class="privacy-badge">Zero-Telemetry</span>
+      </div>
+
+      <h1 id="headline">Открываем комнату…</h1>
+      <p id="subtext" class="muted">
+        Если браузер спросит разрешение на запуск LocalMulti — подтвердите. Код приглашения читается только локально в браузере и не отправляется на сервер.
+      </p>
+
+      <div id="inviteMeta" class="meta-box hidden">
+        <div class="meta-row">
+          <span class="meta-label">Игра</span>
+          <span id="metaGame" class="meta-value">—</span>
+        </div>
+        <div class="meta-row">
+          <span class="meta-label">Комната</span>
+          <span id="metaRoom" class="meta-value">—</span>
+        </div>
+        <div class="meta-row">
+          <span class="meta-label">Транспорт</span>
+          <span id="metaTransport" class="meta-value">—</span>
+        </div>
+      </div>
+
+      <div id="codeBox" class="code-box hidden">
+        <span class="code-label">Код приглашения</span>
+        <div id="codeText" class="code-value mono">LM-…</div>
+      </div>
+
+      <div class="actions">
+        <a id="openAppBtn" class="btn btn-primary hidden" href="#">Открыть в LocalMulti</a>
+        <button id="copyCodeBtn" class="btn btn-secondary hidden" type="button">Скопировать код</button>
+        <a id="downloadBtn" class="btn btn-ghost" href="https://github.com/Darirok2/LocalMulti/releases/latest" rel="noopener noreferrer">Скачать LocalMulti</a>
+      </div>
+
+      <p id="statusLine" class="status-line"></p>
+    </section>
+
+    <footer class="footer muted">
+      LocalMulti · Локальная передача приглашений через hash-фрагмент (#) без отправки на сервер
+    </footer>
+  </main>
+  <script src="join.js" defer></script>
+</body>
+</html>
