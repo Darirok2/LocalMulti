@@ -14,7 +14,8 @@ use std::os::windows::process::CommandExt;
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
-pub const DEFAULT_INIT_TIMEOUT: Duration = Duration::from_secs(2);
+pub const DEFAULT_INIT_TIMEOUT: Duration = Duration::from_secs(10);
+pub const DEFAULT_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
 pub const DEFAULT_CALL_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -322,9 +323,16 @@ impl PluginWorker {
                     "Таймаут ответа воркера плагина на метод '{method}'"
                 ));
             };
-            let resp_line = self.rx.recv_timeout(remaining).map_err(|_| {
+            let resp_line = self.rx.recv_timeout(remaining).map_err(|err| {
                 let _ = self.child.kill();
-                format!("Таймаут ответа воркера плагина на метод '{method}'")
+                match err {
+                    mpsc::RecvTimeoutError::Timeout => {
+                        format!("Таймаут ответа воркера плагина на метод '{method}'")
+                    }
+                    mpsc::RecvTimeoutError::Disconnected => {
+                        format!("Воркер плагина завершился до ответа на метод '{method}'")
+                    }
+                }
             })?;
             let val: serde_json::Value = serde_json::from_str(&resp_line)
                 .map_err(|e| format!("Некорректный JSON-RPC ответ от воркера: {e}"))?;
@@ -360,7 +368,7 @@ impl PluginWorker {
         let _ = self.call(
             "plugin.shutdown",
             serde_json::json!({}),
-            DEFAULT_INIT_TIMEOUT,
+            DEFAULT_SHUTDOWN_TIMEOUT,
         );
         let _ = self.child.kill();
         let _ = self.child.wait();
@@ -526,6 +534,8 @@ while ($null -ne ($line = [Console]::In.ReadLine())) {{
 
         let args = vec![
             "-NoProfile".to_string(),
+            "-ExecutionPolicy".to_string(),
+            "Bypass".to_string(),
             "-File".to_string(),
             "bin/worker.ps1".to_string(),
         ];
@@ -578,6 +588,8 @@ while ($null -ne ($line = [Console]::In.ReadLine())) {{
         std::fs::write(&script, "Start-Sleep -Seconds 30\n").unwrap();
         let args = vec![
             "-NoProfile".to_string(),
+            "-ExecutionPolicy".to_string(),
+            "Bypass".to_string(),
             "-File".to_string(),
             "bin/hang.ps1".to_string(),
         ];
