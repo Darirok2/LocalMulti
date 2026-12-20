@@ -6,7 +6,7 @@ use iroh::EndpointAddr;
 use serde::{Deserialize, Serialize};
 
 pub const IROH_TICKET_PREFIX: &str = "LMIROH-";
-pub const MAX_IROH_TICKET_LEN: usize = 1800;
+pub const MAX_IROH_TICKET_LEN: usize = 2600;
 const MAX_TICKET_PORTS: usize = 16;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -14,6 +14,8 @@ const MAX_TICKET_PORTS: usize = 16;
 pub struct TicketPortSpec {
     pub id: String,
     pub proto: TunnelProto,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preferred_port: Option<u16>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -46,10 +48,20 @@ impl IrohTicket {
         if self.ports.is_empty() || self.ports.len() > MAX_TICKET_PORTS {
             return Err("Некорректный список портов в iroh-тикете".to_string());
         }
+        if self.addr.addrs.is_empty() {
+            return Err("В iroh-тикете отсутствуют адреса хоста".to_string());
+        }
+        let mut seen_ids = std::collections::HashSet::with_capacity(self.ports.len());
         for p in &self.ports {
             if !is_valid_port_id(&p.id) {
                 return Err(format!(
                     "Некорректный идентификатор порта в тикете: {}",
+                    p.id
+                ));
+            }
+            if !seen_ids.insert(p.id.as_str()) {
+                return Err(format!(
+                    "Дублирующийся идентификатор порта в тикете: {}",
                     p.id
                 ));
             }
@@ -101,10 +113,17 @@ mod tests {
             TicketPortSpec {
                 id: "session".to_string(),
                 proto: TunnelProto::Udp,
+                preferred_port: None,
+            },
+            TicketPortSpec {
+                id: "game".to_string(),
+                proto: TunnelProto::Udp,
+                preferred_port: Some(47584),
             },
             TicketPortSpec {
                 id: "transfer".to_string(),
                 proto: TunnelProto::Tcp,
+                preferred_port: None,
             },
         ];
         let ticket = IrohTicket::new(addr, ports.clone()).unwrap();

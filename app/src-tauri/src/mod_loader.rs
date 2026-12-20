@@ -168,6 +168,12 @@ pub(crate) fn install_bepinex_from_extracted(
     fs::copy(&winhttp, loader_dir.join("winhttp.dll"))
         .map_err(|e| format!("Не удалось скопировать winhttp.dll: {e}"))?;
     copy_dir_tree_safe(&core_dir, &loader_dir.join("BepInEx").join("core"))?;
+    if let Some(root_dir) = winhttp.parent() {
+        let dotnet_src = root_dir.join("dotnet");
+        if dotnet_src.is_dir() {
+            copy_dir_tree_safe(&dotnet_src, &loader_dir.join("dotnet"))?;
+        }
+    }
 
     let variant = if preloader_name.contains("IL2CPP") {
         "Unity IL2CPP".to_string()
@@ -334,6 +340,19 @@ pub fn prepare_zero_overwrite_mods(
     let bepinex_plugins = bepinex_root.join("BepInEx").join("plugins");
     let bepinex_config = bepinex_root.join("BepInEx").join("config");
 
+    // Clear staged mod directories so plugins/configs removed from the library
+    // never linger inside runtime/<slug>/.
+    for stale_dir in [
+        &overrides_dir,
+        &native_dir,
+        &bepinex_plugins,
+        &bepinex_config,
+    ] {
+        if stale_dir.exists() {
+            let _ = fs::remove_dir_all(stale_dir);
+        }
+    }
+
     let mut config_files: Vec<(PathBuf, String)> = Vec::new();
     for cfg_sub in [
         mod_lib_dir.join("config"),
@@ -452,6 +471,21 @@ pub fn prepare_zero_overwrite_mods(
                 "DOORSTOP_TARGET_ASSEMBLY".to_string(),
                 target_asm.to_string_lossy().to_string(),
             ));
+            let dotnet_src = loader_src.join("dotnet");
+            if preloader_name.contains("IL2CPP") && dotnet_src.join("coreclr.dll").is_file() {
+                let dst_dotnet = bepinex_root.join("dotnet");
+                if !dst_dotnet.join("coreclr.dll").is_file() {
+                    copy_dir_tree_safe(&dotnet_src, &dst_dotnet)?;
+                }
+                runtime.extra_env.push((
+                    "DOORSTOP_CLR_RUNTIME_CORECLR_PATH".to_string(),
+                    dst_dotnet.join("coreclr.dll").to_string_lossy().to_string(),
+                ));
+                runtime.extra_env.push((
+                    "DOORSTOP_CLR_CORLIB_DIR".to_string(),
+                    dst_dotnet.to_string_lossy().to_string(),
+                ));
+            }
         }
     }
 

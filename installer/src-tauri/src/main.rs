@@ -25,7 +25,7 @@ fn main() {
                 return;
             }
             "--silent-install" => {
-                let Some(dir) = raw_args.get(idx + 1) else {
+                let Some(dir) = raw_args.get(idx + 1).filter(|d| !d.starts_with('-')) else {
                     eprintln!("Missing target directory after --silent-install");
                     std::process::exit(1);
                 };

@@ -134,7 +134,7 @@ mod win {
         sink: &mut impl Write,
         mut on_progress: impl FnMut(u64, Option<u64>),
     ) -> Result<u64, String> {
-        let ua_w = to_utf16_nul("LocalMulti/0.4");
+        let ua_w = to_utf16_nul("LocalMulti/0.6");
         let proxy_w = match proxy_mode {
             ProxyMode::Named(cfg) => Some(to_utf16_nul(cfg)),
             ProxyMode::Direct | ProxyMode::Auto => None,
@@ -264,7 +264,9 @@ mod win {
 
             let mut total: usize = 0;
             let mut buf = vec![0u8; 64 * 1024];
-            let mut last_report = Instant::now() - Duration::from_secs(1);
+            let mut last_report = Instant::now()
+                .checked_sub(Duration::from_secs(1))
+                .unwrap_or_else(Instant::now);
             loop {
                 let mut avail: u32 = 0;
                 if WinHttpQueryDataAvailable(h_req, &mut avail) == 0 {

@@ -14,17 +14,20 @@ pub struct ImportSlotMatch {
 }
 
 fn read_u16_le(buf: &[u8], offset: usize) -> Option<u16> {
-    let bytes: [u8; 2] = buf.get(offset..offset + 2)?.try_into().ok()?;
+    let end = offset.checked_add(2)?;
+    let bytes: [u8; 2] = buf.get(offset..end)?.try_into().ok()?;
     Some(u16::from_le_bytes(bytes))
 }
 
 fn read_u32_le(buf: &[u8], offset: usize) -> Option<u32> {
-    let bytes: [u8; 4] = buf.get(offset..offset + 4)?.try_into().ok()?;
+    let end = offset.checked_add(4)?;
+    let bytes: [u8; 4] = buf.get(offset..end)?.try_into().ok()?;
     Some(u32::from_le_bytes(bytes))
 }
 
 fn read_u64_le(buf: &[u8], offset: usize) -> Option<u64> {
-    let bytes: [u8; 8] = buf.get(offset..offset + 8)?.try_into().ok()?;
+    let end = offset.checked_add(8)?;
+    let bytes: [u8; 8] = buf.get(offset..end)?.try_into().ok()?;
     Some(u64::from_le_bytes(bytes))
 }
 
@@ -114,7 +117,10 @@ pub fn find_all_iat_slot_rvas_matching<F: Fn(&str) -> bool>(
     };
     let (Some(import_rva), Some(import_size)) = (
         read_u32_le(image, import_dir_offset).map(|v| v as usize),
-        read_u32_le(image, import_dir_offset + 4).map(|v| v as usize),
+        import_dir_offset
+            .checked_add(4)
+            .and_then(|o| read_u32_le(image, o))
+            .map(|v| v as usize),
     ) else {
         return matches;
     };
@@ -122,12 +128,27 @@ pub fn find_all_iat_slot_rvas_matching<F: Fn(&str) -> bool>(
         return matches;
     }
 
+    let Some(import_end) = import_rva.checked_add(import_size) else {
+        return matches;
+    };
     let mut desc_offset = import_rva;
     for _ in 0..256 {
+        let Some(desc_end) = desc_offset.checked_add(20) else {
+            break;
+        };
+        if desc_end > import_end {
+            break;
+        }
         let (Some(orig_first_thunk), Some(name_rva), Some(first_thunk)) = (
             read_u32_le(image, desc_offset).map(|v| v as usize),
-            read_u32_le(image, desc_offset + 12).map(|v| v as usize),
-            read_u32_le(image, desc_offset + 16).map(|v| v as usize),
+            desc_offset
+                .checked_add(12)
+                .and_then(|o| read_u32_le(image, o))
+                .map(|v| v as usize),
+            desc_offset
+                .checked_add(16)
+                .and_then(|o| read_u32_le(image, o))
+                .map(|v| v as usize),
         ) else {
             break;
         };
@@ -165,7 +186,10 @@ pub fn find_all_iat_slot_rvas_matching<F: Fn(&str) -> bool>(
                         if let Some(func_name) = read_cstr(image, name_offset, 256) {
                             if func_name == target_func {
                                 if let Some(iat_entry_rva) = first_thunk.checked_add(idx * 8) {
-                                    if image.get(iat_entry_rva..iat_entry_rva + 8).is_some() {
+                                    if iat_entry_rva
+                                        .checked_add(8)
+                                        .is_some_and(|end| image.get(iat_entry_rva..end).is_some())
+                                    {
                                         matches.push(ImportSlotMatch {
                                             dll_name: dll_name.clone(),
                                             func_name,

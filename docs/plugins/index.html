@@ -1,0 +1,499 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; base-uri 'none'; form-action 'none';" />
+  <meta name="referrer" content="no-referrer" />
+  <title>Документация плагинов — LocalMulti</title>
+  <link rel="stylesheet" href="../site.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <a class="brand" href="../">
+        <span class="brand-mark" aria-hidden="true">L</span>
+        <span>LocalMulti</span>
+        <span class="version-pill">Plugins v1</span>
+      </a>
+      <nav class="nav-links" aria-label="Навигация документации">
+        <a href="../">Главная</a>
+        <a class="active" href="./">Плагины (Dev)</a>
+        <a href="https://github.com/Darirok2/LocalMulti/tree/main/examples/plugins" rel="noopener noreferrer">Примеры</a>
+        <a href="https://github.com/Darirok2/LocalMulti/tree/main/schemas" rel="noopener noreferrer">JSON-схемы</a>
+        <a href="https://github.com/Darirok2/LocalMulti" rel="noopener noreferrer">GitHub</a>
+      </nav>
+    </div>
+  </header>
+
+  <div class="docs-layout">
+    <aside class="docs-sidebar" aria-label="Оглавление">
+      <p class="sidebar-title">Содержание</p>
+      <nav class="sidebar-nav">
+        <a class="active" href="#overview">1. Как устроены плагины</a>
+        <a href="#quickstart">2. Быстрый старт за 5 минут</a>
+        <a href="#manifest">3. Манифест plugin.json</a>
+        <a href="#declarative">4. Рецепты, темы и локали</a>
+        <a href="#workers">5. Воркеры JSON-RPC 2.0</a>
+        <a href="#uinode">6. Виджеты UiNode</a>
+        <a href="#permissions">7. Права и песочница</a>
+        <a href="#registry">8. Каталог registry.json</a>
+        <a href="#examples">9. Примеры и чек-лист</a>
+      </nav>
+    </aside>
+
+    <main class="docs-content">
+      <div class="docs-hero">
+        <div class="hero-badges">
+          <span class="badge badge-low">API v1</span>
+          <span class="badge badge-ok">Zero-Overwrite</span>
+          <span class="badge badge-ok">Strict CSP</span>
+          <span class="badge">JSON-RPC 2.0</span>
+        </div>
+        <h1>Разработка плагинов для LocalMulti</h1>
+        <p>
+          Добавляйте палитры тем, переводы, рецепты запуска игр, хуки жизненного цикла,
+          безопасные виджеты в UI/оверлее и альтернативные сетевые мосты без пересборки лаунчера.
+        </p>
+      </div>
+
+      <!-- 1. Overview -->
+      <section id="overview" class="doc-section">
+        <h2>1. Как устроены плагины</h2>
+        <p>Плагин — это обычный ZIP-архив с расширением <code>.lmplugin</code> (или <code>.zip</code>), который распаковывается в <code>%LOCALAPPDATA%\LocalMulti\plugins\&lt;plugin-id&gt;\</code>. В системе два уровня расширений:</p>
+        <div class="two-col">
+          <div class="info-card">
+            <h3>Уровень 1 — Декларативный (без кода)</h3>
+            <p>Только JSON-файлы: рецепты совместимости (<code>recipe.json</code>), темы оформления (<code>theme.json</code>) и словари локализации (<code>locales/*.json</code>). Права уровня <code>green</code> — включаются сразу без подтверждения.</p>
+          </div>
+          <div class="info-card">
+            <h3>Уровень 2 — Воркер JSON-RPC 2.0</h3>
+            <p>Отдельный процесс на любом языке (Rust, Python, Go, PowerShell), общающийся с лаунчером построчно по <code>stdio</code>. Поддерживает хуки запуска, безопасные виджеты <code>UiNode</code>, сменные мосты и туннели.</p>
+          </div>
+        </div>
+        <div class="callout">
+          <strong>Почему не DLL-плагины для логики UI?</strong> Отдельный процесс изолирует сбои, не требует совпадения версии компилятора и не пускает сторонний JavaScript в WebView (строгий CSP <code>default-src 'self'</code>).
+        </div>
+      </section>
+
+      <!-- 2. Quickstart -->
+      <section id="quickstart" class="doc-section">
+        <h2>2. Быстрый старт за 5 минут</h2>
+        <p>Сделаем минимальный плагин с собственной темой и проверим его прямо в LocalMulti:</p>
+        <ol>
+          <li>Создайте папку <code>my-theme-plugin\</code>.</li>
+          <li>Добавьте в неё <code>plugin.json</code> и <code>theme.json</code> из примеров ниже.</li>
+          <li>Упакуйте содержимое папки в ZIP и переименуйте в <code>my-theme-plugin.lmplugin</code>.</li>
+          <li>Откройте <strong>Настройки → Плагины → Установить (.lmplugin)</strong> и выберите архив.</li>
+          <li>Включите плагин — тема сразу появится в списке палитр лаунчера и оверлея.</li>
+        </ol>
+
+        <div class="code-wrap">
+          <div class="code-head">
+            <span>PowerShell — упаковка папки в .lmplugin</span>
+            <button class="copy-btn" type="button">Копировать</button>
+          </div>
+<pre>Compress-Archive -Path ".\my-theme-plugin\*" -DestinationPath ".\my-theme-plugin.zip" -Force
+Move-Item -Path ".\my-theme-plugin.zip" -Destination ".\my-theme-plugin.lmplugin" -Force</pre>
+        </div>
+
+        <div class="code-wrap">
+          <div class="code-head">
+            <span>Структура установленного плагина</span>
+            <button class="copy-btn" type="button">Копировать</button>
+          </div>
+<pre>%LOCALAPPDATA%\LocalMulti\plugins\&lt;plugin-id&gt;\
+  plugin.json       # Обязательный манифест
+  recipe.json       # Рецепт запуска игр (опционально)
+  theme.json        # Палитра #RRGGBB (опционально)
+  locales\ru.json   # Переводы строк (опционально)
+  assets\           # PNG или безопасные SVG (без скриптов)
+  bin\              # Исполняемый воркер или .ps1-скрипт</pre>
+        </div>
+      </section>
+
+      <!-- 3. Manifest -->
+      <section id="manifest" class="doc-section">
+        <h2>3. Манифест <code>plugin.json</code></h2>
+        <p>Полная JSON-схема: <a href="https://github.com/Darirok2/LocalMulti/blob/main/schemas/plugin.schema.json" rel="noopener noreferrer"><code>schemas/plugin.schema.json</code></a>.</p>
+        <div class="code-wrap">
+          <div class="code-head">
+            <span>plugin.json (полный пример)</span>
+            <button class="copy-btn" type="button">Копировать</button>
+          </div>
+<pre>{
+  "api_version": 1,
+  "id": "org.example.my-plugin",
+  "name": "My Awesome Plugin",
+  "version": "1.0.0",
+  "min_launcher_version": "1.0.0",
+  "author": "Community Author",
+  "license": "MIT",
+  "description": "Короткое описание для карточки в Настройках.",
+  "kinds": ["game_recipe", "theme", "locale"],
+  "permissions": ["game.recipe", "ui.theme", "ui.locale"],
+  "contributions": {
+    "recipes": ["recipe.json"],
+    "themes": ["theme.json"],
+    "locales": ["locales/ru.json"],
+    "ui_slots": []
+  },
+  "entrypoint": null
+}</pre>
+        </div>
+
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr><th>Поле</th><th>Тип</th><th>Описание</th></tr>
+            </thead>
+            <tbody>
+              <tr><td><code>api_version</code></td><td>integer</td><td>Всегда <code>1</code> для текущей ветки v1.x.</td></tr>
+              <tr><td><code>id</code></td><td>string</td><td>Уникальный ID (reverse-DNS, например <code>org.example.my-plugin</code>).</td></tr>
+              <tr><td><code>version</code></td><td>string</td><td>Семантическая версия (<code>1.0.0</code>).</td></tr>
+              <tr><td><code>kinds</code></td><td>array</td><td>Типы возможностей: <code>game_recipe</code>, <code>theme</code>, <code>locale</code>, <code>launch_hook</code>, <code>ui_extension</code>, <code>bridge_provider</code>, <code>tunnel_provider</code>.</td></tr>
+              <tr><td><code>permissions</code></td><td>array</td><td>Явно запрашиваемые права (см. раздел 7).</td></tr>
+              <tr><td><code>entrypoint</code></td><td>object | null</td><td>Точка входа воркера из <code>bin/</code>. Для декларативных плагинов — <code>null</code>.</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <!-- 4. Declarative -->
+      <section id="declarative" class="doc-section">
+        <h2>4. Рецепты, темы и локали (Уровень 1)</h2>
+
+        <h3><code>recipe.json</code> — совместимость игр</h3>
+        <p>Позволяет задать аргументы запуска, исключения IAT-перехвата и алиасы интерфейсов для конкретных игр. Схема: <a href="https://github.com/Darirok2/LocalMulti/blob/main/schemas/recipe.schema.json" rel="noopener noreferrer"><code>schemas/recipe.schema.json</code></a>.</p>
+        <p><strong>Приоритет при конфликтах:</strong> <code>настройки игрока</code> &gt; <code>включённые плагины</code> &gt; <code>встроенные правила ядра</code>.</p>
+        <div class="code-wrap">
+          <div class="code-head">
+            <span>recipe.json</span>
+            <button class="copy-btn" type="button">Копировать</button>
+          </div>
+<pre>{
+  "schema_version": 1,
+  "id": "dx12-agility-safe-iat",
+  "match": {
+    "steam_app_ids": [],
+    "exe_names": [],
+    "engines": ["Unity"],
+    "files_present": ["D3D12/D3D12Core.dll"]
+  },
+  "launch": {
+    "extra_args": [],
+    "extra_env": {},
+    "disable_overlay": true,
+    "skip_iat_modules": ["D3D12Core.dll", "DSTORAGE.dll"]
+  },
+  "bridge": {
+    "preferred_provider": null,
+    "abi_aliases": {},
+    "extra_settings": {
+      "disable_achievement_notification": 1
+    }
+  },
+  "saves": { "paths": [] },
+  "mods": { "loader": null },
+  "notes": "Отключает экспериментальный GPU-оверлей на играх с DX12 Agility SDK."
+}</pre>
+        </div>
+
+        <h3><code>theme.json</code> — палитра оформления</h3>
+        <p>Все цвета — строго в формате <code>#RRGGBB</code>. Тема автоматически применяется и к главному окну, и к внешнему оверлею (<code>theme_preset: "plugin:&lt;id&gt;"</code>). Схема: <a href="https://github.com/Darirok2/LocalMulti/blob/main/schemas/theme.schema.json" rel="noopener noreferrer"><code>schemas/theme.schema.json</code></a>.</p>
+        <div class="code-wrap">
+          <div class="code-head">
+            <span>theme.json</span>
+            <button class="copy-btn" type="button">Копировать</button>
+          </div>
+<pre>{
+  "schema_version": 1,
+  "id": "nord-night",
+  "name": "Nord Night",
+  "tokens": {
+    "bg": "#151922",
+    "surface": "#1C222E",
+    "surface_alt": "#232B3A",
+    "border": "#303A4F",
+    "text": "#E6EDF7",
+    "text_muted": "#9AA7BD",
+    "accent": "#5E9EFF",
+    "accent_hover": "#7AB0FF",
+    "ok": "#3FD18B",
+    "warn": "#F0B44C",
+    "danger": "#F06565"
+  }
+}</pre>
+        </div>
+
+        <h3><code>locales/*.json</code> — локализация</h3>
+        <p>Простой JSON-словарь пар <code>"ключ": "перевод"</code>. Схема: <a href="https://github.com/Darirok2/LocalMulti/blob/main/schemas/locale.schema.json" rel="noopener noreferrer"><code>schemas/locale.schema.json</code></a>.</p>
+        <div class="code-wrap">
+          <div class="code-head">
+            <span>locales/ru.json</span>
+            <button class="copy-btn" type="button">Копировать</button>
+          </div>
+<pre>{
+  "schema_version": 1,
+  "locale": "ru",
+  "strings": {
+    "plugin.status.ready": "Готово к запуску"
+  }
+}</pre>
+        </div>
+      </section>
+
+      <!-- 5. Workers -->
+      <section id="workers" class="doc-section">
+        <h2>5. Воркеры JSON-RPC 2.0 (Уровень 2)</h2>
+        <p>Воркер запускается как дочерний процесс под Win32 <code>JobObject</code> (<code>KILL_ON_JOB_CLOSE</code>). Обмен идёт построчно в UTF-8 через <code>stdin</code> / <code>stdout</code> (лимит строки — <code>1 МиБ</code>), а весь <code>stderr</code> пишется в <code>%LOCALAPPDATA%\LocalMulti\logs\plugins\&lt;id&gt;.log</code>.</p>
+        <p>В <code>entrypoint.command</code> разрешены только бинарники внутри <code>bin/</code> плагина или ограниченный вызов <code>powershell.exe -NoProfile -File bin/worker.ps1</code> (без <code>-Command</code>, <code>-EncodedCommand</code> и UNC-путей). Для хранения данных используйте переменную окружения <code>LOCALMULTI_PLUGIN_DATA_DIR</code>.</p>
+
+        <div class="code-wrap">
+          <div class="code-head">
+            <span>entrypoint в plugin.json</span>
+            <button class="copy-btn" type="button">Копировать</button>
+          </div>
+<pre>"entrypoint": {
+  "command": "powershell.exe",
+  "args": ["-NoProfile", "-File", "bin/worker.ps1"],
+  "protocol": "jsonrpc2"
+}</pre>
+        </div>
+
+        <h3>Минимальный <code>LaunchHook</code>-воркер</h3>
+        <p>Реализуйте методы <code>plugin.init</code>, <code>plugin.shutdown</code> и нужные фазы: <code>hook.before_launch</code>, <code>hook.after_launch</code>, <code>hook.on_game_exit</code>.</p>
+
+        <div data-lang-group="hook">
+          <div class="lang-tabs" role="tablist">
+            <button class="lang-tab active" type="button" data-lang-tab="ps">PowerShell</button>
+            <button class="lang-tab" type="button" data-lang-tab="py">Python</button>
+          </div>
+          <div class="lang-panel active" data-lang-panel="ps">
+            <div class="code-wrap">
+              <div class="code-head">
+                <span>bin/worker.ps1</span>
+                <button class="copy-btn" type="button">Копировать</button>
+              </div>
+<pre>[Console]::InputEncoding = [System.Text.Encoding]::UTF8
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+
+function Send-Result($id, $result) {
+    $line = @{ jsonrpc = "2.0"; id = $id; result = $result } | ConvertTo-Json -Compress -Depth 6
+    [Console]::Out.WriteLine($line)
+    [Console]::Out.Flush()
+}
+
+while ($null -ne ($raw = [Console]::In.ReadLine())) {
+    if ([string]::IsNullOrWhiteSpace($raw)) { continue }
+    $req = $raw | ConvertFrom-Json
+    switch ([string]$req.method) {
+        "plugin.init"     { Send-Result $req.id @{ ok = $true } }
+        "plugin.shutdown" { Send-Result $req.id @{ ok = $true }; break }
+        "hook.before_launch" {
+            Send-Result $req.id @{
+                ok = $true
+                extra_args = @()
+                extra_env = @{}
+                message = "Hook ready"
+                warnings = @()
+            }
+        }
+        "hook.after_launch" { Send-Result $req.id @{ ok = $true; extra_args = @(); extra_env = @{}; warnings = @() } }
+        "hook.on_game_exit" { Send-Result $req.id @{ ok = $true; extra_args = @(); extra_env = @{}; warnings = @() } }
+        default {
+            $err = @{ jsonrpc = "2.0"; id = $req.id; error = @{ code = -32601; message = "Method not found" } } | ConvertTo-Json -Compress
+            [Console]::Out.WriteLine($err)
+            [Console]::Out.Flush()
+        }
+    }
+}</pre>
+            </div>
+          </div>
+          <div class="lang-panel" data-lang-panel="py">
+            <div class="code-wrap">
+              <div class="code-head">
+                <span>bin/worker.py (собрать в .exe или запускать из bin/)</span>
+                <button class="copy-btn" type="button">Копировать</button>
+              </div>
+<pre>import json, sys
+
+def send(req_id, result):
+    sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": req_id, "result": result}) + "\n")
+    sys.stdout.flush()
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    req = json.loads(line)
+    req_id, method = req.get("id"), req.get("method")
+    if method == "plugin.init":
+        send(req_id, {"ok": True})
+    elif method == "plugin.shutdown":
+        send(req_id, {"ok": True})
+        break
+    elif method in ("hook.before_launch", "hook.after_launch", "hook.on_game_exit"):
+        send(req_id, {
+            "ok": True,
+            "extra_args": [],
+            "extra_env": {},
+            "message": f"Handled {method}",
+            "warnings": [],
+        })
+    else:
+        err = {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32601, "message": "Method not found"}}
+        sys.stdout.write(json.dumps(err) + "\n")
+        sys.stdout.flush()</pre>
+            </div>
+          </div>
+        </div>
+
+        <h3>Другие контракты воркера</h3>
+        <ul>
+          <li><code>BridgeProvider</code> — метод <code>bridge.prepare_runtime</code> возвращает <code>{"dll_path": "...", "file_redirects": {}, "extra_env": {}}</code>. Сетевой обмен с демоном описан в <a href="https://github.com/Darirok2/LocalMulti/blob/main/docs/SHIM_IPC.md" rel="noopener noreferrer"><code>docs/SHIM_IPC.md</code></a>.</li>
+          <li><code>TunnelProvider</code> — методы <code>tunnel.start_host</code>, <code>tunnel.start_client</code>, <code>tunnel.stop</code>.</li>
+        </ul>
+      </section>
+
+      <!-- 6. UiNode -->
+      <section id="uinode" class="doc-section">
+        <h2>6. Декларативные виджеты <code>UiNode</code></h2>
+        <p>Чтобы встроить свои кнопки, переключатели или бейджи в лаунчер и внешний оверлей, объявите нужные слоты в <code>contributions.ui_slots</code> и добавьте право <code>ui.slots</code>.</p>
+        <ul>
+          <li><strong>Слоты главного окна:</strong> <code>library.toolbar</code>, <code>game.actions</code>, <code>game.diagnostics</code>, <code>lobby.panel</code>, <code>settings.tab</code>.</li>
+          <li><strong>Слоты оверлея:</strong> <code>overlay.actions</code>, <code>overlay.widgets</code>, <code>overlay.notifications</code>.</li>
+          <li><strong>Типы узлов:</strong> <code>group</code>, <code>text</code>, <code>badge</code>, <code>button</code>, <code>toggle</code>, <code>input</code>, <code>select</code>, <code>progress</code>, <code>kv_list</code>.</li>
+        </ul>
+        <div class="code-wrap">
+          <div class="code-head">
+            <span>Ответ на ui.render_slot</span>
+            <button class="copy-btn" type="button">Копировать</button>
+          </div>
+<pre>{
+  "jsonrpc": "2.0",
+  "id": 2,
+  "result": [
+    {
+      "type": "toggle",
+      "id": "demo_toggle",
+      "label": "Демо-режим виджета",
+      "checked": true,
+      "action": "toggle_demo"
+    }
+  ]
+}</pre>
+        </div>
+        <p>При взаимодействии пользователя ядро вызывает <code>ui.invoke_action</code> с параметрами <code>{"action_id": "toggle_demo", "values": {"checked": false}}</code>.</p>
+      </section>
+
+      <!-- 7. Permissions -->
+      <section id="permissions" class="doc-section">
+        <h2>7. Права и песочница безопасности</h2>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr><th>Право</th><th>Риск</th><th>Что разрешает</th></tr>
+            </thead>
+            <tbody>
+              <tr><td><code>ui.theme</code></td><td><span class="badge badge-ok">green</span></td><td>Регистрация палитр <code>theme.json</code></td></tr>
+              <tr><td><code>ui.locale</code></td><td><span class="badge badge-ok">green</span></td><td>Добавление переводов <code>locales/*.json</code></td></tr>
+              <tr><td><code>game.recipe</code></td><td><span class="badge badge-ok">green</span></td><td>Аргументы запуска, <code>skip_iat_modules</code>, <code>abi_aliases</code>, пути сейвов</td></tr>
+              <tr><td><code>ui.slots</code></td><td><span class="badge badge-low">low</span></td><td>Декларативные <code>UiNode</code> элементы в разрешённых слотах</td></tr>
+              <tr><td><code>plugin.storage</code></td><td><span class="badge badge-low">low</span></td><td>Личная папка <code>LOCALMULTI_PLUGIN_DATA_DIR</code></td></tr>
+              <tr><td><code>bridge.provider</code></td><td><span class="badge badge-medium">medium</span></td><td>Регистрация альтернативного LAN-моста</td></tr>
+              <tr><td><code>process.spawn</code></td><td><span class="badge badge-elevated">elevated</span></td><td>Запуск воркера из <code>bin/</code> под <code>JobObject</code> (нужно согласие)</td></tr>
+              <tr><td><code>network.local</code></td><td><span class="badge badge-elevated">elevated</span></td><td>Локальные сокеты (LAN / loopback)</td></tr>
+              <tr><td><code>network.internet</code></td><td><span class="badge badge-high">high</span></td><td>Внешние сетевые подключения</td></tr>
+            </tbody>
+          </table>
+        </div>
+        <div class="callout callout-warn">
+          <strong>Жёсткие ограничения ядра:</strong>
+          в <code>extra_env</code> заблокированы <code>LOCALMULTI_*</code>, <code>PATH</code>, <code>COMSPEC</code>, <code>COR_PROFILER</code>, <code>DOTNET_STARTUP_HOOKS</code>, <code>LD_PRELOAD</code> и <code>DOORSTOP_*</code>;
+          запись в папку игры запрещена двусторонней проверкой путей; SVG с <code>&lt;script&gt;</code>, событиями <code>on*</code>, <code>&lt;animate&gt;</code> и внешними URL отклоняются;
+          при проблемах лаунчер можно запустить с флагом <code>--safe-mode</code>.
+        </div>
+      </section>
+
+      <!-- 8. Registry -->
+      <section id="registry" class="doc-section">
+        <h2>8. Децентрализованный каталог <code>registry.json</code></h2>
+        <p>Пользователь может вручную подписаться на любой HTTPS-каталог в <strong>Настройки → Плагины</strong> (автоматических фоновых запросов нет). Если указан <code>public_key_hex</code>, каждый пакет обязан иметь валидную подпись <code>Ed25519</code> (<code>signature_hex</code>, 128 hex-символов).</p>
+        <p>Схема: <a href="https://github.com/Darirok2/LocalMulti/blob/main/schemas/registry.schema.json" rel="noopener noreferrer"><code>schemas/registry.schema.json</code></a>.</p>
+        <div class="code-wrap">
+          <div class="code-head">
+            <span>registry.json</span>
+            <button class="copy-btn" type="button">Копировать</button>
+          </div>
+<pre>{
+  "schema_version": 1,
+  "name": "Community Plugins",
+  "public_key_hex": "",
+  "packages": [
+    {
+      "id": "org.example.dx12-compat-pack",
+      "name": "DX12 Agility Compat & Nord Theme",
+      "version": "1.0.0",
+      "description": "Рецепт совместимости для DX12 Agility SDK и тема Nord Night.",
+      "sha256": "&lt;64 hex sha256&gt;",
+      "signature_hex": "",
+      "mirrors": [
+        "https://github.com/org/repo/releases/download/v1.0.0/dx12-compat-pack.lmplugin",
+        "https://codeberg.org/org/repo/releases/download/v1.0.0/dx12-compat-pack.lmplugin"
+      ]
+    }
+  ]
+}</pre>
+        </div>
+      </section>
+
+      <!-- 9. Examples -->
+      <section id="examples" class="doc-section">
+        <h2>9. Готовые примеры и чек-лист публикации</h2>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr><th>Пример</th><th>Что показывает</th></tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><a href="https://github.com/Darirok2/LocalMulti/tree/main/examples/plugins/dx12-compat-recipe" rel="noopener noreferrer"><code>examples/plugins/dx12-compat-recipe/</code></a></td>
+                <td>Декларативный пакет: <code>recipe.json</code> + <code>theme.json</code> + <code>locales/ru.json</code> (уровень <code>green</code>).</td>
+              </tr>
+              <tr>
+                <td><a href="https://github.com/Darirok2/LocalMulti/tree/main/examples/plugins/session-hook-demo" rel="noopener noreferrer"><code>examples/plugins/session-hook-demo/</code></a></td>
+                <td>Эталонный JSON-RPC 2.0 <code>LaunchHook</code> воркер (<code>before_launch</code>, <code>after_launch</code>, <code>on_game_exit</code>).</td>
+              </tr>
+              <tr>
+                <td><a href="https://github.com/Darirok2/LocalMulti/tree/main/examples/plugins/status-widget-demo" rel="noopener noreferrer"><code>examples/plugins/status-widget-demo/</code></a></td>
+                <td>Безопасные декларативные <code>UiNode</code> виджеты в <code>game.actions</code> и <code>overlay.widgets</code>.</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+        <h3>Чек-лист перед публикацией</h3>
+        <ul>
+          <li>В <code>plugin.json</code> указан уникальный <code>id</code>, минимальный набор <code>permissions</code> и актуальная <code>version</code>.</li>
+          <li>Воркер корректно отвечает на <code>plugin.init</code> и <code>plugin.shutdown</code> и не пишет в папку игры.</li>
+          <li>Архив <code>.lmplugin</code> проверен в лаунчере, а для <code>registry.json</code> посчитан реальный <code>sha256</code> (и <code>signature_hex</code> при использовании ключа).</li>
+        </ul>
+      </section>
+    </main>
+  </div>
+
+  <footer class="footer">
+    <div class="footer-inner">
+      <span>LocalMulti · Документация разработчиков плагинов</span>
+      <div class="footer-links">
+        <a href="../">Главная</a>
+        <a href="https://github.com/Darirok2/LocalMulti/blob/main/docs/PLUGINS.md" rel="noopener noreferrer">PLUGINS.md</a>
+        <a href="https://github.com/Darirok2/LocalMulti/blob/main/docs/SHIM_IPC.md" rel="noopener noreferrer">SHIM_IPC.md</a>
+        <a href="https://github.com/Darirok2/LocalMulti" rel="noopener noreferrer">GitHub</a>
+      </div>
+    </div>
+  </footer>
+
+  <script src="../site.js" defer></script>
+</body>
+</html>

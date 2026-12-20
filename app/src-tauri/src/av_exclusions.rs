@@ -99,7 +99,12 @@ fn broad_roots() -> Vec<String> {
 /// Validates one folder for a Defender path exclusion.
 pub fn validate_exclusion_dir(path: &Path) -> Result<PathBuf, String> {
     let text = normalize_text(&strip_verbatim(path));
-    if text.is_empty() || text.chars().any(char::is_control) || text.contains('"') {
+    if text.is_empty()
+        || text.chars().any(char::is_control)
+        || text
+            .chars()
+            .any(|c| matches!(c, '"' | '*' | '?' | '%' | '<' | '>' | '|'))
+    {
         return Err("Некорректный путь для исключения антивируса".to_string());
     }
     if text.starts_with(r"\\") {
@@ -124,6 +129,15 @@ pub fn validate_exclusion_dir(path: &Path) -> Result<PathBuf, String> {
     if broad_roots().iter().any(|r| r == &lower) {
         return Err(format!(
             "Папка {text} слишком общая для исключения. Переместите LocalMulti в отдельную папку и повторите."
+        ));
+    }
+    let sys_root =
+        normalize_text(&std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string()))
+            .to_lowercase();
+    let sys_prefix = format!(r"{sys_root}\");
+    if !sys_root.is_empty() && (lower == sys_root || lower.starts_with(&sys_prefix)) {
+        return Err(format!(
+            "Нельзя добавлять системную папку Windows в исключения антивируса: {text}"
         ));
     }
     Ok(pb)
@@ -162,8 +176,9 @@ pub fn manual_hint(paths: &[PathBuf]) -> String {
     )
 }
 
-fn ps_quote(s: &str) -> String {
-    format!("'{}'", s.replace('\'', "''"))
+fn ps_utf8_base64_expr(s: &str) -> String {
+    let b64 = base64_std(s.as_bytes());
+    format!("([System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('{b64}')))")
 }
 
 /// Script executed in the elevated PowerShell. Exit codes are mapped in
@@ -171,7 +186,7 @@ fn ps_quote(s: &str) -> String {
 pub fn build_elevated_script(paths: &[PathBuf]) -> String {
     let list = paths
         .iter()
-        .map(|p| ps_quote(&p.to_string_lossy()))
+        .map(|p| ps_utf8_base64_expr(&p.to_string_lossy()))
         .collect::<Vec<_>>()
         .join(",");
     [
@@ -321,7 +336,12 @@ pub fn add_defender_exclusions(paths: &[PathBuf]) -> Result<AvExclusionOutcome, 
 pub fn open_defender_settings() -> Result<(), String> {
     #[cfg(windows)]
     {
-        std::process::Command::new("explorer.exe")
+        let explorer = std::env::var("SystemRoot")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .map(|root| format!(r"{root}\explorer.exe"))
+            .unwrap_or_else(|| r"C:\Windows\explorer.exe".to_string());
+        std::process::Command::new(explorer)
             .arg("windowsdefender://threatsettings")
             .creation_flags(CREATE_NO_WINDOW)
             .spawn()
@@ -355,6 +375,10 @@ mod tests {
         assert!(validate_exclusion_dir(Path::new(r"D:\Games\..\LocalMulti")).is_err());
         assert!(validate_exclusion_dir(Path::new("D:\\Bad\u{7}Dir")).is_err());
         assert!(validate_exclusion_dir(Path::new(r#"D:\Bad"Quote"#)).is_err());
+        assert!(validate_exclusion_dir(Path::new(r"D:\Wild*Card")).is_err());
+        assert!(validate_exclusion_dir(Path::new(r"D:\Wild?Card")).is_err());
+        assert!(validate_exclusion_dir(Path::new(r"D:\Env%VAR%")).is_err());
+        assert!(validate_exclusion_dir(Path::new(r"C:\Windows\System32")).is_err());
         assert!(validate_exclusion_dir(Path::new(r"D:\Apps\LocalMulti\")).is_ok());
         assert!(validate_exclusion_dir(Path::new(r"\\?\D:\Apps\LocalMulti")).is_ok());
     }
@@ -374,11 +398,12 @@ mod tests {
     fn elevated_script_only_adds_path_exclusions() {
         let script = build_elevated_script(&[
             PathBuf::from(r"D:\Игры\Local Multi"),
-            PathBuf::from(r"D:\It's\LocalMulti"),
+            PathBuf::from("D:\\It\u{2019}s; Start-Process calc; #\\LocalMulti"),
         ]);
         assert!(script.contains("Add-MpPreference -ExclusionPath $paths"));
-        assert!(script.contains(r"'D:\Игры\Local Multi'"));
-        assert!(script.contains(r"'D:\It''s\LocalMulti'"));
+        assert!(script.contains("FromBase64String('"));
+        assert!(!script.contains("Start-Process calc"));
+        assert!(!script.contains('\u{2019}'));
         assert!(!script.contains("ExclusionProcess"));
         assert!(!script.contains("Set-MpPreference"));
         assert!(!script.contains("Remove-MpPreference"));

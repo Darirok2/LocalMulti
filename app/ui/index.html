@@ -149,9 +149,22 @@
         </div>
         <div class="library-actions">
           <input id="librarySearchInput" type="text" placeholder="Поиск игры…" />
+          <button id="openHistoryBtn" class="btn btn-secondary btn-sm" type="button" title="Журнал каток и локальный список друзей">Журнал и друзья</button>
           <button id="autoDiscoverBtn" class="btn btn-primary btn-sm" type="button">Найти из магазинов</button>
           <button id="libraryScanBtn" class="btn btn-secondary btn-sm" type="button">+ Папка с играми</button>
           <button id="addSingleGameBtn" class="btn btn-secondary btn-sm pro-only" type="button">+ Одна игра</button>
+        </div>
+      </div>
+
+      <div id="libRepeatBar" class="card lib-repeat-bar hidden">
+        <div class="lib-repeat-meta">
+          <span class="badge badge-accent">Прошлая катка</span>
+          <strong id="libRepeatTitle">Игра</strong>
+          <span id="libRepeatSub" class="muted"></span>
+        </div>
+        <div class="btn-row">
+          <button id="libRepeatBtn" class="btn btn-success btn-sm" type="button">▶ Повторить катку</button>
+          <button id="libRepeatOpenHistoryBtn" class="btn btn-secondary btn-sm" type="button">Журнал</button>
         </div>
       </div>
 
@@ -192,6 +205,7 @@
               <div id="sgPosterFallback" class="side-poster-fallback"></div>
               <img id="sgCoverImg" class="side-poster-img hidden" alt="" />
               <div class="side-poster-fade"></div>
+              <button id="sgQuickCoverBtn" class="poster-cover-btn" type="button" title="Загрузить свою обложку">Обложка</button>
               <div id="sgTitle" class="side-poster-title">Игра</div>
             </div>
             <div class="side-body">
@@ -200,6 +214,7 @@
                 <span id="sgZeroBadge" class="badge badge-ok">Zero-Overwrite</span>
                 <span id="sgAntiCheatBadge" class="badge badge-err hidden">Античит</span>
               </div>
+              <div id="sgTechBadges" class="side-tech-badges"></div>
 
               <div class="cta-row-b">
                 <button id="sgLaunchBtn" class="btn btn-success btn-lg" type="button">▶ Запустить игру</button>
@@ -207,6 +222,8 @@
                   <button id="sgMoreBtn" class="btn btn-more" type="button" title="Дополнительные действия">•••</button>
                   <div id="sgMoreMenu" class="more-popover hidden">
                     <button id="sgRescanBtn" class="popover-item" type="button">Обновить карточку</button>
+                    <button id="sgUploadCoverBtn" class="popover-item" type="button">Загрузить обложку…</button>
+                    <button id="sgClearCoverBtn" class="popover-item hidden" type="button">Сбросить обложку</button>
                     <button id="sgOpenFolderBtn" class="popover-item" type="button">Открыть папку игры</button>
                     <button id="sgRemoveBtn" class="popover-item popover-danger" type="button">Убрать из списка</button>
                   </div>
@@ -245,11 +262,49 @@
                   <span>Сохранения мира</span>
                   <button id="sgPickSaveBtn" class="btn-link btn-xs" type="button" title="Указать папку сохранений вручную">Папка…</button>
                 </div>
+                <div class="save-slot-row">
+                  <select id="sgSaveSlotSelect" class="save-slot-select" title="Слот сохранения (отдельный мир для разных компаний)"></select>
+                  <button id="sgNewSlotBtn" class="btn btn-sm btn-compact" type="button" title="Создать новый слот мира">+ Слот</button>
+                  <button id="sgDelSlotBtn" class="btn btn-sm btn-compact hidden" type="button" title="Удалить неактивный слот">×</button>
+                </div>
+                <div id="sgNewSlotForm" class="save-slot-create hidden">
+                  <input id="sgNewSlotNameInput" type="text" maxlength="40" placeholder="Название мира…" />
+                  <button id="sgNewSlotCreateConfirmBtn" class="btn btn-primary btn-sm" type="button">OK</button>
+                  <button id="sgNewSlotCreateCancelBtn" class="btn btn-secondary btn-sm" type="button">✕</button>
+                </div>
                 <div id="sgSaveTime" class="mono side-save-meta">Нет сохранённых бэкапов</div>
                 <div class="btn-row-2">
                   <button id="sgSaveBtn" class="btn btn-sm" type="button">Сохранить</button>
                   <button id="sgRestoreBtn" class="btn btn-sm" type="button">Откатить</button>
                 </div>
+                <label class="side-check-row" title="Автоматически публиковать обновлённый мир друзьям при выходе хоста из игры">
+                  <input id="chkAsyncCoopRelay" type="checkbox" />
+                  <span>Эстафета мира при выходе</span>
+                </label>
+              </div>
+
+              <div class="side-divider"></div>
+
+              <div class="side-block">
+                <div class="side-block-head">
+                  <span>Движок LAN-моста</span>
+                </div>
+                <select id="selGameBridgeEngine" class="save-slot-select" title="Выбор движка локального сетевого моста">
+                  <option value="auto">Авто (gbe_fork / внешний EOS)</option>
+                  <option value="external_gbe">Внешний gbe_fork (Steam)</option>
+                  <option value="builtin_sw">Встроенный Rust-движок Steam (эксперим.)</option>
+                  <option value="builtin_eos">Встроенный Rust-движок EOS (эксперим.)</option>
+                </select>
+                <div id="pluginSlotGameActions" class="plugin-slot hidden"></div>
+              </div>
+
+              <div class="side-divider"></div>
+
+              <div class="side-block">
+                <button id="sgAchievementsBtn" class="btn btn-sm btn-secondary ach-open-btn" type="button">
+                  <span>Достижения</span>
+                  <span id="sgAchievementsBadge" class="badge badge-muted mono">0/0</span>
+                </button>
               </div>
             </div>
           </aside>
@@ -350,11 +405,34 @@
                 <h3>Участники сессии (<span id="sgPeersCount">0</span>)</h3>
                 <span id="sgPeersCompatBadge" class="badge badge-ok">Ожидание</span>
               </div>
+              <div class="ready-toolbar">
+                <div class="ready-left">
+                  <button id="sgReadyBtn" class="btn btn-sm btn-secondary" type="button">Готов</button>
+                  <label id="sgAutoJoinWrap" class="ready-check-label">
+                    <input id="chkAutoJoinLobby" type="checkbox" checked />
+                    <span>Авто-вход в лобби</span>
+                  </label>
+                </div>
+                <button id="sgSyncStartBtn" class="btn btn-success btn-sm hidden" type="button">▶ Синхронный старт</button>
+              </div>
               <div id="sgSyncBanner" class="alert alert-warn hidden">
                 <span id="sgSyncBannerText"></span>
                 <button id="sgSyncModsBtn" class="btn btn-primary btn-sm" type="button">Синхронизировать моды</button>
               </div>
               <div id="sgPeersGrid" class="peer-card-list"></div>
+            </div>
+
+            <!-- Simple Mode: Room Mini-Chat Card -->
+            <div id="sgChatCard" class="card sg-chat-card hidden">
+              <div class="card-header-row">
+                <h3>Чат комнаты</h3>
+                <button id="sgShareConfigBtn" class="btn-link btn-xs" type="button">Отправить конфиг другу</button>
+              </div>
+              <div id="sgChatList" class="room-chat-list"></div>
+              <form id="sgChatForm" class="room-chat-form">
+                <input id="sgChatInput" type="text" maxlength="300" placeholder="Написать сообщение участникам…" />
+                <button id="sgChatSendBtn" class="btn btn-primary btn-sm" type="button">Отправить</button>
+              </form>
             </div>
 
             <!-- Simple Mode: Bottom Quick Reconnect Bar -->
@@ -504,7 +582,8 @@
               </div>
 
               <div class="active-room-actions">
-                <button id="copyInviteBtnPro" class="btn btn-primary hidden" type="button">Код LM-…</button>
+                <button id="copyLinkBtnPro" class="btn btn-primary hidden" type="button">Копировать ссылку</button>
+                <button id="copyInviteBtnPro" class="btn btn-secondary hidden" type="button">Код LM-…</button>
                 <button id="shareSaveBtnPro" class="btn btn-secondary hidden" type="button">Передать мир</button>
                 <button id="portholeExposeBtn" class="btn btn-secondary hidden" type="button">Поделиться через Porthole</button>
                 <button id="portholeStopBtn" class="btn btn-secondary hidden" type="button">Закрыть туннель</button>
@@ -724,7 +803,7 @@
         <header class="modal-header">
           <div class="modal-title-row">
             <h2 id="settingsModalTitle">Настройки LocalMulti</h2>
-            <span id="settingsModalVersion" class="badge mono">v0.1.0</span>
+            <span id="settingsModalVersion" class="badge mono">v1.0.0</span>
           </div>
           <button id="closeSettingsBtn" class="btn-close-x" type="button" title="Закрыть">✕</button>
         </header>
@@ -910,7 +989,7 @@
               <div class="card-header-row">
                 <div>
                   <h3>Обновления LocalMulti</h3>
-                  <span id="settingsUpdateStatusText" class="muted">Текущая версия: v0.6.0</span>
+                  <span id="settingsUpdateStatusText" class="muted">Текущая версия: v1.0.0</span>
                 </div>
                 <div class="btn-row">
                   <button id="checkUpdatesNowBtn" class="btn btn-secondary btn-sm" type="button">Проверить сейчас</button>
@@ -933,6 +1012,47 @@
                 <button id="avCopyPathsBtn" class="btn btn-secondary btn-sm" type="button">Копировать пути</button>
               </div>
               <div id="avStatusText" class="mode-desc av-status hidden"></div>
+            </div>
+
+            <div class="card overlay-settings-card">
+              <div class="card-header-row">
+                <div>
+                  <h3>Внешний Rust-оверлей (без GPU-хуков)</h3>
+                  <span class="muted">Отдельное окно поверх игры для чата, лобби и ачивок — автоматически отключает экспериментальный GPU-оверлей gbe_fork.</span>
+                </div>
+              </div>
+              <div class="form-stack">
+                <label class="check-card">
+                  <input id="chkExternalOverlayEnabled" type="checkbox" checked />
+                  <div>
+                    <strong>Включить внешний оверлей LocalMulti</strong>
+                    <div class="mode-desc">Работает в оконном/безрамочном режиме. При Exclusive Fullscreen уведомления и чат доступны в окне лаунчера.</div>
+                  </div>
+                </label>
+                <div class="overlay-select-row">
+                  <label class="field-stack">
+                    <span class="field-label">Горячая клавиша</span>
+                    <select id="selOverlayHotkey">
+                      <option value="shift_tab_and_alt_l">Shift+Tab и Alt+L</option>
+                      <option value="alt_l">Только Alt+L</option>
+                      <option value="shift_tab">Только Shift+Tab</option>
+                    </select>
+                  </label>
+                  <label class="field-stack">
+                    <span class="field-label">Угол уведомлений</span>
+                    <select id="selOverlayToastCorner">
+                      <option value="bottom-right">Снизу справа</option>
+                      <option value="top-right">Сверху справа</option>
+                      <option value="bottom-left">Снизу слева</option>
+                      <option value="top-left">Сверху слева</option>
+                    </select>
+                  </label>
+                </div>
+              </div>
+              <div class="btn-row">
+                <button id="openOverlayNowBtn" class="btn btn-secondary btn-sm" type="button">Открыть оверлей</button>
+                <button id="testOverlayToastBtn" class="btn btn-secondary btn-sm" type="button">Тест ачивки</button>
+              </div>
             </div>
           </section>
 
@@ -989,6 +1109,31 @@
                 <button id="saveTunnelRelaysBtn" class="btn btn-primary btn-sm" type="button">Сохранить релеи</button>
               </div>
             </div>
+
+            <div class="card av-card" id="pluginsSettingsCard">
+              <div class="card-header-row">
+                <div>
+                  <h3>Плагины и децентрализованные каталоги</h3>
+                  <span class="muted">Рецепты игр, темы, воркеры JSON-RPC 2.0 (LaunchHook, TunnelProvider, BridgeProvider). Обновление каталогов только вручную (Zero-Telemetry).</span>
+                </div>
+                <span id="pluginsSafeModeBadge" class="badge badge-ok mono">Обычный режим</span>
+              </div>
+              <div class="btn-row">
+                <input id="pluginPackagePathInput" type="text" class="mono grow" placeholder="Путь к .lmplugin или .zip…" />
+                <button id="pluginInstallBtn" class="btn btn-primary btn-sm" type="button">Установить плагин</button>
+              </div>
+              <div id="pluginsList" class="plugin-list"></div>
+              <div class="side-divider"></div>
+              <div class="field-stack">
+                <span class="field-label">Подписка на каталог registry.json (HTTPS)</span>
+                <div class="btn-row">
+                  <input id="pluginRegistryInput" type="text" class="mono grow" placeholder="https://github.com/org/repo/releases/latest/download/registry.json" />
+                  <button id="pluginAddRegistryBtn" class="btn btn-secondary btn-sm" type="button">Добавить</button>
+                </div>
+              </div>
+              <div id="pluginRegistriesList" class="plugin-list"></div>
+              <div id="pluginsStatusText" class="mode-desc hidden"></div>
+            </div>
           </section>
         </div>
 
@@ -1003,6 +1148,49 @@
             <button id="saveSettingsBtn" class="btn btn-primary btn-sm" type="button">Сохранить и применить</button>
           </div>
         </footer>
+      </div>
+    </div>
+
+    <!-- ACHIEVEMENTS MODAL -->
+    <div id="achievementsModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="achModalTitle">
+      <div class="settings-modal ach-modal">
+        <header class="modal-header">
+          <div class="modal-title-row">
+            <h2 id="achModalTitle">Достижения</h2>
+            <span id="achModalCountBadge" class="badge badge-ok mono">0 / 0</span>
+          </div>
+          <button id="closeAchModalBtn" class="btn-close-x" type="button" title="Закрыть">✕</button>
+        </header>
+        <div class="ach-modal-body">
+          <div class="ach-progress-track">
+            <div id="achModalProgressFill" class="ach-progress-fill"></div>
+          </div>
+          <div id="achModalList" class="ach-modal-list"></div>
+        </div>
+      </div>
+    </div>
+
+    <!-- HISTORY & LOCAL FRIENDS MODAL -->
+    <div id="historyModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="historyModalTitle">
+      <div class="settings-modal ach-modal history-modal">
+        <header class="modal-header">
+          <div class="modal-title-row">
+            <h2 id="historyModalTitle">Журнал каток и друзья</h2>
+            <span class="badge badge-ok">Zero-Telemetry</span>
+          </div>
+          <button id="closeHistoryModalBtn" class="btn-close-x" type="button" title="Закрыть">✕</button>
+        </header>
+        <div class="ach-modal-body">
+          <div class="history-tabs-row">
+            <div class="segmented history-seg">
+              <button id="histTabSessionsBtn" class="seg-btn active" type="button">Журнал каток</button>
+              <button id="histTabFriendsBtn" class="seg-btn" type="button">Друзья (локально)</button>
+            </div>
+            <button id="clearHistoryBtn" class="btn btn-secondary btn-sm" type="button">Очистить журнал</button>
+          </div>
+          <div id="histPaneSessions" class="ach-modal-list"></div>
+          <div id="histPaneFriends" class="ach-modal-list hidden"></div>
+        </div>
       </div>
     </div>
 

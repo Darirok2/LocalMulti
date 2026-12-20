@@ -1,0 +1,18 @@
+{
+  "schema_version": 1,
+  "id": "nord-night",
+  "name": "Nord Night",
+  "tokens": {
+    "bg": "#151922",
+    "surface": "#1C222E",
+    "surface_alt": "#232B3A",
+    "border": "#303A4F",
+    "text": "#E6EDF7",
+    "text_muted": "#9AA7BD",
+    "accent": "#5E9EFF",
+    "accent_hover": "#7AB0FF",
+    "ok": "#3FD18B",
+    "warn": "#F0B44C",
+    "danger": "#F06565"
+  }
+}

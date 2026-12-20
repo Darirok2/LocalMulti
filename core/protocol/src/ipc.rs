@@ -1,4 +1,4 @@
-use crate::{DaemonStateSnapshot, GameInspection, GameProfile};
+use crate::{DaemonStateSnapshot, GameInspection, GameProfile, PreflightInfo};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -80,6 +80,17 @@ pub enum IpcCommand {
     DownloadSharedBridge {
         kind: String,
     },
+    #[serde(rename_all = "camelCase")]
+    PublishSharedWorkshopPack {
+        app_id: String,
+        workshop_id: String,
+        title: String,
+        bundle_path: String,
+    },
+    #[serde(rename_all = "camelCase")]
+    DownloadSharedWorkshopPack {
+        workshop_id: String,
+    },
     /// Optional TCP endpoint for mod/world/bridge downloads when the peer is
     /// reached through a tunnel whose local port differs from the host port.
     #[serde(rename_all = "camelCase")]
@@ -90,6 +101,17 @@ pub enum IpcCommand {
     SetGameLobbyId {
         lobby_id: Option<String>,
     },
+    #[serde(rename_all = "camelCase")]
+    SendChatMessage {
+        text: String,
+        #[serde(default)]
+        kind: String,
+    },
+    #[serde(rename_all = "camelCase")]
+    SetPeerPreflight {
+        preflight: PreflightInfo,
+    },
+    TriggerSyncStart,
     RefreshDiscovery,
     Shutdown,
 }

@@ -1,0 +1,17 @@
+﻿[package]
+name = "localmulti-netshim-sw"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "lm_sw_shim64"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+base64 = "0.23"
+hex = "0.4"
+localmulti-lan-mesh = { path = "../../core/lan-mesh" }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.10"

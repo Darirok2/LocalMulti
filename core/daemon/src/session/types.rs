@@ -3,7 +3,8 @@ use crate::mod_sync::{
     SHARED_STEAM_BRIDGE_SYNC_KEY,
 };
 use localmulti_protocol::{
-    ModDiff, ModManifest, PeerInfo, RoomSummary, SharedBridgeOffer, SharedSaveOffer,
+    ChatMessage, ModDiff, ModManifest, PeerInfo, PreflightInfo, RoomSummary, SharedBridgeOffer,
+    SharedSaveOffer, SharedWorkshopOffer,
 };
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::Path;
@@ -21,6 +22,28 @@ pub(super) fn current_epoch_ms() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0)
+}
+
+pub(super) fn format_utc_hhmm() -> String {
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let day_secs = secs % 86_400;
+    let hours = day_secs / 3_600;
+    let mins = (day_secs % 3_600) / 60;
+    format!("{hours:02}:{mins:02}")
+}
+
+pub(super) fn push_chat_bounded(list: &mut Vec<ChatMessage>, msg: ChatMessage) {
+    if list.iter().any(|existing| existing.id == msg.id) {
+        return;
+    }
+    list.push(msg);
+    if list.len() > localmulti_protocol::MAX_CHAT_HISTORY {
+        let drop_count = list.len() - localmulti_protocol::MAX_CHAT_HISTORY;
+        list.drain(0..drop_count);
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -110,7 +133,12 @@ pub(super) enum ActiveSession {
         mod_sync_server: Option<ModSyncServer>,
         shared_save: Option<SharedSaveOffer>,
         shared_bridges: SharedBridgeSlots,
+        shared_workshop: Vec<SharedWorkshopOffer>,
         game_lobby_id: Option<String>,
+        chat_messages: Vec<ChatMessage>,
+        next_chat_id: u64,
+        host_preflight: PreflightInfo,
+        sync_start_nonce: u64,
         remote_peers: Vec<RemotePeer>,
         last_beacon_at: Option<Instant>,
     },
@@ -130,7 +158,10 @@ pub(super) enum ActiveSession {
         max_players: u8,
         shared_save: Option<SharedSaveOffer>,
         shared_bridges: SharedBridgeSlots,
+        shared_workshop: Vec<SharedWorkshopOffer>,
         game_lobby_id: Option<String>,
+        chat_messages: Vec<ChatMessage>,
+        sync_start_nonce: u64,
         last_attempt_at: Instant,
         attempts: u8,
     },
@@ -144,10 +175,14 @@ pub(super) enum ActiveSession {
         peers: Vec<PeerInfo>,
         mod_diff: Option<ModDiff>,
         mod_sync_port: Option<u16>,
+        mod_sync_token: Option<String>,
         host_manifest: Option<ModManifest>,
         shared_save: Option<SharedSaveOffer>,
         shared_bridges: SharedBridgeSlots,
+        shared_workshop: Vec<SharedWorkshopOffer>,
         game_lobby_id: Option<String>,
+        chat_messages: Vec<ChatMessage>,
+        sync_start_nonce: u64,
         last_heartbeat_sent: Instant,
         last_host_seen: Instant,
     },
@@ -155,12 +190,11 @@ pub(super) enum ActiveSession {
 
 pub(super) fn fs_safe_game_id(dir: &Path) -> Option<String> {
     let raw = dir.to_string_lossy();
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        None
-    } else {
-        Some(trimmed.to_string())
+    if raw.trim().is_empty() {
+        return None;
     }
+    let canon = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+    Some(crate::inspector::make_game_id(&canon))
 }
 
 pub(super) fn parse_ipv4_list(raw: &[String]) -> Vec<Ipv4Addr> {

@@ -142,6 +142,19 @@ pub fn read_clipboard_invite_code() -> Option<String> {
     }
 }
 
+/// Reads plain UTF-8 text from the Windows clipboard via Win32 (`CF_UNICODETEXT`)
+/// without triggering any WebView2 permission dialog.
+pub fn read_clipboard_text() -> Option<String> {
+    #[cfg(windows)]
+    {
+        win_clipboard::read_unicode_text_bounded(16384)
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
 /// Writes UTF-8 text to the Windows clipboard via Win32 (`CF_UNICODETEXT`).
 pub fn write_clipboard_text(text: &str) -> Result<(), String> {
     #[cfg(windows)]

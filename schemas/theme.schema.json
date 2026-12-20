@@ -1,0 +1,20 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://localmulti.local/schemas/theme.schema.json",
+  "title": "LocalMulti Plugin Theme",
+  "type": "object",
+  "required": ["schema_version", "id", "name", "tokens"],
+  "properties": {
+    "schema_version": { "const": 1 },
+    "id": { "type": "string", "minLength": 1, "maxLength": 64 },
+    "name": { "type": "string", "minLength": 1, "maxLength": 64 },
+    "tokens": {
+      "type": "object",
+      "required": ["bg", "surface", "border", "text", "accent", "ok"],
+      "additionalProperties": {
+        "type": "string",
+        "pattern": "^#[0-9a-fA-F]{6}$"
+      }
+    }
+  }
+}

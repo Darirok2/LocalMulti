@@ -13,15 +13,65 @@ use std::time::Duration;
 use tokio::io::AsyncWriteExt;
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::runtime::Runtime;
-use tokio::sync::RwLock;
+use tokio::sync::{watch, RwLock, Semaphore};
 
-type ClientUdpSlot = Option<(Arc<UdpSocket>, Arc<RwLock<Option<SocketAddr>>>)>;
+struct ClientUdpFlows {
+    sock: Arc<UdpSocket>,
+    addr_to_flow: RwLock<HashMap<SocketAddr, u16>>,
+    flow_to_addr: RwLock<HashMap<u16, SocketAddr>>,
+    next_flow: AtomicU16,
+}
+
+impl ClientUdpFlows {
+    fn new(sock: Arc<UdpSocket>) -> Self {
+        Self {
+            sock,
+            addr_to_flow: RwLock::new(HashMap::new()),
+            flow_to_addr: RwLock::new(HashMap::new()),
+            next_flow: AtomicU16::new(1),
+        }
+    }
+
+    async fn flow_for_addr(&self, addr: SocketAddr) -> Option<u16> {
+        if let Some(id) = self.addr_to_flow.read().await.get(&addr).copied() {
+            return Some(id);
+        }
+        let mut a2f = self.addr_to_flow.write().await;
+        if let Some(id) = a2f.get(&addr).copied() {
+            return Some(id);
+        }
+        if a2f.len() >= MAX_UDP_FLOWS_PER_PORT {
+            return None;
+        }
+        let mut id = self.next_flow.fetch_add(1, Ordering::Relaxed);
+        if id == 0 {
+            id = self.next_flow.fetch_add(1, Ordering::Relaxed);
+        }
+        let mut f2a = self.flow_to_addr.write().await;
+        while f2a.contains_key(&id) || id == 0 {
+            id = id.wrapping_add(1).max(1);
+        }
+        a2f.insert(addr, id);
+        f2a.insert(id, addr);
+        Some(id)
+    }
+
+    async fn addr_for_flow(&self, flow_id: u16) -> Option<SocketAddr> {
+        self.flow_to_addr.read().await.get(&flow_id).copied()
+    }
+}
+
+type ClientUdpSlot = Option<Arc<ClientUdpFlows>>;
+type HostUdpSocketMap = Arc<RwLock<HashMap<(u8, u16), Arc<UdpSocket>>>>;
 
 pub const TUNNEL_ALPN: &[u8] = b"localmulti/tunnel/1";
 const KIND_TCP_STREAM: u8 = 0x01;
 const KIND_UDP_UNI: u8 = 0x02;
 const DEFAULT_MAX_DATAGRAM_PAYLOAD: usize = 1150;
 const MAX_UDP_PACKET_BYTES: usize = 65_507;
+const MAX_UDP_FLOWS_PER_PORT: usize = 64;
+const MAX_CONCURRENT_STREAMS_PER_CONN: usize = 128;
+const STREAM_IO_TIMEOUT: Duration = Duration::from_secs(5);
 
 struct HostPortTarget {
     id: String,
@@ -31,6 +81,8 @@ struct HostPortTarget {
 
 struct ActiveSession {
     cancel: Arc<AtomicBool>,
+    shutdown_tx: watch::Sender<bool>,
+    tasks: Vec<tokio::task::JoinHandle<()>>,
     endpoint: Endpoint,
     status: Arc<Mutex<TunnelStatus>>,
     host_targets: Vec<HostPortTarget>,
@@ -39,6 +91,7 @@ struct ActiveSession {
 struct InnerState {
     relay_urls: Vec<String>,
     offline_only: bool,
+    generation: u64,
     active: Option<ActiveSession>,
 }
 
@@ -65,6 +118,7 @@ impl IrohTunnelProvider {
             inner: Mutex::new(InnerState {
                 relay_urls: sanitize_relay_urls(&relay_urls),
                 offline_only: false,
+                generation: 0,
                 active: None,
             }),
         }
@@ -82,6 +136,7 @@ impl IrohTunnelProvider {
             inner: Mutex::new(InnerState {
                 relay_urls: Vec::new(),
                 offline_only: true,
+                generation: 0,
                 active: None,
             }),
         }
@@ -111,7 +166,14 @@ impl IrohTunnelProvider {
         if parsed.is_empty() {
             RelayMode::Default
         } else {
-            RelayMode::Custom(RelayMap::from_iter(parsed))
+            let mut combined: Vec<RelayConfig> = parsed;
+            let defaults = iroh::defaults::prod::default_relay_map();
+            for url in defaults.urls::<Vec<_>>() {
+                if !combined.iter().any(|c| c.url == url) {
+                    combined.push(RelayConfig::from(url));
+                }
+            }
+            RelayMode::Custom(RelayMap::from_iter(combined))
         }
     }
 
@@ -123,6 +185,8 @@ impl IrohTunnelProvider {
         let relay_mode = Self::build_relay_mode(&relay_urls, offline_only);
         let builder = if offline_only {
             Endpoint::builder(presets::Minimal)
+                .bind_addr(SocketAddr::from(([127, 0, 0, 1], 0)))
+                .map_err(|e| format!("Не удалось привязать loopback iroh: {e}"))?
         } else {
             Endpoint::builder(presets::N0)
         }
@@ -186,14 +250,16 @@ fn update_conn_metrics(conn: &Connection, status: &Arc<Mutex<TunnelStatus>>) {
     }
 }
 
-async fn send_udp_over_quic(conn: &Connection, port_idx: u8, payload: &[u8]) {
+async fn send_udp_over_quic(conn: &Connection, port_idx: u8, flow_id: u16, payload: &[u8]) {
     let max_dgram = conn
         .max_datagram_size()
-        .unwrap_or(DEFAULT_MAX_DATAGRAM_PAYLOAD + 1)
-        .min(DEFAULT_MAX_DATAGRAM_PAYLOAD + 1);
-    if payload.len() < max_dgram {
-        let mut frame = Vec::with_capacity(payload.len() + 1);
+        .unwrap_or(DEFAULT_MAX_DATAGRAM_PAYLOAD + 3)
+        .min(DEFAULT_MAX_DATAGRAM_PAYLOAD + 3);
+    let flow_be = flow_id.to_be_bytes();
+    if payload.len() + 3 <= max_dgram {
+        let mut frame = Vec::with_capacity(payload.len() + 3);
         frame.push(port_idx);
+        frame.extend_from_slice(&flow_be);
         frame.extend_from_slice(payload);
         if conn.send_datagram(Bytes::from(frame)).is_ok() {
             return;
@@ -202,12 +268,25 @@ async fn send_udp_over_quic(conn: &Connection, port_idx: u8, payload: &[u8]) {
     if payload.len() > MAX_UDP_PACKET_BYTES {
         return;
     }
-    let Ok(mut send) = conn.open_uni().await else {
+    let Ok(Ok(mut send)) = tokio::time::timeout(Duration::from_secs(2), conn.open_uni()).await
+    else {
         return;
     };
     let len_be = (payload.len() as u16).to_be_bytes();
-    let header = [KIND_UDP_UNI, port_idx, len_be[0], len_be[1]];
-    if send.write_all(&header).await.is_ok() && send.write_all(payload).await.is_ok() {
+    let header = [
+        KIND_UDP_UNI,
+        port_idx,
+        flow_be[0],
+        flow_be[1],
+        len_be[0],
+        len_be[1],
+    ];
+    let wrote = tokio::time::timeout(Duration::from_secs(2), async {
+        send.write_all(&header).await?;
+        send.write_all(payload).await
+    })
+    .await;
+    if matches!(wrote, Ok(Ok(()))) {
         let _ = send.finish();
     }
 }
@@ -237,17 +316,18 @@ fn spawn_host_peer_handler(
     tokio::spawn(async move {
         spawn_metrics_poller(conn.clone(), Arc::clone(&status), Arc::clone(&cancel));
 
-        // Per-peer local UDP sockets so 3+ players appear as distinct source ports to the host game.
-        let udp_sockets: Arc<RwLock<HashMap<u8, Arc<UdpSocket>>>> =
-            Arc::new(RwLock::new(HashMap::new()));
+        // Per-peer, per-flow local UDP sockets so 3+ players and dual-socket games
+        // (e.g., Photon + PhotonVoice) appear as distinct source ports to the host game.
+        let udp_sockets: HostUdpSocketMap = Arc::new(RwLock::new(HashMap::new()));
 
-        let ensure_udp_socket = |port_idx: u8| {
+        let ensure_udp_socket = |port_idx: u8, flow_id: u16| {
             let targets = Arc::clone(&targets);
             let udp_sockets = Arc::clone(&udp_sockets);
             let conn_reply = conn.clone();
             let cancel_reply = Arc::clone(&cancel);
             async move {
-                if let Some(existing) = udp_sockets.read().await.get(&port_idx).cloned() {
+                let key = (port_idx, flow_id);
+                if let Some(existing) = udp_sockets.read().await.get(&key).cloned() {
                     return Some(existing);
                 }
                 let target = targets.get(port_idx as usize)?;
@@ -257,10 +337,13 @@ fn spawn_host_peer_handler(
                 let sock = UdpSocket::bind("127.0.0.1:0").await.ok()?;
                 let sock = Arc::new(sock);
                 let mut map = udp_sockets.write().await;
-                if let Some(existing) = map.get(&port_idx).cloned() {
+                if let Some(existing) = map.get(&key).cloned() {
                     return Some(existing);
                 }
-                map.insert(port_idx, Arc::clone(&sock));
+                if map.len() >= MAX_UDP_FLOWS_PER_PORT {
+                    return None;
+                }
+                map.insert(key, Arc::clone(&sock));
                 drop(map);
 
                 let recv_sock = Arc::clone(&sock);
@@ -274,9 +357,19 @@ fn spawn_host_peer_handler(
                             res = recv_sock.recv(&mut buf) => {
                                 match res {
                                     Ok(n) if n > 0 => {
-                                        send_udp_over_quic(&conn_reply, port_idx, &buf[..n]).await;
+                                        send_udp_over_quic(&conn_reply, port_idx, flow_id, &buf[..n]).await;
                                     }
                                     Ok(_) => continue,
+                                    Err(e)
+                                        if matches!(
+                                            e.kind(),
+                                            std::io::ErrorKind::ConnectionReset
+                                                | std::io::ErrorKind::WouldBlock
+                                                | std::io::ErrorKind::Interrupted
+                                        ) =>
+                                    {
+                                        continue;
+                                    }
                                     Err(_) => break,
                                 }
                             }
@@ -289,9 +382,11 @@ fn spawn_host_peer_handler(
         };
 
         // Bi-stream handler for TCP forwarding (mod/save/bridge sync)
+        let stream_sem = Arc::new(Semaphore::new(MAX_CONCURRENT_STREAMS_PER_CONN));
         let conn_bi = conn.clone();
         let targets_bi = Arc::clone(&targets);
         let cancel_bi = Arc::clone(&cancel);
+        let sem_bi = Arc::clone(&stream_sem);
         let bi_task = tokio::spawn(async move {
             loop {
                 if cancel_bi.load(Ordering::Acquire) {
@@ -300,10 +395,20 @@ fn spawn_host_peer_handler(
                 let Ok((send, mut recv)) = conn_bi.accept_bi().await else {
                     break;
                 };
+                let Ok(permit) = Arc::clone(&sem_bi).try_acquire_owned() else {
+                    continue;
+                };
                 let targets_inner = Arc::clone(&targets_bi);
                 tokio::spawn(async move {
+                    let _permit = permit;
                     let mut hdr = [0u8; 2];
-                    if recv.read_exact(&mut hdr).await.is_err() || hdr[0] != KIND_TCP_STREAM {
+                    if tokio::time::timeout(STREAM_IO_TIMEOUT, recv.read_exact(&mut hdr))
+                        .await
+                        .ok()
+                        .and_then(Result::ok)
+                        .is_none()
+                        || hdr[0] != KIND_TCP_STREAM
+                    {
                         return;
                     }
                     let Some(target) = targets_inner.get(hdr[1] as usize) else {
@@ -316,8 +421,11 @@ fn spawn_host_peer_handler(
                     if port == 0 {
                         return;
                     }
-                    let Ok(mut tcp) =
-                        TcpStream::connect(SocketAddr::from(([127, 0, 0, 1], port))).await
+                    let Ok(Ok(mut tcp)) = tokio::time::timeout(
+                        STREAM_IO_TIMEOUT,
+                        TcpStream::connect(SocketAddr::from(([127, 0, 0, 1], port))),
+                    )
+                    .await
                     else {
                         return;
                     };
@@ -333,6 +441,7 @@ fn spawn_host_peer_handler(
         let targets_uni = Arc::clone(&targets);
         let udp_uni = Arc::clone(&udp_sockets);
         let cancel_uni = Arc::clone(&cancel);
+        let sem_uni = Arc::clone(&stream_sem);
         let uni_task = tokio::spawn(async move {
             loop {
                 if cancel_uni.load(Ordering::Acquire) {
@@ -341,22 +450,38 @@ fn spawn_host_peer_handler(
                 let Ok(mut recv) = conn_uni.accept_uni().await else {
                     break;
                 };
+                let Ok(permit) = Arc::clone(&sem_uni).try_acquire_owned() else {
+                    continue;
+                };
                 let targets_inner = Arc::clone(&targets_uni);
                 let udp_inner = Arc::clone(&udp_uni);
                 let conn_reply = conn_uni.clone();
                 let cancel_reply = Arc::clone(&cancel_uni);
                 tokio::spawn(async move {
-                    let mut hdr = [0u8; 4];
-                    if recv.read_exact(&mut hdr).await.is_err() || hdr[0] != KIND_UDP_UNI {
+                    let _permit = permit;
+                    let mut hdr = [0u8; 6];
+                    if tokio::time::timeout(STREAM_IO_TIMEOUT, recv.read_exact(&mut hdr))
+                        .await
+                        .ok()
+                        .and_then(Result::ok)
+                        .is_none()
+                        || hdr[0] != KIND_UDP_UNI
+                    {
                         return;
                     }
                     let port_idx = hdr[1];
-                    let len = u16::from_be_bytes([hdr[2], hdr[3]]) as usize;
+                    let flow_id = u16::from_be_bytes([hdr[2], hdr[3]]);
+                    let len = u16::from_be_bytes([hdr[4], hdr[5]]) as usize;
                     if len == 0 || len > MAX_UDP_PACKET_BYTES {
                         return;
                     }
                     let mut payload = vec![0u8; len];
-                    if recv.read_exact(&mut payload).await.is_err() {
+                    if tokio::time::timeout(STREAM_IO_TIMEOUT, recv.read_exact(&mut payload))
+                        .await
+                        .ok()
+                        .and_then(Result::ok)
+                        .is_none()
+                    {
                         return;
                     }
                     let Some(target) = targets_inner.get(port_idx as usize) else {
@@ -365,8 +490,9 @@ fn spawn_host_peer_handler(
                     if target.proto != TunnelProto::Udp {
                         return;
                     }
+                    let key = (port_idx, flow_id);
                     let sock = {
-                        if let Some(s) = udp_inner.read().await.get(&port_idx).cloned() {
+                        if let Some(s) = udp_inner.read().await.get(&key).cloned() {
                             s
                         } else {
                             let Ok(s) = UdpSocket::bind("127.0.0.1:0").await else {
@@ -374,7 +500,11 @@ fn spawn_host_peer_handler(
                             };
                             let s = Arc::new(s);
                             let mut map = udp_inner.write().await;
-                            let entry = map.entry(port_idx).or_insert_with(|| {
+                            if let Some(existing) = map.get(&key).cloned() {
+                                existing
+                            } else if map.len() >= MAX_UDP_FLOWS_PER_PORT {
+                                return;
+                            } else {
                                 let rs = Arc::clone(&s);
                                 let cr = conn_reply.clone();
                                 let cn = Arc::clone(&cancel_reply);
@@ -387,8 +517,18 @@ fn spawn_host_peer_handler(
                                         tokio::select! {
                                             r = rs.recv(&mut b) => {
                                                 match r {
-                                                    Ok(n) if n > 0 => send_udp_over_quic(&cr, port_idx, &b[..n]).await,
+                                                    Ok(n) if n > 0 => send_udp_over_quic(&cr, port_idx, flow_id, &b[..n]).await,
                                                     Ok(_) => continue,
+                                                    Err(e)
+                                                        if matches!(
+                                                            e.kind(),
+                                                            std::io::ErrorKind::ConnectionReset
+                                                                | std::io::ErrorKind::WouldBlock
+                                                                | std::io::ErrorKind::Interrupted
+                                                        ) =>
+                                                    {
+                                                        continue;
+                                                    }
                                                     Err(_) => break,
                                                 }
                                             }
@@ -396,9 +536,9 @@ fn spawn_host_peer_handler(
                                         }
                                     }
                                 });
-                                Arc::clone(&s)
-                            });
-                            Arc::clone(entry)
+                                map.insert(key, Arc::clone(&s));
+                                s
+                            }
                         }
                     };
                     let port = target.target_port.load(Ordering::Acquire);
@@ -419,18 +559,19 @@ fn spawn_host_peer_handler(
             let Ok(dgram) = conn.read_datagram().await else {
                 break;
             };
-            if dgram.len() < 2 {
+            if dgram.len() < 4 {
                 continue;
             }
             let port_idx = dgram[0];
-            let payload = &dgram[1..];
+            let flow_id = u16::from_be_bytes([dgram[1], dgram[2]]);
+            let payload = &dgram[3..];
             let Some(target) = targets.get(port_idx as usize) else {
                 continue;
             };
             if target.proto != TunnelProto::Udp {
                 continue;
             }
-            let Some(sock) = ensure_udp_socket(port_idx).await else {
+            let Some(sock) = ensure_udp_socket(port_idx, flow_id).await else {
                 continue;
             };
             let port = target.target_port.load(Ordering::Acquire);
@@ -466,19 +607,21 @@ fn spawn_client_conn_dispatchers(
             let Ok(dgram) = conn_dg.read_datagram().await else {
                 break;
             };
-            if dgram.len() < 2 {
+            if dgram.len() < 4 {
                 continue;
             }
             let port_idx = dgram[0] as usize;
-            if let Some(Some((sock, last_peer))) = socks_dg.get(port_idx) {
-                if let Some(peer_addr) = *last_peer.read().await {
-                    let _ = sock.send_to(&dgram[1..], peer_addr).await;
+            let flow_id = u16::from_be_bytes([dgram[1], dgram[2]]);
+            if let Some(Some(flows)) = socks_dg.get(port_idx) {
+                if let Some(peer_addr) = flows.addr_for_flow(flow_id).await {
+                    let _ = flows.sock.send_to(&dgram[3..], peer_addr).await;
                 }
             }
         }
     });
 
     // Uni-stream large UDP replies -> local client socket
+    let uni_sem = Arc::new(Semaphore::new(MAX_CONCURRENT_STREAMS_PER_CONN));
     let conn_uni = conn;
     let socks_uni = udp_client_sockets;
     let cancel_uni = cancel;
@@ -490,24 +633,40 @@ fn spawn_client_conn_dispatchers(
             let Ok(mut recv) = conn_uni.accept_uni().await else {
                 break;
             };
+            let Ok(permit) = Arc::clone(&uni_sem).try_acquire_owned() else {
+                continue;
+            };
             let socks_inner = Arc::clone(&socks_uni);
             tokio::spawn(async move {
-                let mut hdr = [0u8; 4];
-                if recv.read_exact(&mut hdr).await.is_err() || hdr[0] != KIND_UDP_UNI {
+                let _permit = permit;
+                let mut hdr = [0u8; 6];
+                if tokio::time::timeout(STREAM_IO_TIMEOUT, recv.read_exact(&mut hdr))
+                    .await
+                    .ok()
+                    .and_then(Result::ok)
+                    .is_none()
+                    || hdr[0] != KIND_UDP_UNI
+                {
                     return;
                 }
                 let port_idx = hdr[1] as usize;
-                let len = u16::from_be_bytes([hdr[2], hdr[3]]) as usize;
+                let flow_id = u16::from_be_bytes([hdr[2], hdr[3]]);
+                let len = u16::from_be_bytes([hdr[4], hdr[5]]) as usize;
                 if len == 0 || len > MAX_UDP_PACKET_BYTES {
                     return;
                 }
                 let mut payload = vec![0u8; len];
-                if recv.read_exact(&mut payload).await.is_err() {
+                if tokio::time::timeout(STREAM_IO_TIMEOUT, recv.read_exact(&mut payload))
+                    .await
+                    .ok()
+                    .and_then(Result::ok)
+                    .is_none()
+                {
                     return;
                 }
-                if let Some(Some((sock, last_peer))) = socks_inner.get(port_idx) {
-                    if let Some(peer_addr) = *last_peer.read().await {
-                        let _ = sock.send_to(&payload, peer_addr).await;
+                if let Some(Some(flows)) = socks_inner.get(port_idx) {
+                    if let Some(peer_addr) = flows.addr_for_flow(flow_id).await {
+                        let _ = flows.sock.send_to(&payload, peer_addr).await;
                     }
                 }
             });
@@ -537,10 +696,14 @@ impl TunnelProvider for IrohTunnelProvider {
             return Err("Не указаны порты для публикации через iroh".to_string());
         }
         let _ = self.stop();
-
-        let (relay_urls, offline_only) = {
-            let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            (guard.relay_urls.clone(), guard.offline_only)
+        let (my_gen, relay_urls, offline_only) = {
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            guard.generation = guard.generation.wrapping_add(1);
+            (
+                guard.generation,
+                guard.relay_urls.clone(),
+                guard.offline_only,
+            )
         };
 
         let host_targets: Vec<HostPortTarget> = ports
@@ -556,6 +719,14 @@ impl TunnelProvider for IrohTunnelProvider {
             .map(|p| TicketPortSpec {
                 id: p.id.clone(),
                 proto: p.proto,
+                preferred_port: if matches!(
+                    p.id.as_str(),
+                    "game" | "game_tcp" | "photon_ns" | "photon_ms" | "photon_gs"
+                ) {
+                    Some(p.local_addr.port())
+                } else {
+                    None
+                },
             })
             .collect();
         let mut endpoints_map = HashMap::new();
@@ -565,15 +736,36 @@ impl TunnelProvider for IrohTunnelProvider {
 
         let (endpoint, ticket_str) = self.runtime.block_on(async {
             let ep = Self::bind_endpoint(relay_urls, offline_only, true).await?;
-            if !offline_only {
+            let addr = if offline_only {
+                let bound = ep.bound_sockets();
+                let mut addrs: Vec<iroh::TransportAddr> =
+                    bound.into_iter().map(iroh::TransportAddr::Ip).collect();
+                if addrs.is_empty() {
+                    addrs.extend(ep.addr().addrs);
+                }
+                iroh::EndpointAddr::from_parts(ep.id(), addrs)
+            } else {
                 let _ = tokio::time::timeout(Duration::from_secs(5), ep.online()).await;
-            }
-            let ticket = IrohTicket::new(ep.addr(), ticket_ports)?;
+                let mut addr = ep.addr();
+                if addr.ip_addrs().next().is_none() {
+                    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+                    while tokio::time::Instant::now() < deadline {
+                        tokio::time::sleep(Duration::from_millis(25)).await;
+                        addr = ep.addr();
+                        if addr.ip_addrs().next().is_some() {
+                            break;
+                        }
+                    }
+                }
+                addr
+            };
+            let ticket = IrohTicket::new(addr, ticket_ports)?;
             let encoded = ticket.encode()?;
             Ok::<(Endpoint, String), String>((ep, encoded))
         })?;
 
         let cancel = Arc::new(AtomicBool::new(false));
+        let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
         let initial_status = TunnelStatus {
             provider: "iroh".to_string(),
             available: true,
@@ -603,10 +795,19 @@ impl TunnelProvider for IrohTunnelProvider {
         let ep_accept = endpoint.clone();
         let cancel_accept = Arc::clone(&cancel);
         let status_accept = Arc::clone(&status_arc);
-        self.runtime.spawn(async move {
-            while !cancel_accept.load(Ordering::Acquire) {
-                let Some(incoming) = ep_accept.accept().await else {
+        let accept_task = self.runtime.spawn(async move {
+            loop {
+                if cancel_accept.load(Ordering::Acquire) {
                     break;
+                }
+                let incoming = tokio::select! {
+                    _ = shutdown_rx.changed() => break,
+                    res = ep_accept.accept() => {
+                        match res {
+                            Some(inc) => inc,
+                            None => break,
+                        }
+                    }
                 };
                 let targets_peer = Arc::clone(&targets_arc);
                 let status_peer = Arc::clone(&status_accept);
@@ -620,8 +821,20 @@ impl TunnelProvider for IrohTunnelProvider {
         });
 
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.generation != my_gen {
+            drop(guard);
+            cancel.store(true, Ordering::Release);
+            let _ = shutdown_tx.send(true);
+            accept_task.abort();
+            self.runtime.block_on(async move {
+                let _ = tokio::time::timeout(Duration::from_millis(400), endpoint.close()).await;
+            });
+            return Err("Операция туннеля отменена новым запросом".to_string());
+        }
         guard.active = Some(ActiveSession {
             cancel,
+            shutdown_tx,
+            tasks: vec![accept_task],
             endpoint,
             status: status_arc,
             host_targets,
@@ -633,44 +846,87 @@ impl TunnelProvider for IrohTunnelProvider {
         let ticket = IrohTicket::decode(share_token)?;
         let _ = self.stop();
 
-        let (relay_urls, offline_only) = {
-            let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            (guard.relay_urls.clone(), guard.offline_only)
+        let (my_gen, relay_urls, offline_only) = {
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            guard.generation = guard.generation.wrapping_add(1);
+            (
+                guard.generation,
+                guard.relay_urls.clone(),
+                guard.offline_only,
+            )
         };
 
         let cancel = Arc::new(AtomicBool::new(false));
+        let (shutdown_tx, _shutdown_rx_keep) = watch::channel(false);
         let remote_addr = ticket.addr.clone();
         let (endpoint, conn, endpoints_map, udp_sockets, tcp_listeners) =
             self.runtime.block_on(async {
                 let ep = Self::bind_endpoint(relay_urls, offline_only, false).await?;
-                let conn = tokio::time::timeout(
-                    Duration::from_secs(12),
-                    ep.connect(remote_addr.clone(), TUNNEL_ALPN),
-                )
-                .await
-                .map_err(|_| "Таймаут подключения к хосту через iroh".to_string())?
-                .map_err(|e| format!("Ошибка P2P-подключения iroh: {e}"))?;
+                let mut conn_opt = None;
+                let mut last_err = "Таймаут подключения к хосту через iroh".to_string();
+                let per_attempt = Duration::from_secs(if offline_only { 4 } else { 12 });
+                let attempts = if offline_only { 3 } else { 1 };
+                for attempt in 0..attempts {
+                    match tokio::time::timeout(
+                        per_attempt,
+                        ep.connect(remote_addr.clone(), TUNNEL_ALPN),
+                    )
+                    .await
+                    {
+                        Ok(Ok(c)) => {
+                            conn_opt = Some(c);
+                            break;
+                        }
+                        Ok(Err(e)) => {
+                            last_err = format!("Ошибка P2P-подключения iroh: {e}");
+                        }
+                        Err(_) => {
+                            last_err = "Таймаут подключения к хосту через iroh".to_string();
+                        }
+                    }
+                    if attempt + 1 < attempts {
+                        tokio::time::sleep(Duration::from_millis(80)).await;
+                    }
+                }
+                let conn = conn_opt.ok_or(last_err)?;
 
                 let mut endpoints = HashMap::new();
                 let mut udp_socks: Vec<ClientUdpSlot> = Vec::with_capacity(ticket.ports.len());
                 let mut tcp_lists: Vec<(u8, TcpListener)> = Vec::new();
 
                 for (idx, p) in ticket.ports.iter().enumerate() {
+                    let preferred = p.preferred_port.filter(|&port| port >= 1024);
                     match p.proto {
                         TunnelProto::Udp => {
-                            let s = UdpSocket::bind("127.0.0.1:0")
-                                .await
-                                .map_err(|e| format!("Ошибка bind UDP {}: {e}", p.id))?;
+                            let s = match preferred {
+                                Some(port) => match UdpSocket::bind(("127.0.0.1", port)).await {
+                                    Ok(bound) => bound,
+                                    Err(_) => UdpSocket::bind("127.0.0.1:0")
+                                        .await
+                                        .map_err(|e| format!("Ошибка bind UDP {}: {e}", p.id))?,
+                                },
+                                None => UdpSocket::bind("127.0.0.1:0")
+                                    .await
+                                    .map_err(|e| format!("Ошибка bind UDP {}: {e}", p.id))?,
+                            };
                             let addr = s
                                 .local_addr()
                                 .map_err(|e| format!("Ошибка local_addr UDP {}: {e}", p.id))?;
                             endpoints.insert(p.id.clone(), addr.to_string());
-                            udp_socks.push(Some((Arc::new(s), Arc::new(RwLock::new(None)))));
+                            udp_socks.push(Some(Arc::new(ClientUdpFlows::new(Arc::new(s)))));
                         }
                         TunnelProto::Tcp => {
-                            let l = TcpListener::bind("127.0.0.1:0")
-                                .await
-                                .map_err(|e| format!("Ошибка bind TCP {}: {e}", p.id))?;
+                            let l = match preferred {
+                                Some(port) => match TcpListener::bind(("127.0.0.1", port)).await {
+                                    Ok(bound) => bound,
+                                    Err(_) => TcpListener::bind("127.0.0.1:0")
+                                        .await
+                                        .map_err(|e| format!("Ошибка bind TCP {}: {e}", p.id))?,
+                                },
+                                None => TcpListener::bind("127.0.0.1:0")
+                                    .await
+                                    .map_err(|e| format!("Ошибка bind TCP {}: {e}", p.id))?,
+                            };
                             let addr = l
                                 .local_addr()
                                 .map_err(|e| format!("Ошибка local_addr TCP {}: {e}", p.id))?;
@@ -699,47 +955,72 @@ impl TunnelProvider for IrohTunnelProvider {
         let conn_slot: Arc<RwLock<Option<Connection>>> = Arc::new(RwLock::new(Some(conn.clone())));
         let udp_socks_arc = Arc::new(udp_sockets);
 
+        let mut tasks = Vec::new();
+
         // Spawn local -> QUIC UDP forwarders (kept alive across reconnects)
         for (idx, item) in udp_socks_arc.iter().enumerate() {
-            let Some((sock, last_peer)) = item.as_ref() else {
+            let Some(flows) = item.as_ref() else {
                 continue;
             };
-            let sock_c = Arc::clone(sock);
-            let peer_c = Arc::clone(last_peer);
+            let flows_c = Arc::clone(flows);
             let conn_c = Arc::clone(&conn_slot);
             let cancel_c = Arc::clone(&cancel);
-            self.runtime.spawn(async move {
+            let mut rx = shutdown_tx.subscribe();
+            tasks.push(self.runtime.spawn(async move {
                 let mut buf = vec![0u8; 65_535];
                 loop {
                     if cancel_c.load(Ordering::Acquire) {
                         break;
                     }
-                    match sock_c.recv_from(&mut buf).await {
-                        Ok((n, src)) if n > 0 => {
-                            *peer_c.write().await = Some(src);
-                            let maybe_conn = conn_c.read().await.clone();
-                            if let Some(active) = maybe_conn {
-                                send_udp_over_quic(&active, idx as u8, &buf[..n]).await;
+                    tokio::select! {
+                        _ = rx.changed() => break,
+                        res = flows_c.sock.recv_from(&mut buf) => {
+                            match res {
+                                Ok((n, src)) if n > 0 => {
+                                    if let Some(flow_id) = flows_c.flow_for_addr(src).await {
+                                        let maybe_conn = conn_c.read().await.clone();
+                                        if let Some(active) = maybe_conn {
+                                            send_udp_over_quic(&active, idx as u8, flow_id, &buf[..n]).await;
+                                        }
+                                    }
+                                }
+                                Ok(_) => continue,
+                                Err(e)
+                                    if matches!(
+                                        e.kind(),
+                                        std::io::ErrorKind::ConnectionReset
+                                            | std::io::ErrorKind::WouldBlock
+                                            | std::io::ErrorKind::Interrupted
+                                    ) =>
+                                {
+                                    continue;
+                                }
+                                Err(_) => break,
                             }
                         }
-                        Ok(_) => continue,
-                        Err(_) => break,
                     }
                 }
-            });
+            }));
         }
 
         // Spawn local -> QUIC TCP forwarders
         for (port_idx, listener) in tcp_listeners {
             let conn_c = Arc::clone(&conn_slot);
             let cancel_c = Arc::clone(&cancel);
-            self.runtime.spawn(async move {
+            let mut rx = shutdown_tx.subscribe();
+            tasks.push(self.runtime.spawn(async move {
                 loop {
                     if cancel_c.load(Ordering::Acquire) {
                         break;
                     }
-                    let Ok((mut tcp, _)) = listener.accept().await else {
-                        break;
+                    let (mut tcp, _) = tokio::select! {
+                        _ = rx.changed() => break,
+                        res = listener.accept() => {
+                            match res {
+                                Ok(pair) => pair,
+                                Err(_) => break,
+                            }
+                        }
                     };
                     let conn_inner = Arc::clone(&conn_c);
                     tokio::spawn(async move {
@@ -758,7 +1039,7 @@ impl TunnelProvider for IrohTunnelProvider {
                         let _ = quic_stream.shutdown().await;
                     });
                 }
-            });
+            }));
         }
 
         // Dispatch initial connection + auto-reconnect monitor keeping local ports alive
@@ -768,7 +1049,8 @@ impl TunnelProvider for IrohTunnelProvider {
         let socks_reconn = Arc::clone(&udp_socks_arc);
         let status_reconn = Arc::clone(&status_arc);
         let cancel_reconn = Arc::clone(&cancel);
-        self.runtime.spawn(async move {
+        let mut rx_reconn = shutdown_tx.subscribe();
+        tasks.push(self.runtime.spawn(async move {
             let mut current = conn;
             loop {
                 spawn_client_conn_dispatchers(
@@ -777,11 +1059,18 @@ impl TunnelProvider for IrohTunnelProvider {
                     Arc::clone(&status_reconn),
                     Arc::clone(&cancel_reconn),
                 );
-                let _ = current.closed().await;
+                tokio::select! {
+                    _ = rx_reconn.changed() => break,
+                    _ = current.closed() => {}
+                }
                 if cancel_reconn.load(Ordering::Acquire) {
                     break;
                 }
                 *conn_reconn.write().await = None;
+                if let Ok(mut st) = status_reconn.lock() {
+                    st.connection_kind = Some("reconnecting".to_string());
+                    st.rtt_ms = None;
+                }
                 let backoffs = [1u64, 2, 5];
                 let mut attempt = 0usize;
                 loop {
@@ -789,14 +1078,19 @@ impl TunnelProvider for IrohTunnelProvider {
                         return;
                     }
                     let wait = Duration::from_secs(backoffs[attempt.min(backoffs.len() - 1)]);
-                    tokio::time::sleep(wait).await;
+                    tokio::select! {
+                        _ = rx_reconn.changed() => return,
+                        _ = tokio::time::sleep(wait) => {}
+                    }
                     attempt += 1;
-                    if let Ok(Ok(next)) = tokio::time::timeout(
-                        Duration::from_secs(10),
-                        ep_reconn.connect(addr_reconn.clone(), TUNNEL_ALPN),
-                    )
-                    .await
-                    {
+                    let connect_res = tokio::select! {
+                        _ = rx_reconn.changed() => return,
+                        res = tokio::time::timeout(
+                            Duration::from_secs(10),
+                            ep_reconn.connect(addr_reconn.clone(), TUNNEL_ALPN),
+                        ) => res,
+                    };
+                    if let Ok(Ok(next)) = connect_res {
                         *conn_reconn.write().await = Some(next.clone());
                         update_conn_metrics(&next, &status_reconn);
                         current = next;
@@ -804,15 +1098,29 @@ impl TunnelProvider for IrohTunnelProvider {
                     }
                 }
             }
-        });
+        }));
 
         let snapshot = status_arc
             .lock()
             .map(|s| s.clone())
             .unwrap_or_else(|_| TunnelStatus::idle("iroh", true));
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.generation != my_gen {
+            drop(guard);
+            cancel.store(true, Ordering::Release);
+            let _ = shutdown_tx.send(true);
+            for t in tasks {
+                t.abort();
+            }
+            self.runtime.block_on(async move {
+                let _ = tokio::time::timeout(Duration::from_millis(400), endpoint.close()).await;
+            });
+            return Err("Операция туннеля отменена новым запросом".to_string());
+        }
         guard.active = Some(ActiveSession {
             cancel,
+            shutdown_tx,
+            tasks,
             endpoint,
             status: status_arc,
             host_targets: Vec::new(),
@@ -828,11 +1136,15 @@ impl TunnelProvider for IrohTunnelProvider {
         let Some(session) = guard.active.as_ref() else {
             return Ok(());
         };
-        if let Some(target) = session.host_targets.iter().find(|t| t.id == "game") {
+        for target in session
+            .host_targets
+            .iter()
+            .filter(|t| t.id == "game" || t.id == "game_tcp")
+        {
             target.target_port.store(new_game_port, Ordering::Release);
             if let Ok(mut st) = session.status.lock() {
                 st.endpoints
-                    .insert("game".to_string(), format!("127.0.0.1:{new_game_port}"));
+                    .insert(target.id.clone(), format!("127.0.0.1:{new_game_port}"));
             }
         }
         Ok(())
@@ -841,16 +1153,34 @@ impl TunnelProvider for IrohTunnelProvider {
     fn stop(&self) -> TunnelStatus {
         let prev = {
             let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            guard.generation = guard.generation.wrapping_add(1);
             guard.active.take()
         };
         if let Some(session) = prev {
             session.cancel.store(true, Ordering::Release);
+            let _ = session.shutdown_tx.send(true);
+            for t in &session.tasks {
+                t.abort();
+            }
             let ep = session.endpoint;
+            let tasks = session.tasks;
             self.runtime.block_on(async move {
                 let _ = tokio::time::timeout(Duration::from_millis(800), ep.close()).await;
+                let _ = tokio::time::timeout(Duration::from_millis(300), async {
+                    for t in tasks {
+                        let _ = t.await;
+                    }
+                })
+                .await;
             });
         }
         TunnelStatus::idle("iroh", true)
+    }
+}
+
+impl Drop for IrohTunnelProvider {
+    fn drop(&mut self) {
+        let _ = self.stop();
     }
 }
 
@@ -966,6 +1296,349 @@ mod tests {
         let tn = cli_tcp.read(&mut tbuf).unwrap();
         assert_eq!(&tbuf[..tn], b"mod-sync-ok");
 
+        let _ = client.stop();
+        let _ = host.stop();
+    }
+
+    #[test]
+    fn binds_preferred_game_udp_and_tcp_ports_and_switches_both_live() {
+        // Reserve a free port number that we release right before client binds it,
+        // while keeping host bound on separate ephemeral ports.
+        let host_udp_a = StdUdpSocket::bind("127.0.0.1:0").unwrap();
+        let host_udp_a_port = host_udp_a.local_addr().unwrap().port();
+        let host_udp_b = StdUdpSocket::bind("127.0.0.1:0").unwrap();
+        let host_udp_b_port = host_udp_b.local_addr().unwrap().port();
+        let host_tcp_a = StdTcpListener::bind("127.0.0.1:0").unwrap();
+        let host_tcp_a_port = host_tcp_a.local_addr().unwrap().port();
+        let host_tcp_b = StdTcpListener::bind("127.0.0.1:0").unwrap();
+        let host_tcp_b_port = host_tcp_b.local_addr().unwrap().port();
+
+        std::thread::spawn(move || {
+            let mut buf = [0u8; 256];
+            if let Ok((n, src)) = host_udp_a.recv_from(&mut buf) {
+                let mut reply = b"UA:".to_vec();
+                reply.extend_from_slice(&buf[..n]);
+                let _ = host_udp_a.send_to(&reply, src);
+            }
+        });
+        std::thread::spawn(move || {
+            let mut buf = [0u8; 256];
+            if let Ok((n, src)) = host_udp_b.recv_from(&mut buf) {
+                let mut reply = b"UB:".to_vec();
+                reply.extend_from_slice(&buf[..n]);
+                let _ = host_udp_b.send_to(&reply, src);
+            }
+        });
+        std::thread::spawn(move || {
+            if let Ok((mut s, _)) = host_tcp_a.accept() {
+                let mut buf = [0u8; 64];
+                if let Ok(n) = s.read(&mut buf) {
+                    let mut reply = b"TA:".to_vec();
+                    reply.extend_from_slice(&buf[..n]);
+                    let _ = s.write_all(&reply);
+                }
+            }
+        });
+        std::thread::spawn(move || {
+            if let Ok((mut s, _)) = host_tcp_b.accept() {
+                let mut buf = [0u8; 64];
+                if let Ok(n) = s.read(&mut buf) {
+                    let mut reply = b"TB:".to_vec();
+                    reply.extend_from_slice(&buf[..n]);
+                    let _ = s.write_all(&reply);
+                }
+            }
+        });
+
+        let host = IrohTunnelProvider::new_offline_for_tests();
+        let client = IrohTunnelProvider::new_offline_for_tests();
+        let host_status = host
+            .expose(&[
+                TunnelPortSpec {
+                    id: "game".to_string(),
+                    proto: TunnelProto::Udp,
+                    local_addr: SocketAddr::from(([127, 0, 0, 1], host_udp_a_port)),
+                },
+                TunnelPortSpec {
+                    id: "game_tcp".to_string(),
+                    proto: TunnelProto::Tcp,
+                    local_addr: SocketAddr::from(([127, 0, 0, 1], host_tcp_a_port)),
+                },
+            ])
+            .unwrap();
+        let token = host_status.share_token.clone().unwrap();
+
+        // Decode and verify the ticket advertises preferred_port for both game UDP and game_tcp TCP
+        let mut ticket = IrohTicket::decode(&token).unwrap();
+        assert_eq!(ticket.ports[0].preferred_port, Some(host_udp_a_port));
+        assert_eq!(ticket.ports[1].preferred_port, Some(host_tcp_a_port));
+
+        // Rewrite ticket preferred_port to a genuinely free local port pair (simulating a remote friend PC)
+        let probe_udp = StdUdpSocket::bind("127.0.0.1:0").unwrap();
+        let free_udp_port = probe_udp.local_addr().unwrap().port();
+        drop(probe_udp);
+        let probe_tcp = StdTcpListener::bind("127.0.0.1:0").unwrap();
+        let free_tcp_port = probe_tcp.local_addr().unwrap().port();
+        drop(probe_tcp);
+        ticket.ports[0].preferred_port = Some(free_udp_port);
+        ticket.ports[1].preferred_port = Some(free_tcp_port);
+        let rewritten_token = ticket.encode().unwrap();
+
+        let cli_status = client.connect(&rewritten_token).unwrap();
+        let game_udp_ep: SocketAddr = cli_status.endpoints["game"].parse().unwrap();
+        let game_tcp_ep: SocketAddr = cli_status.endpoints["game_tcp"].parse().unwrap();
+        assert_eq!(game_udp_ep.port(), free_udp_port);
+        assert_eq!(game_tcp_ep.port(), free_tcp_port);
+
+        let cli_udp = StdUdpSocket::bind("127.0.0.1:0").unwrap();
+        cli_udp
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        cli_udp.send_to(b"hello", game_udp_ep).unwrap();
+        let mut rbuf = [0u8; 256];
+        let (n, _) = cli_udp.recv_from(&mut rbuf).unwrap();
+        assert_eq!(&rbuf[..n], b"UA:hello");
+
+        let mut cli_tcp = std::net::TcpStream::connect(game_tcp_ep).unwrap();
+        cli_tcp
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        cli_tcp.write_all(b"hi").unwrap();
+        let tn = cli_tcp.read(&mut rbuf).unwrap();
+        assert_eq!(&rbuf[..tn], b"TA:hi");
+
+        // Switch both UDP and TCP targets live via update_game_port
+        host.update_game_port(host_udp_b_port).unwrap();
+        let updated = host.status();
+        assert_eq!(
+            updated.endpoints.get("game").map(String::as_str),
+            Some(format!("127.0.0.1:{host_udp_b_port}").as_str())
+        );
+        assert_eq!(
+            updated.endpoints.get("game_tcp").map(String::as_str),
+            Some(format!("127.0.0.1:{host_udp_b_port}").as_str())
+        );
+        let _ = host_tcp_b_port;
+
+        cli_udp.send_to(b"next", game_udp_ep).unwrap();
+        let (n, _) = cli_udp.recv_from(&mut rbuf).unwrap();
+        assert_eq!(&rbuf[..n], b"UB:next");
+
+        let _ = client.stop();
+        let _ = host.stop();
+    }
+
+    #[test]
+    fn stop_releases_preferred_ports_and_udp_survives_connection_reset() {
+        // Reserve a closed host port so initial UDP packet triggers WSAECONNRESET on Windows.
+        let closed_probe = StdUdpSocket::bind("127.0.0.1:0").unwrap();
+        let host_game_port = closed_probe.local_addr().unwrap().port();
+        drop(closed_probe);
+
+        let host = IrohTunnelProvider::new_offline_for_tests();
+        let client = IrohTunnelProvider::new_offline_for_tests();
+        let host_status = host
+            .expose(&[
+                TunnelPortSpec {
+                    id: "game".to_string(),
+                    proto: TunnelProto::Udp,
+                    local_addr: SocketAddr::from(([127, 0, 0, 1], host_game_port)),
+                },
+                TunnelPortSpec {
+                    id: "game_tcp".to_string(),
+                    proto: TunnelProto::Tcp,
+                    local_addr: SocketAddr::from(([127, 0, 0, 1], host_game_port)),
+                },
+            ])
+            .unwrap();
+        let mut ticket = IrohTicket::decode(host_status.share_token.as_ref().unwrap()).unwrap();
+        let probe_udp = StdUdpSocket::bind("127.0.0.1:0").unwrap();
+        let free_udp = probe_udp.local_addr().unwrap().port();
+        drop(probe_udp);
+        let probe_tcp = StdTcpListener::bind("127.0.0.1:0").unwrap();
+        let free_tcp = probe_tcp.local_addr().unwrap().port();
+        drop(probe_tcp);
+        ticket.ports[0].preferred_port = Some(free_udp);
+        ticket.ports[1].preferred_port = Some(free_tcp);
+        let token = ticket.encode().unwrap();
+
+        let st1 = client.connect(&token).unwrap();
+        let game_ep: SocketAddr = st1.endpoints["game"].parse().unwrap();
+        assert_eq!(game_ep.port(), free_udp);
+        assert_eq!(
+            st1.endpoints["game_tcp"]
+                .parse::<SocketAddr>()
+                .unwrap()
+                .port(),
+            free_tcp
+        );
+
+        // Send a packet while host game port is still closed (triggers ConnectionReset on Windows).
+        let cli_udp = StdUdpSocket::bind("127.0.0.1:0").unwrap();
+        cli_udp
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        cli_udp.send_to(b"early", game_ep).unwrap();
+        std::thread::sleep(Duration::from_millis(100));
+
+        // Now bind the host game UDP socket and ensure the forwarder survived!
+        let host_udp = StdUdpSocket::bind(("127.0.0.1", host_game_port)).unwrap();
+        std::thread::spawn(move || {
+            let mut buf = [0u8; 256];
+            if let Ok((n, src)) = host_udp.recv_from(&mut buf) {
+                let mut reply = b"OK:".to_vec();
+                reply.extend_from_slice(&buf[..n]);
+                let _ = host_udp.send_to(&reply, src);
+            }
+        });
+        cli_udp.send_to(b"after", game_ep).unwrap();
+        let mut rbuf = [0u8; 256];
+        let (n, _) = cli_udp.recv_from(&mut rbuf).unwrap();
+        assert_eq!(&rbuf[..n], b"OK:after");
+
+        // stop() must release both preferred UDP and TCP sockets immediately.
+        let _ = client.stop();
+        let st2 = client.connect(&token).unwrap();
+        assert_eq!(
+            st2.endpoints["game"].parse::<SocketAddr>().unwrap().port(),
+            free_udp
+        );
+        assert_eq!(
+            st2.endpoints["game_tcp"]
+                .parse::<SocketAddr>()
+                .unwrap()
+                .port(),
+            free_tcp
+        );
+
+        let _ = client.stop();
+        let _ = host.stop();
+    }
+
+    #[test]
+    fn supports_three_concurrent_clients_with_isolated_udp() {
+        let host_udp = StdUdpSocket::bind("127.0.0.1:0").unwrap();
+        let host_port = host_udp.local_addr().unwrap().port();
+        let running = Arc::new(AtomicBool::new(true));
+        let running_srv = Arc::clone(&running);
+        host_udp
+            .set_read_timeout(Some(Duration::from_millis(100)))
+            .unwrap();
+        std::thread::spawn(move || {
+            let mut buf = [0u8; 256];
+            while running_srv.load(Ordering::Acquire) {
+                if let Ok((n, src)) = host_udp.recv_from(&mut buf) {
+                    let mut reply = format!("{}|", src.port()).into_bytes();
+                    reply.extend_from_slice(&buf[..n]);
+                    let _ = host_udp.send_to(&reply, src);
+                }
+            }
+        });
+
+        let host = IrohTunnelProvider::new_offline_for_tests();
+        let host_status = host
+            .expose(&[TunnelPortSpec {
+                id: "session".to_string(),
+                proto: TunnelProto::Udp,
+                local_addr: SocketAddr::from(([127, 0, 0, 1], host_port)),
+            }])
+            .unwrap();
+        let token = host_status.share_token.unwrap();
+
+        let clients = [
+            IrohTunnelProvider::new_offline_for_tests(),
+            IrohTunnelProvider::new_offline_for_tests(),
+            IrohTunnelProvider::new_offline_for_tests(),
+        ];
+        let mut seen_ports = std::collections::HashSet::new();
+        for (i, c) in clients.iter().enumerate() {
+            let st = c.connect(&token).unwrap();
+            let ep: SocketAddr = st.endpoints["session"].parse().unwrap();
+            let sock = StdUdpSocket::bind("127.0.0.1:0").unwrap();
+            sock.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let msg = format!("peer{i}");
+            sock.send_to(msg.as_bytes(), ep).unwrap();
+            let mut rbuf = [0u8; 256];
+            let (n, _) = sock.recv_from(&mut rbuf).unwrap();
+            let text = std::str::from_utf8(&rbuf[..n]).unwrap();
+            let (src_port, echoed) = text.split_once('|').unwrap();
+            assert_eq!(echoed, msg);
+            seen_ports.insert(src_port.to_string());
+        }
+        assert_eq!(seen_ports.len(), 3);
+
+        running.store(false, Ordering::Release);
+        for c in &clients {
+            let _ = c.stop();
+        }
+        let _ = host.stop();
+    }
+
+    #[test]
+    fn multiplexes_two_local_udp_sockets_on_same_forwarded_port() {
+        let host_udp = StdUdpSocket::bind("127.0.0.1:0").unwrap();
+        let host_port = host_udp.local_addr().unwrap().port();
+        let running = Arc::new(AtomicBool::new(true));
+        let running_srv = Arc::clone(&running);
+        host_udp
+            .set_read_timeout(Some(Duration::from_millis(100)))
+            .unwrap();
+        std::thread::spawn(move || {
+            let mut buf = [0u8; 256];
+            while running_srv.load(Ordering::Acquire) {
+                if let Ok((n, src)) = host_udp.recv_from(&mut buf) {
+                    let mut reply = format!("{}|", src.port()).into_bytes();
+                    reply.extend_from_slice(&buf[..n]);
+                    let _ = host_udp.send_to(&reply, src);
+                }
+            }
+        });
+
+        let host = IrohTunnelProvider::new_offline_for_tests();
+        let client = IrohTunnelProvider::new_offline_for_tests();
+        let host_status = host
+            .expose(&[TunnelPortSpec {
+                id: "photon".to_string(),
+                proto: TunnelProto::Udp,
+                local_addr: SocketAddr::from(([127, 0, 0, 1], host_port)),
+            }])
+            .unwrap();
+        let token = host_status.share_token.unwrap();
+        let cli_status = client.connect(&token).unwrap();
+        let ep: SocketAddr = cli_status.endpoints["photon"].parse().unwrap();
+
+        let sock_main = StdUdpSocket::bind("127.0.0.1:0").unwrap();
+        let sock_voice = StdUdpSocket::bind("127.0.0.1:0").unwrap();
+        sock_main
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        sock_voice
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+
+        sock_main.send_to(b"game-pkt", ep).unwrap();
+        sock_voice.send_to(b"voice-pkt", ep).unwrap();
+
+        let mut buf_m = [0u8; 256];
+        let mut buf_v = [0u8; 256];
+        let (nm, _) = sock_main.recv_from(&mut buf_m).unwrap();
+        let (nv, _) = sock_voice.recv_from(&mut buf_v).unwrap();
+        let (pm, em) = std::str::from_utf8(&buf_m[..nm])
+            .unwrap()
+            .split_once('|')
+            .unwrap();
+        let (pv, ev) = std::str::from_utf8(&buf_v[..nv])
+            .unwrap()
+            .split_once('|')
+            .unwrap();
+        assert_eq!(em, "game-pkt");
+        assert_eq!(ev, "voice-pkt");
+        assert_ne!(
+            pm, pv,
+            "both local sockets must map to distinct host UDP source ports"
+        );
+
+        running.store(false, Ordering::Release);
         let _ = client.stop();
         let _ = host.stop();
     }

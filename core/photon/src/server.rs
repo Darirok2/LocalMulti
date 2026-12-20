@@ -296,17 +296,38 @@ struct PeerSession {
     use_crc: bool,
     challenge: i32,
     user_id: String,
+    app_id: String,
     in_lobby: bool,
     room_name: Option<String>,
     actor_nr: Option<i32>,
-    next_reliable_seq: i32,
-    next_unreliable_seq: i32,
+    next_reliable_seq: HashMap<u8, i32>,
+    next_unreliable_seq: HashMap<u8, i32>,
     seen_reliable_seqs: HashMap<u8, VecDeque<i32>>,
     fragments: FragmentAssembler,
     last_seen: Instant,
 }
 
 impl PeerSession {
+    fn next_reliable_for(&self, channel_id: u8) -> i32 {
+        self.next_reliable_seq
+            .get(&channel_id)
+            .copied()
+            .unwrap_or(1)
+    }
+
+    fn last_sent_reliable_for(&self, channel_id: u8) -> i32 {
+        self.next_reliable_for(channel_id).saturating_sub(1)
+    }
+
+    fn set_next_reliable_for(&mut self, channel_id: u8, seq: i32) {
+        self.next_reliable_seq.insert(channel_id, seq);
+    }
+
+    fn bump_unreliable_for(&mut self, channel_id: u8) -> i32 {
+        let entry = self.next_unreliable_seq.entry(channel_id).or_insert(0);
+        *entry = entry.wrapping_add(1);
+        *entry
+    }
     fn mark_reliable_seen(&mut self, channel_id: u8, seq: i32) -> bool {
         let queue = self.seen_reliable_seqs.entry(channel_id).or_default();
         if queue.contains(&seq) {
@@ -328,7 +349,7 @@ struct ServerState {
     cached_best_lan_ip: Option<String>,
     next_peer_id: u16,
     peers: HashMap<(ServerRole, SocketAddr), PeerSession>,
-    rooms: HashMap<String, RoomState>,
+    rooms: HashMap<(String, String), RoomState>,
 }
 
 impl ServerState {
@@ -413,9 +434,9 @@ fn build_reliable_deliveries(
     channel_id: u8,
     payload: Vec<u8>,
 ) -> OutboundDelivery {
-    let (cmds, next_seq) =
-        chunk_reliable_payload(channel_id, peer.next_reliable_seq, payload, MAX_CHUNK_BYTES);
-    peer.next_reliable_seq = next_seq;
+    let cur_seq = peer.next_reliable_for(channel_id);
+    let (cmds, next_seq) = chunk_reliable_payload(channel_id, cur_seq, payload, MAX_CHUNK_BYTES);
+    peer.set_next_reliable_for(channel_id, next_seq);
     OutboundDelivery {
         role: peer.role,
         addr: peer.addr,
@@ -431,11 +452,12 @@ fn build_unreliable_delivery(
     channel_id: u8,
     payload: Vec<u8>,
 ) -> OutboundDelivery {
-    peer.next_unreliable_seq = peer.next_unreliable_seq.wrapping_add(1);
+    let unrel_seq = peer.bump_unreliable_for(channel_id);
+    let last_rel_seq = peer.last_sent_reliable_for(channel_id);
     let cmd = EnetCommand::SendUnreliable {
         channel_id,
-        reliable_seq: peer.next_reliable_seq,
-        unreliable_seq: peer.next_unreliable_seq,
+        reliable_seq: last_rel_seq,
+        unreliable_seq: unrel_seq,
         payload,
     };
     OutboundDelivery {
@@ -527,12 +549,16 @@ fn push_msg_to_peer(
 
 fn find_peer_addrs_in_room(
     state: &ServerState,
+    app_id: &str,
     room_name: &str,
     predicate: impl Fn(i32) -> bool,
 ) -> Vec<(SocketAddr, WireProtocol, u16)> {
     let mut targets = Vec::new();
     for ((role, addr), peer) in &state.peers {
-        if *role == ServerRole::GameServer && peer.room_name.as_deref() == Some(room_name) {
+        if *role == ServerRole::GameServer
+            && peer.app_id == app_id
+            && peer.room_name.as_deref() == Some(room_name)
+        {
             if let Some(actor_nr) = peer.actor_nr {
                 if predicate(actor_nr) {
                     targets.push((*addr, peer.protocol, peer.peer_id));
@@ -552,17 +578,19 @@ fn handle_leave_game(
     let Some(peer) = state.peers.get_mut(&(role, addr)) else {
         return;
     };
+    let app_id = peer.app_id.clone();
     let Some(room_name) = peer.room_name.take() else {
         return;
     };
     let Some(actor_nr) = peer.actor_nr.take() else {
         return;
     };
+    let room_key = (app_id.clone(), room_name.clone());
 
     let mut new_master: Option<i32> = None;
     let mut remaining_actors = Vec::new();
 
-    if let Some(room) = state.rooms.get_mut(&room_name) {
+    if let Some(room) = state.rooms.get_mut(&room_key) {
         room.actors.remove(&actor_nr);
         if room.cleanup_cache_on_leave {
             room.cached_events.retain(|ev| ev.sender_actor != actor_nr);
@@ -578,7 +606,7 @@ fn handle_leave_game(
     }
 
     if remaining_actors.is_empty() {
-        state.rooms.remove(&room_name);
+        state.rooms.remove(&room_key);
         return;
     }
 
@@ -596,7 +624,7 @@ fn handle_leave_game(
         params: ev_params,
     });
 
-    let targets = find_peer_addrs_in_room(state, &room_name, |_| true);
+    let targets = find_peer_addrs_in_room(state, &app_id, &room_name, |_| true);
     for (target_addr, _, _) in targets {
         push_msg_to_peer(
             state,
@@ -638,7 +666,7 @@ fn ensure_or_join_room_on_gameserver(
     }
 
     let peer_snapshot = match state.peers.get(&(ServerRole::GameServer, addr)) {
-        Some(p) => (p.peer_id, p.user_id.clone(), p.protocol),
+        Some(p) => (p.peer_id, p.user_id.clone(), p.app_id.clone(), p.protocol),
         None => return,
     };
 
@@ -649,6 +677,8 @@ fn ensure_or_join_room_on_gameserver(
         .filter(|s| !s.is_empty())
         .map(ToOwned::to_owned)
         .unwrap_or_else(|| format!("local-room-{}", peer_snapshot.0));
+    let app_id = peer_snapshot.2.clone();
+    let room_key = (app_id.clone(), room_name.clone());
 
     let cleanup_cache = req
         .params
@@ -661,7 +691,7 @@ fn ensure_or_join_room_on_gameserver(
         .get(&215)
         .and_then(PhotonValue::as_i32)
         .unwrap_or(0);
-    let room_exists = state.rooms.contains_key(&room_name);
+    let room_exists = state.rooms.contains_key(&room_key);
     if !room_exists && state.rooms.len() >= MAX_PHOTON_ROOMS {
         let resp = err_response(req.op_code, return_code::GAME_FULL, "Room limit reached");
         push_msg_to_peer(state, ServerRole::GameServer, addr, 0, &resp, true, out);
@@ -680,10 +710,7 @@ fn ensure_or_join_room_on_gameserver(
         cached_replay,
         actor_props_ht,
     ) = {
-        let room = state
-            .rooms
-            .entry(room_name.clone())
-            .or_insert_with(RoomState::new);
+        let room = state.rooms.entry(room_key).or_insert_with(RoomState::new);
 
         if is_create {
             room.cleanup_cache_on_leave = cleanup_cache;
@@ -776,7 +803,7 @@ fn ensure_or_join_room_on_gameserver(
         code: event_code::JOIN,
         params: join_params,
     });
-    let room_peers = find_peer_addrs_in_room(state, &room_name, |_| true);
+    let room_peers = find_peer_addrs_in_room(state, &app_id, &room_name, |_| true);
     for (target_addr, _, _) in room_peers {
         push_msg_to_peer(
             state,
@@ -812,9 +839,9 @@ fn handle_raise_event(
     req: &OperationRequest,
     out: &mut Vec<OutboundDelivery>,
 ) {
-    let (room_name, sender_actor) = match state.peers.get(&(ServerRole::GameServer, addr)) {
+    let (app_id, room_name, sender_actor) = match state.peers.get(&(ServerRole::GameServer, addr)) {
         Some(p) => match (&p.room_name, p.actor_nr) {
-            (Some(r), Some(a)) => (r.clone(), a),
+            (Some(r), Some(a)) => (p.app_id.clone(), r.clone(), a),
             _ => {
                 let resp = err_response(
                     req.op_code,
@@ -869,8 +896,9 @@ fn handle_raise_event(
         .and_then(PhotonValue::as_i32)
         .unwrap_or(0);
 
+    let room_key = (app_id.clone(), room_name.clone());
     let mut master_id = 0;
-    if let Some(room) = state.rooms.get_mut(&room_name) {
+    if let Some(room) = state.rooms.get_mut(&room_key) {
         master_id = room.master_client_id;
         match caching {
             EventCaching::AddToRoomCache => {
@@ -961,14 +989,17 @@ fn handle_raise_event(
         .peers
         .iter()
         .filter_map(|((r, peer_addr), peer)| {
-            if *r != ServerRole::GameServer || peer.room_name.as_deref() != Some(&room_name) {
+            if *r != ServerRole::GameServer
+                || peer.app_id != app_id
+                || peer.room_name.as_deref() != Some(&room_name)
+            {
                 return None;
             }
             let actor = peer.actor_nr?;
             if interest_group != 0 {
                 let in_group = state
                     .rooms
-                    .get(&room_name)
+                    .get(&room_key)
                     .and_then(|rm| rm.actors.get(&actor))
                     .is_some_and(|a| a.interest_groups.contains(&interest_group));
                 if !in_group {
@@ -1019,8 +1050,18 @@ fn handle_operation(
                 .map(ToOwned::to_owned)
                 .unwrap_or_else(|| format!("local-player-{}", addr.port()));
 
+            let app_id = req
+                .params
+                .get(&param_code::APPLICATION_ID)
+                .and_then(PhotonValue::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+                .unwrap_or_else(|| "default".to_string());
+
             if let Some(peer) = state.peers.get_mut(&(role, addr)) {
                 peer.user_id = user_id.clone();
+                peer.app_id = app_id;
             }
 
             let mut params = ParamMap::new();
@@ -1064,17 +1105,22 @@ fn handle_operation(
             push_msg_to_peer(state, role, addr, channel_id, &resp, true, out);
         }
         op_code::JOIN_LOBBY => {
-            if let Some(peer) = state.peers.get_mut(&(role, addr)) {
+            let app_id = if let Some(peer) = state.peers.get_mut(&(role, addr)) {
                 peer.in_lobby = true;
-            }
+                peer.app_id.clone()
+            } else {
+                "default".to_string()
+            };
             let resp = ok_response(req.op_code, ParamMap::new());
             push_msg_to_peer(state, role, addr, channel_id, &resp, true, out);
 
             let entries: Vec<(PhotonValue, PhotonValue)> = state
                 .rooms
                 .iter()
-                .filter(|(_, r)| r.is_visible)
-                .map(|(name, r)| (PhotonValue::String(name.clone()), r.lobby_entry_hashtable()))
+                .filter(|((aid, _), r)| aid == &app_id && r.is_visible)
+                .map(|((_, name), r)| {
+                    (PhotonValue::String(name.clone()), r.lobby_entry_hashtable())
+                })
                 .collect();
             let mut ev_params = ParamMap::new();
             ev_params.insert(param_code::GAME_LIST, PhotonValue::Hashtable(entries));
@@ -1092,11 +1138,18 @@ fn handle_operation(
             push_msg_to_peer(state, role, addr, channel_id, &resp, true, out);
         }
         op_code::GET_GAME_LIST => {
+            let app_id = state
+                .peers
+                .get(&(role, addr))
+                .map(|p| p.app_id.clone())
+                .unwrap_or_else(|| "default".to_string());
             let entries: Vec<(PhotonValue, PhotonValue)> = state
                 .rooms
                 .iter()
-                .filter(|(_, r)| r.is_visible)
-                .map(|(name, r)| (PhotonValue::String(name.clone()), r.lobby_entry_hashtable()))
+                .filter(|((aid, _), r)| aid == &app_id && r.is_visible)
+                .map(|((_, name), r)| {
+                    (PhotonValue::String(name.clone()), r.lobby_entry_hashtable())
+                })
                 .collect();
             let mut params = ParamMap::new();
             params.insert(param_code::GAME_LIST, PhotonValue::Hashtable(entries));
@@ -1123,6 +1176,12 @@ fn handle_operation(
                     .map(ToOwned::to_owned)
                     .unwrap_or_else(|| format!("local-room-{peer_port}"));
 
+                let app_id = state
+                    .peers
+                    .get(&(role, addr))
+                    .map(|p| p.app_id.clone())
+                    .unwrap_or_else(|| "default".to_string());
+                let room_key = (app_id, room_name.clone());
                 let join_mode = req
                     .params
                     .get(&215)
@@ -1131,7 +1190,7 @@ fn handle_operation(
                 if req.op_code == op_code::CREATE_GAME {
                     if state
                         .rooms
-                        .get(&room_name)
+                        .get(&room_key)
                         .is_some_and(|r| !r.actors.is_empty())
                     {
                         let resp = err_response(
@@ -1142,18 +1201,14 @@ fn handle_operation(
                         push_msg_to_peer(state, role, addr, channel_id, &resp, true, out);
                         return;
                     }
-                    if !state.rooms.contains_key(&room_name)
-                        && state.rooms.len() >= MAX_PHOTON_ROOMS
+                    if !state.rooms.contains_key(&room_key) && state.rooms.len() >= MAX_PHOTON_ROOMS
                     {
                         let resp =
                             err_response(req.op_code, return_code::GAME_FULL, "Room limit reached");
                         push_msg_to_peer(state, role, addr, channel_id, &resp, true, out);
                         return;
                     }
-                    let room = state
-                        .rooms
-                        .entry(room_name.clone())
-                        .or_insert_with(RoomState::new);
+                    let room = state.rooms.entry(room_key).or_insert_with(RoomState::new);
                     if let Some(gp) = req
                         .params
                         .get(&param_code::GAME_PROPERTIES)
@@ -1162,7 +1217,7 @@ fn handle_operation(
                         room.apply_properties(gp);
                     }
                 } else {
-                    match state.rooms.get(&room_name) {
+                    match state.rooms.get(&room_key) {
                         Some(r) if !r.is_open && !r.actors.is_empty() => {
                             let resp =
                                 err_response(req.op_code, return_code::GAME_CLOSED, "Game closed");
@@ -1189,10 +1244,7 @@ fn handle_operation(
                                 push_msg_to_peer(state, role, addr, channel_id, &resp, true, out);
                                 return;
                             }
-                            state
-                                .rooms
-                                .entry(room_name.clone())
-                                .or_insert_with(RoomState::new);
+                            state.rooms.entry(room_key).or_insert_with(RoomState::new);
                         }
                         None => {
                             let resp = err_response(
@@ -1223,15 +1275,21 @@ fn handle_operation(
             }
         }
         op_code::JOIN_RANDOM_GAME => {
+            let app_id = state
+                .peers
+                .get(&(role, addr))
+                .map(|p| p.app_id.clone())
+                .unwrap_or_else(|| "default".to_string());
             let matching_room = state
                 .rooms
                 .iter()
-                .find(|(_, r)| {
-                    r.is_open
+                .find(|((aid, _), r)| {
+                    aid == &app_id
+                        && r.is_open
                         && r.is_visible
                         && (r.max_players == 0 || r.actors.len() < usize::from(r.max_players))
                 })
-                .map(|(name, _)| name.clone());
+                .map(|((_, name), _)| name.clone());
 
             let Some(room_name) = matching_room else {
                 let resp = err_response(
@@ -1267,10 +1325,15 @@ fn handle_operation(
             handle_raise_event(state, addr, channel_id, reliable, &req, out);
         }
         op_code::SET_PROPERTIES => {
-            let Some((room_name, sender_actor)) = state
+            let Some((app_id, room_name, sender_actor)) = state
                 .peers
                 .get(&(ServerRole::GameServer, addr))
-                .and_then(|p| p.room_name.clone().zip(p.actor_nr))
+                .and_then(|p| {
+                    p.room_name
+                        .clone()
+                        .zip(p.actor_nr)
+                        .map(|(r, a)| (p.app_id.clone(), r, a))
+                })
             else {
                 let resp = err_response(
                     req.op_code,
@@ -1297,8 +1360,9 @@ fn handle_operation(
                 .and_then(PhotonValue::as_hashtable)
                 .unwrap_or(&[]);
 
+            let room_key = (app_id.clone(), room_name.clone());
             let mut applied = Vec::new();
-            if let Some(room) = state.rooms.get_mut(&room_name) {
+            if let Some(room) = state.rooms.get_mut(&room_key) {
                 if target_actor <= 0 {
                     applied = room.apply_properties(incoming);
                 } else if let Some(actor) = room.actors.get_mut(&target_actor) {
@@ -1325,7 +1389,7 @@ fn handle_operation(
                     code: event_code::PROPERTIES_CHANGED,
                     params: ev_params,
                 });
-                let targets = find_peer_addrs_in_room(state, &room_name, |_| true);
+                let targets = find_peer_addrs_in_room(state, &app_id, &room_name, |_| true);
                 for (target_addr, _, _) in targets {
                     push_msg_to_peer(
                         state,
@@ -1340,12 +1404,12 @@ fn handle_operation(
             }
         }
         op_code::GET_PROPERTIES => {
-            let room_name = state
+            let room_key = state
                 .peers
                 .get(&(ServerRole::GameServer, addr))
-                .and_then(|p| p.room_name.clone());
+                .and_then(|p| p.room_name.clone().map(|r| (p.app_id.clone(), r)));
             let mut params = ParamMap::new();
-            if let Some(room) = room_name.as_deref().and_then(|n| state.rooms.get(n)) {
+            if let Some(room) = room_key.as_ref().and_then(|k| state.rooms.get(k)) {
                 params.insert(param_code::GAME_PROPERTIES, room.properties_hashtable());
                 params.insert(param_code::PLAYER_PROPERTIES, room.player_properties_map());
             }
@@ -1353,14 +1417,19 @@ fn handle_operation(
             push_msg_to_peer(state, role, addr, channel_id, &resp, true, out);
         }
         op_code::CHANGE_GROUPS => {
-            if let Some((room_name, actor_nr)) = state
+            if let Some((room_key, actor_nr)) = state
                 .peers
                 .get(&(ServerRole::GameServer, addr))
-                .and_then(|p| p.room_name.clone().zip(p.actor_nr))
+                .and_then(|p| {
+                    p.room_name
+                        .clone()
+                        .zip(p.actor_nr)
+                        .map(|(r, a)| ((p.app_id.clone(), r), a))
+                })
             {
                 if let Some(actor) = state
                     .rooms
-                    .get_mut(&room_name)
+                    .get_mut(&room_key)
                     .and_then(|r| r.actors.get_mut(&actor_nr))
                 {
                     if let Some(PhotonValue::ByteArray(remove)) = req.params.get(&239) {
@@ -1519,6 +1588,14 @@ fn handle_datagram(
                     {
                         continue;
                     }
+                    let reconnect_new_challenge = guard
+                        .peers
+                        .get(&(role, addr))
+                        .is_some_and(|existing| existing.challenge != pkt.challenge);
+                    if reconnect_new_challenge {
+                        handle_leave_game(&mut guard, role, addr, &mut out);
+                        guard.peers.remove(&(role, addr));
+                    }
                     let assigned_peer_id = if let Some(existing) = guard.peers.get(&(role, addr)) {
                         existing.peer_id
                     } else {
@@ -1535,11 +1612,12 @@ fn handle_datagram(
                             use_crc,
                             challenge: pkt.challenge,
                             user_id: String::new(),
+                            app_id: "default".to_string(),
                             in_lobby: false,
                             room_name: None,
                             actor_nr: None,
-                            next_reliable_seq: 1,
-                            next_unreliable_seq: 0,
+                            next_reliable_seq: HashMap::new(),
+                            next_unreliable_seq: HashMap::new(),
                             seen_reliable_seqs: HashMap::new(),
                             fragments: FragmentAssembler::default(),
                             last_seen: Instant::now(),
@@ -2274,5 +2352,103 @@ mod tests {
     #[test]
     fn udp_loopback_three_clients_v18() {
         run_three_client_flow(WireProtocol::GpBinaryV18);
+    }
+
+    #[test]
+    fn enet_sequence_numbers_are_isolated_per_channel() {
+        let mut peer = PeerSession {
+            peer_id: 1,
+            role: ServerRole::GameServer,
+            addr: "127.0.0.1:5000".parse().unwrap(),
+            protocol: WireProtocol::GpBinaryV16,
+            use_crc: false,
+            challenge: 42,
+            user_id: "u1".to_string(),
+            app_id: "default".to_string(),
+            in_lobby: false,
+            room_name: None,
+            actor_nr: Some(1),
+            next_reliable_seq: HashMap::new(),
+            next_unreliable_seq: HashMap::new(),
+            seen_reliable_seqs: HashMap::new(),
+            fragments: FragmentAssembler::default(),
+            last_seen: Instant::now(),
+        };
+        let d0 = build_reliable_deliveries(&mut peer, 0, vec![1, 2, 3]);
+        let d1 = build_reliable_deliveries(&mut peer, 1, vec![4, 5, 6]);
+        match (&d0.commands[0], &d1.commands[0]) {
+            (
+                EnetCommand::SendReliable {
+                    reliable_seq: s0, ..
+                },
+                EnetCommand::SendReliable {
+                    reliable_seq: s1, ..
+                },
+            ) => {
+                assert_eq!(*s0, 1);
+                assert_eq!(*s1, 1);
+            }
+            _ => panic!("expected SendReliable"),
+        }
+        let u0 = build_unreliable_delivery(&mut peer, 0, vec![7]);
+        match &u0.commands[0] {
+            EnetCommand::SendUnreliable {
+                reliable_seq,
+                unreliable_seq,
+                ..
+            } => {
+                assert_eq!(*reliable_seq, 1);
+                assert_eq!(*unreliable_seq, 1);
+            }
+            _ => panic!("expected SendUnreliable"),
+        }
+    }
+
+    #[test]
+    fn rooms_are_isolated_by_app_id() {
+        let ports = PhotonServerPorts {
+            nameserver_port: 5058,
+            master_port: 5055,
+            game_port: 5056,
+        };
+        let mut state = ServerState::new(
+            ports,
+            Some("127.0.0.1".to_string()),
+            IpAddr::from([127, 0, 0, 1]),
+        );
+        let addr_a: SocketAddr = "127.0.0.1:41001".parse().unwrap();
+        let addr_b: SocketAddr = "127.0.0.1:41002".parse().unwrap();
+        for (idx, (addr, app_id)) in [(addr_a, "game-app"), (addr_b, "voice-app")]
+            .into_iter()
+            .enumerate()
+        {
+            state.peers.insert(
+                (ServerRole::GameServer, addr),
+                PeerSession {
+                    peer_id: (idx + 1) as u16,
+                    role: ServerRole::GameServer,
+                    addr,
+                    protocol: WireProtocol::GpBinaryV16,
+                    use_crc: false,
+                    challenge: 1,
+                    user_id: format!("u{}", idx + 1),
+                    app_id: app_id.to_string(),
+                    in_lobby: false,
+                    room_name: Some("shared-room".to_string()),
+                    actor_nr: Some(1),
+                    next_reliable_seq: HashMap::new(),
+                    next_unreliable_seq: HashMap::new(),
+                    seen_reliable_seqs: HashMap::new(),
+                    fragments: FragmentAssembler::default(),
+                    last_seen: Instant::now(),
+                },
+            );
+        }
+        let game_peers = find_peer_addrs_in_room(&state, "game-app", "shared-room", |_| true);
+        let voice_peers = find_peer_addrs_in_room(&state, "voice-app", "shared-room", |_| true);
+        assert_eq!(game_peers.len(), 1);
+        assert_eq!(game_peers[0].0, addr_a);
+        assert_eq!(voice_peers.len(), 1);
+        assert_eq!(voice_peers[0].0, addr_b);
     }
 }

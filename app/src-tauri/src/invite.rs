@@ -112,6 +112,14 @@ fn normalize_payload(mut payload: InvitePayload) -> Result<InvitePayload, String
             if parsed.port() < 1024 {
                 return Err("Порт внутри приглашения должен быть >= 1024".to_string());
             }
+            if parsed.ip().is_unspecified() || parsed.ip().is_multicast() {
+                return Err("Недопустимый адрес внутри приглашения".to_string());
+            }
+            if let SocketAddr::V4(v4) = parsed {
+                if v4.ip().is_broadcast() {
+                    return Err("Broadcast-адрес недопустим внутри приглашения".to_string());
+                }
+            }
             Some(parsed.to_string())
         }
         _ => None,
@@ -134,7 +142,7 @@ fn normalize_payload(mut payload: InvitePayload) -> Result<InvitePayload, String
     payload.tunnel_ticket = match payload.tunnel_ticket {
         Some(t) if !t.trim().is_empty() => {
             let trimmed = t.trim();
-            if trimmed.len() > 1800 || trimmed.chars().any(|c| c.is_whitespace() || c.is_control())
+            if trimmed.len() > 2600 || trimmed.chars().any(|c| c.is_whitespace() || c.is_control())
             {
                 return Err("Некорректный тикет туннеля внутри приглашения".to_string());
             }

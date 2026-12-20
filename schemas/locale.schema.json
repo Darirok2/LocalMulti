@@ -1,0 +1,19 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://localmulti.org/schemas/locale.schema.json",
+  "title": "LocalMulti Plugin Locale",
+  "type": "object",
+  "required": ["schema_version", "lang", "strings"],
+  "additionalProperties": false,
+  "properties": {
+    "schema_version": { "const": 1 },
+    "lang": {
+      "type": "string",
+      "pattern": "^[a-zA-Z]{2,3}(-[a-zA-Z0-9]{2,8})?$"
+    },
+    "strings": {
+      "type": "object",
+      "additionalProperties": { "type": "string", "maxLength": 512 }
+    }
+  }
+}

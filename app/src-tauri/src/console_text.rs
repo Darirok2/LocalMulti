@@ -53,7 +53,14 @@ fn decode_windows_code_page(bytes: &[u8]) -> Option<String> {
 }
 
 pub fn display_safe_path(path: &Path) -> String {
-    let mut raw = path.to_string_lossy().replace(r"\?", "");
+    let raw_lossy = path.to_string_lossy();
+    let mut raw = if let Some(rest) = raw_lossy.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{rest}")
+    } else if let Some(rest) = raw_lossy.strip_prefix(r"\\?\") {
+        rest.to_string()
+    } else {
+        raw_lossy.into_owned()
+    };
     let mut replacements: Vec<(String, &str)> = Vec::new();
     for (key, token) in [
         ("LOCALAPPDATA", "%LOCALAPPDATA%"),
@@ -112,10 +119,21 @@ pub fn scrub_tool_output(raw: &str) -> String {
     }
     replacements.sort_by_key(|(val, _)| std::cmp::Reverse(val.len()));
     for (prefix, token) in replacements {
-        let lower_out = out.to_ascii_lowercase();
         let lower_prefix = prefix.to_ascii_lowercase();
-        if let Some(idx) = lower_out.find(&lower_prefix) {
-            out = format!("{}{}{}", &out[..idx], token, &out[idx + prefix.len()..]);
+        let mut search_from = 0usize;
+        while search_from < out.len() {
+            let lower_tail = out[search_from..].to_ascii_lowercase();
+            let Some(rel) = lower_tail.find(&lower_prefix) else {
+                break;
+            };
+            let idx = search_from + rel;
+            let end = idx + prefix.len();
+            if out.is_char_boundary(idx) && out.is_char_boundary(end) {
+                out.replace_range(idx..end, token);
+                search_from = idx + token.len();
+            } else {
+                break;
+            }
         }
     }
     out.chars()

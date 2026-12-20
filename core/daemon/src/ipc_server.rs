@@ -28,6 +28,62 @@ enum ClientMessage {
     Disconnected { client_id: u64 },
 }
 
+enum AsyncWorkDone {
+    SendResponse {
+        client_id: u64,
+        response: Box<IpcResponse>,
+    },
+    CommitWorkshopPack {
+        client_id: u64,
+        id: u64,
+        app_id: String,
+        workshop_id: String,
+        title: String,
+        result: Result<(std::path::PathBuf, String, u64), String>,
+    },
+    CommitModSync {
+        client_id: u64,
+        id: u64,
+        result: Result<
+            (
+                String,
+                String,
+                localmulti_protocol::ModManifest,
+                Vec<String>,
+            ),
+            String,
+        >,
+    },
+}
+
+fn spawn_async_download(
+    tx: Sender<AsyncWorkDone>,
+    client_id: u64,
+    id: u64,
+    prep: Result<crate::session::PreparedSingleDownload, String>,
+) {
+    match prep {
+        Ok(job) => {
+            std::thread::spawn(move || {
+                let response = match job.execute() {
+                    Ok(path) => IpcResponse::success(id, Some(IpcPayload::PathValue { path })),
+                    Err(e) => IpcResponse::failure(id, e),
+                };
+                let _ = tx.send(AsyncWorkDone::SendResponse {
+                    client_id,
+                    response: Box::new(response),
+                });
+            });
+        }
+        Err(e) => {
+            let _ = tx.send(AsyncWorkDone::SendResponse {
+                client_id,
+                response: Box::new(IpcResponse::failure(id, e)),
+            });
+        }
+    }
+}
+
 pub fn run_daemon_loop(manager: SessionManager) -> Result<(), String> {
     run_daemon_loop_with_stdin_watch(manager, false)
 }
@@ -51,11 +107,33 @@ pub fn run_daemon_loop_with_stdin_watch(
         .map_err(|e| format!("Ошибка получения порта IPC: {e}"))?
         .port();
 
+    let mesh_port_pref = manager.local_session_port().saturating_add(50);
+    let mut lan_mesh = localmulti_lan_mesh::LanMeshServer::start(
+        &format!("0.0.0.0:{mesh_port_pref}"),
+        manager.snapshot().player_name,
+    )
+    .or_else(|_| {
+        localmulti_lan_mesh::LanMeshServer::start("0.0.0.0:0", manager.snapshot().player_name)
+    })
+    .ok();
+    let shim_endpoint = lan_mesh
+        .as_ref()
+        .map(|m| m.ipc_endpoint().to_string())
+        .unwrap_or_default();
+    let shim_token = lan_mesh
+        .as_ref()
+        .map(|m| m.ipc_token().to_string())
+        .unwrap_or_default();
+    let shim_mesh_port = lan_mesh.as_ref().map(|m| m.mesh_addr().port()).unwrap_or(0);
+
     let ready_line = format!(
-        "LOCALMULTI_READY {{\"port\":{},\"token\":\"{}\",\"pid\":{}}}",
+        "LOCALMULTI_READY {{\"port\":{},\"token\":\"{}\",\"pid\":{},\"shimEndpoint\":\"{}\",\"shimToken\":\"{}\",\"shimMeshPort\":{}}}",
         ipc_port,
         token,
-        std::process::id()
+        std::process::id(),
+        shim_endpoint,
+        shim_token,
+        shim_mesh_port
     );
     {
         let mut stdout = std::io::stdout().lock();
@@ -82,6 +160,7 @@ pub fn run_daemon_loop_with_stdin_watch(
     }
 
     let (cmd_tx, cmd_rx) = mpsc::channel::<ClientMessage>();
+    let (async_tx, async_rx) = mpsc::channel::<AsyncWorkDone>();
     let mut clients: HashMap<u64, ConnectedClient> = HashMap::new();
     let mut next_client_id: u64 = 1;
     let mut had_authenticated_client = false;
@@ -162,14 +241,168 @@ pub fn run_daemon_loop_with_stdin_watch(
                         all_disconnected_since = None;
                     }
 
-                    let (resp, should_stop) =
-                        handle_command(&mut manager, envelope.id, envelope.command);
-                    let wire = IpcWireMessage::Response(Box::new(resp));
-                    send_to_client(&mut clients, client_id, &wire);
-                    if should_stop {
-                        shutdown_requested = true;
-                        break;
+                    match envelope.command {
+                        IpcCommand::DownloadSharedSave => {
+                            spawn_async_download(
+                                async_tx.clone(),
+                                client_id,
+                                envelope.id,
+                                manager.prepare_download_shared_save(),
+                            );
+                        }
+                        IpcCommand::DownloadSharedBridge { kind } => {
+                            spawn_async_download(
+                                async_tx.clone(),
+                                client_id,
+                                envelope.id,
+                                manager.prepare_download_shared_bridge(&kind),
+                            );
+                        }
+                        IpcCommand::DownloadSharedWorkshopPack { workshop_id } => {
+                            spawn_async_download(
+                                async_tx.clone(),
+                                client_id,
+                                envelope.id,
+                                manager.prepare_download_shared_workshop_pack(&workshop_id),
+                            );
+                        }
+                        IpcCommand::SyncModsFromHost => {
+                            let id = envelope.id;
+                            match manager.prepare_sync_mods_from_host() {
+                                Ok(prep) => {
+                                    if prep.diff.missing_on_client.is_empty()
+                                        && prep.diff.version_mismatch.is_empty()
+                                    {
+                                        let resp = IpcResponse::success(
+                                            id,
+                                            Some(IpcPayload::ModSyncResult {
+                                                synced_files: Vec::new(),
+                                                state: Box::new(manager.snapshot()),
+                                            }),
+                                        );
+                                        send_to_client(
+                                            &mut clients,
+                                            client_id,
+                                            &IpcWireMessage::Response(Box::new(resp)),
+                                        );
+                                    } else {
+                                        let tx = async_tx.clone();
+                                        std::thread::spawn(move || {
+                                            let result = prep.execute();
+                                            let _ = tx.send(AsyncWorkDone::CommitModSync {
+                                                client_id,
+                                                id,
+                                                result,
+                                            });
+                                        });
+                                    }
+                                }
+                                Err(e) => {
+                                    let resp = IpcResponse::failure(id, e);
+                                    send_to_client(
+                                        &mut clients,
+                                        client_id,
+                                        &IpcWireMessage::Response(Box::new(resp)),
+                                    );
+                                }
+                            }
+                        }
+                        IpcCommand::PublishSharedWorkshopPack {
+                            app_id,
+                            workshop_id,
+                            title,
+                            bundle_path,
+                        } => {
+                            let tx = async_tx.clone();
+                            let id = envelope.id;
+                            std::thread::spawn(move || {
+                                let result =
+                                    SessionManager::hash_validated_workshop_bundle(&bundle_path);
+                                let _ = tx.send(AsyncWorkDone::CommitWorkshopPack {
+                                    client_id,
+                                    id,
+                                    app_id,
+                                    workshop_id,
+                                    title,
+                                    result,
+                                });
+                            });
+                        }
+                        other_cmd => {
+                            let (resp, should_stop) =
+                                handle_command(&mut manager, envelope.id, other_cmd);
+                            let wire = IpcWireMessage::Response(Box::new(resp));
+                            send_to_client(&mut clients, client_id, &wire);
+                            if should_stop {
+                                shutdown_requested = true;
+                                break;
+                            }
+                        }
                     }
+                }
+            }
+        }
+
+        // 2b. Commit completed async file transfers/hashes without stalling heartbeats
+        while let Ok(done) = async_rx.try_recv() {
+            match done {
+                AsyncWorkDone::SendResponse {
+                    client_id,
+                    response,
+                } => {
+                    let wire = IpcWireMessage::Response(response);
+                    send_to_client(&mut clients, client_id, &wire);
+                }
+                AsyncWorkDone::CommitWorkshopPack {
+                    client_id,
+                    id,
+                    app_id,
+                    workshop_id,
+                    title,
+                    result,
+                } => {
+                    let response = match result.and_then(|(path, sha, size_bytes)| {
+                        manager.commit_shared_workshop_pack(
+                            &app_id,
+                            &workshop_id,
+                            &title,
+                            path,
+                            sha,
+                            size_bytes,
+                        )
+                    }) {
+                        Ok(()) => IpcResponse::success(
+                            id,
+                            Some(IpcPayload::State {
+                                state: manager.snapshot(),
+                            }),
+                        ),
+                        Err(e) => IpcResponse::failure(id, e),
+                    };
+                    let wire = IpcWireMessage::Response(Box::new(response));
+                    send_to_client(&mut clients, client_id, &wire);
+                }
+                AsyncWorkDone::CommitModSync {
+                    client_id,
+                    id,
+                    result,
+                } => {
+                    let response = match result.and_then(|(gid, gdir, manifest, synced)| {
+                        manager
+                            .finish_sync_mods_from_host(&gid, &gdir, &manifest)
+                            .map(|()| synced)
+                    }) {
+                        Ok(synced_files) => IpcResponse::success(
+                            id,
+                            Some(IpcPayload::ModSyncResult {
+                                synced_files,
+                                state: Box::new(manager.snapshot()),
+                            }),
+                        ),
+                        Err(e) => IpcResponse::failure(id, e),
+                    };
+                    let wire = IpcWireMessage::Response(Box::new(response));
+                    send_to_client(&mut clients, client_id, &wire);
                 }
             }
         }
@@ -197,6 +430,21 @@ pub fn run_daemon_loop_with_stdin_watch(
 
         if manager.take_dirty() {
             let state = manager.snapshot();
+            if let Some(ref mesh) = lan_mesh {
+                let mut mesh_peers = Vec::new();
+                let self_peer_id = manager.local_peer_id();
+                for peer in &state.session.peers {
+                    if peer.peer_id == self_peer_id {
+                        continue;
+                    }
+                    if let Ok(sock) = peer.addr.parse::<std::net::SocketAddr>() {
+                        if let Some(mp) = sock.port().checked_add(50) {
+                            mesh_peers.push(std::net::SocketAddr::new(sock.ip(), mp));
+                        }
+                    }
+                }
+                mesh.update_remote_peers(mesh_peers);
+            }
             broadcast_event(
                 &mut clients,
                 &IpcEvent::StateChanged {
@@ -208,6 +456,9 @@ pub fn run_daemon_loop_with_stdin_watch(
         std::thread::sleep(Duration::from_millis(25));
     }
 
+    if let Some(mut mesh) = lan_mesh.take() {
+        mesh.stop();
+    }
     manager.close_room();
     Ok(())
 }
@@ -444,6 +695,35 @@ fn handle_command(
             ),
             Err(e) => (IpcResponse::failure(id, e), false),
         },
+        IpcCommand::PublishSharedWorkshopPack {
+            app_id,
+            workshop_id,
+            title,
+            bundle_path,
+        } => {
+            match manager.publish_shared_workshop_pack(&app_id, &workshop_id, &title, &bundle_path)
+            {
+                Ok(()) => (
+                    IpcResponse::success(
+                        id,
+                        Some(IpcPayload::State {
+                            state: manager.snapshot(),
+                        }),
+                    ),
+                    false,
+                ),
+                Err(e) => (IpcResponse::failure(id, e), false),
+            }
+        }
+        IpcCommand::DownloadSharedWorkshopPack { workshop_id } => {
+            match manager.download_shared_workshop_pack(&workshop_id) {
+                Ok(path) => (
+                    IpcResponse::success(id, Some(IpcPayload::PathValue { path })),
+                    false,
+                ),
+                Err(e) => (IpcResponse::failure(id, e), false),
+            }
+        }
         IpcCommand::SetModSyncEndpoint { endpoint } => {
             match manager.set_mod_sync_endpoint(endpoint.as_deref()) {
                 Ok(()) => (
@@ -472,6 +752,44 @@ fn handle_command(
                 Err(e) => (IpcResponse::failure(id, e), false),
             }
         }
+        IpcCommand::SendChatMessage { text, kind } => {
+            match manager.send_chat_message(&text, &kind) {
+                Ok(()) => (
+                    IpcResponse::success(
+                        id,
+                        Some(IpcPayload::State {
+                            state: manager.snapshot(),
+                        }),
+                    ),
+                    false,
+                ),
+                Err(e) => (IpcResponse::failure(id, e), false),
+            }
+        }
+        IpcCommand::SetPeerPreflight { preflight } => match manager.set_peer_preflight(preflight) {
+            Ok(()) => (
+                IpcResponse::success(
+                    id,
+                    Some(IpcPayload::State {
+                        state: manager.snapshot(),
+                    }),
+                ),
+                false,
+            ),
+            Err(e) => (IpcResponse::failure(id, e), false),
+        },
+        IpcCommand::TriggerSyncStart => match manager.trigger_sync_start() {
+            Ok(_) => (
+                IpcResponse::success(
+                    id,
+                    Some(IpcPayload::State {
+                        state: manager.snapshot(),
+                    }),
+                ),
+                false,
+            ),
+            Err(e) => (IpcResponse::failure(id, e), false),
+        },
         IpcCommand::RefreshDiscovery => {
             manager.refresh_discovery();
             (

@@ -48,10 +48,12 @@ struct PortholeState {
     game_endpoint: Option<String>,
     transfer_endpoint: Option<String>,
     exposed_target: Option<String>,
+    generation: u64,
 }
 
 impl PortholeState {
     fn clear_active(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
         if let Some(mut child) = self.active_child.take() {
             let _ = child.kill();
             let _ = child.wait();
@@ -182,7 +184,7 @@ impl PortholeManager {
         // share_code can take up to ~12s; blocking status()/stop() that long freezes
         // the UI and prevents cancel. Child is stored before the wait so stop() can
         // kill it mid-startup.
-        let (stdout, stderr) = {
+        let (my_gen, stdout, stderr) = {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             let exe =
                 Self::find_porthole_exe_with_custom(st.custom_exe.as_deref()).ok_or_else(|| {
@@ -201,6 +203,7 @@ impl PortholeManager {
             }
 
             st.clear_active();
+            let my_gen = st.generation;
 
             let cfg_path = ensure_isolated_config_file()?;
             let mut cmd = Command::new(&exe);
@@ -231,21 +234,28 @@ impl PortholeManager {
             let stderr = child.stderr.take();
             st.active_child = Some(child);
             st.active_mode = Some("expose".to_string());
-            (stdout, stderr)
+            (my_gen, stdout, stderr)
         };
 
         let code = match wait_for_share_code(stdout, stderr) {
             Ok(code) => code,
             Err(err) => {
                 let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                st.clear_active();
+                if st.generation == my_gen {
+                    st.clear_active();
+                }
                 return Err(err);
             }
         };
 
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if st.active_child.is_none() || st.active_mode.as_deref() != Some("expose") {
-            st.clear_active();
+        if st.generation != my_gen
+            || st.active_child.is_none()
+            || st.active_mode.as_deref() != Some("expose")
+        {
+            if st.generation == my_gen {
+                st.clear_active();
+            }
             return Err("Porthole был остановлен во время открытия туннеля".to_string());
         }
         st.share_code = Some(code);
@@ -267,7 +277,7 @@ impl PortholeManager {
 
         // Same lock discipline as expose_udp: do not hold state across the multi-second
         // wait_for_local_endpoints so status()/stop() stay responsive.
-        let (target_session_port, stdout, stderr) = {
+        let (my_gen, target_session_port, stdout, stderr) = {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             let exe =
                 Self::find_porthole_exe_with_custom(st.custom_exe.as_deref()).ok_or_else(|| {
@@ -276,6 +286,7 @@ impl PortholeManager {
                 })?;
 
             st.clear_active();
+            let my_gen = st.generation;
 
             let target_session_port = expected_session_port.unwrap_or(47821);
             let remap_arg = format!("{target_session_port}:0");
@@ -309,7 +320,7 @@ impl PortholeManager {
             let stderr = child.stderr.take();
             st.active_child = Some(child);
             st.active_mode = Some("connect".to_string());
-            (target_session_port, stdout, stderr)
+            (my_gen, target_session_port, stdout, stderr)
         };
 
         let (ready_ports, fallback_endpoints) =
@@ -317,7 +328,9 @@ impl PortholeManager {
                 Ok(res) => res,
                 Err(err) => {
                     let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                    st.clear_active();
+                    if st.generation == my_gen {
+                        st.clear_active();
+                    }
                     return Err(err);
                 }
             };
@@ -329,8 +342,13 @@ impl PortholeManager {
             select_transfer_endpoint(&ready_ports, expected_session_port, secondary_port);
 
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if st.active_child.is_none() || st.active_mode.as_deref() != Some("connect") {
-            st.clear_active();
+        if st.generation != my_gen
+            || st.active_child.is_none()
+            || st.active_mode.as_deref() != Some("connect")
+        {
+            if st.generation == my_gen {
+                st.clear_active();
+            }
             return Err("Porthole был остановлен во время подключения".to_string());
         }
         st.share_code = Some(valid_code);
@@ -1118,17 +1136,23 @@ pub fn select_ready_ports(
 
     let secondary = ready
         .iter()
-        .find(|p| p.remote_port == 47584 && Some(p.local_endpoint.as_str()) != primary_local)
+        .find(|p| {
+            p.proto == "udp"
+                && p.remote_port == 47584
+                && Some(p.local_endpoint.as_str()) != primary_local
+        })
         .or_else(|| {
             ready.iter().find(|p| {
-                Some(p.remote_port) != primary_remote
+                p.proto == "udp"
+                    && Some(p.remote_port) != primary_remote
                     && Some(p.local_endpoint.as_str()) != primary_local
                     && is_game_or_photon_port(p.remote_port)
             })
         })
         .or_else(|| {
             ready.iter().find(|p| {
-                Some(p.remote_port) != primary_remote
+                p.proto == "udp"
+                    && Some(p.remote_port) != primary_remote
                     && Some(p.local_endpoint.as_str()) != primary_local
             })
         });

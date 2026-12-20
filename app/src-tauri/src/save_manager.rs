@@ -18,12 +18,311 @@ pub struct SaveSnapshotInfo {
     pub note: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct SaveStatusResponse {
     pub detected_save_dir: Option<String>,
     pub snapshots_root: String,
     pub snapshots: Vec<SaveSnapshotInfo>,
+}
+
+const MAX_SAVE_SLOTS: usize = 12;
+const DEFAULT_SLOT_ID: &str = "default";
+const DEFAULT_SLOT_NAME: &str = "Основной мир";
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SaveSlotInfo {
+    pub id: String,
+    pub name: String,
+    pub updated_epoch_secs: u64,
+    pub updated_at_display: String,
+    pub size_bytes: u64,
+    pub file_count: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SaveSlotsState {
+    pub active_slot_id: String,
+    pub slots: Vec<SaveSlotInfo>,
+}
+
+fn is_valid_slot_id(raw: &str) -> bool {
+    !raw.is_empty()
+        && raw.len() <= 48
+        && raw
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+}
+
+fn slots_manifest_path(data_root: &Path, game_id: &str) -> PathBuf {
+    snapshots_game_root(data_root, game_id).join("slots.json")
+}
+
+fn slot_data_dir(data_root: &Path, game_id: &str, slot_id: &str) -> PathBuf {
+    snapshots_game_root(data_root, game_id)
+        .join("slot_data")
+        .join(slot_id)
+}
+
+fn save_slots_manifest(
+    data_root: &Path,
+    game_id: &str,
+    state: &SaveSlotsState,
+) -> Result<(), String> {
+    let root = snapshots_game_root(data_root, game_id);
+    fs::create_dir_all(&root).map_err(|e| format!("Не удалось создать папку слотов: {e}"))?;
+    let path = slots_manifest_path(data_root, game_id);
+    let json = serde_json::to_string_pretty(state)
+        .map_err(|e| format!("Ошибка сериализации слотов сохранений: {e}"))?;
+    fs::write(&path, json.as_bytes()).map_err(|e| format!("Ошибка записи slots.json: {e}"))
+}
+
+fn default_slots_state() -> SaveSlotsState {
+    SaveSlotsState {
+        active_slot_id: DEFAULT_SLOT_ID.to_string(),
+        slots: vec![SaveSlotInfo {
+            id: DEFAULT_SLOT_ID.to_string(),
+            name: DEFAULT_SLOT_NAME.to_string(),
+            updated_epoch_secs: 0,
+            updated_at_display: "по умолчанию".to_string(),
+            size_bytes: 0,
+            file_count: 0,
+        }],
+    }
+}
+
+pub fn list_save_slots(data_root: &Path, game_id: &str) -> SaveSlotsState {
+    let path = slots_manifest_path(data_root, game_id);
+    let Ok(raw) = fs::read_to_string(&path) else {
+        return default_slots_state();
+    };
+    let Ok(mut state) = serde_json::from_str::<SaveSlotsState>(&raw) else {
+        return default_slots_state();
+    };
+    state.slots.retain(|s| is_valid_slot_id(&s.id));
+    if !state.slots.iter().any(|s| s.id == DEFAULT_SLOT_ID) {
+        state.slots.insert(0, default_slots_state().slots.remove(0));
+    }
+    if !state.slots.iter().any(|s| s.id == state.active_slot_id) {
+        state.active_slot_id = DEFAULT_SLOT_ID.to_string();
+    }
+    state
+}
+
+pub fn active_save_slot_name(data_root: &Path, game_id: &str) -> String {
+    let state = list_save_slots(data_root, game_id);
+    state
+        .slots
+        .iter()
+        .find(|s| s.id == state.active_slot_id)
+        .map(|s| s.name.clone())
+        .unwrap_or_else(|| DEFAULT_SLOT_NAME.to_string())
+}
+
+fn clear_dir_contents_safe(dir: &Path) -> Result<(), String> {
+    let entries = fs::read_dir(dir).map_err(|e| format!("Ошибка чтения {}: {e}", dir.display()))?;
+    for entry in entries.flatten() {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if ft.is_symlink() {
+            continue;
+        }
+        let lower_name = entry
+            .file_name()
+            .to_str()
+            .map(|s| s.to_ascii_lowercase())
+            .unwrap_or_default();
+        if lower_name == "player.log" || lower_name == "player-prev.log" {
+            continue;
+        }
+        let p = entry.path();
+        if ft.is_dir() {
+            let _ = fs::remove_dir_all(&p);
+        } else if ft.is_file() {
+            let _ = fs::remove_file(&p);
+        }
+    }
+    Ok(())
+}
+
+pub fn sync_active_slot_from_save_dir(
+    data_root: &Path,
+    game_id: &str,
+    save_dir: &Path,
+    game_dir: &Path,
+) -> Result<SaveSlotsState, String> {
+    let valid_save = validate_save_dir_safe(save_dir, game_dir)?;
+    let mut state = list_save_slots(data_root, game_id);
+    let slot_dir = slot_data_dir(data_root, game_id, &state.active_slot_id);
+    let pid = std::process::id();
+    let tmp_dir = slot_dir.with_extension(format!("tmp.{pid}"));
+    let old_dir = slot_dir.with_extension(format!("old.{pid}"));
+    let _ = fs::remove_dir_all(&tmp_dir);
+    let _ = fs::remove_dir_all(&old_dir);
+    fs::create_dir_all(&tmp_dir)
+        .map_err(|e| format!("Не удалось подготовить временный каталог слота: {e}"))?;
+    let mut size_bytes = 0u64;
+    let mut file_count = 0usize;
+    if let Err(err) = copy_dir_recursive(&valid_save, &tmp_dir, &mut size_bytes, &mut file_count) {
+        let _ = fs::remove_dir_all(&tmp_dir);
+        return Err(err);
+    }
+    if slot_dir.exists() {
+        fs::rename(&slot_dir, &old_dir)
+            .map_err(|e| format!("Не удалось зарезервировать прошлый слот: {e}"))?;
+    }
+    if let Err(err) = fs::rename(&tmp_dir, &slot_dir) {
+        if old_dir.exists() {
+            let _ = fs::rename(&old_dir, &slot_dir);
+        }
+        let _ = fs::remove_dir_all(&tmp_dir);
+        return Err(format!("Не удалось атомарно обновить слот: {err}"));
+    }
+    let _ = fs::remove_dir_all(&old_dir);
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    if let Some(slot) = state
+        .slots
+        .iter_mut()
+        .find(|s| s.id == state.active_slot_id)
+    {
+        slot.updated_epoch_secs = now;
+        slot.updated_at_display = format_epoch_short(now);
+        slot.size_bytes = size_bytes;
+        slot.file_count = file_count;
+    }
+    save_slots_manifest(data_root, game_id, &state)?;
+    Ok(state)
+}
+
+pub fn create_save_slot(
+    data_root: &Path,
+    game_id: &str,
+    raw_name: &str,
+    copy_from_save_dir: Option<&Path>,
+    game_dir: &Path,
+) -> Result<SaveSlotsState, String> {
+    let name = localmulti_protocol::sanitize_text(raw_name, 40);
+    if name.is_empty() {
+        return Err("Название слота сохранения не может быть пустым".to_string());
+    }
+    let mut state = list_save_slots(data_root, game_id);
+    if state.slots.len() >= MAX_SAVE_SLOTS {
+        return Err(format!("Максимум слотов сохранений: {MAX_SAVE_SLOTS}"));
+    }
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let mut id = format!("slot_{now}");
+    let mut seq = 1u32;
+    while state.slots.iter().any(|s| s.id == id) {
+        id = format!("slot_{now}_{seq}");
+        seq += 1;
+    }
+    let slot_dir = slot_data_dir(data_root, game_id, &id);
+    fs::create_dir_all(&slot_dir)
+        .map_err(|e| format!("Не удалось создать папку нового слота: {e}"))?;
+    let mut size_bytes = 0u64;
+    let mut file_count = 0usize;
+    if let Some(src) = copy_from_save_dir {
+        let valid_src = validate_save_dir_safe(src, game_dir)?;
+        if dir_contains_files(&valid_src) {
+            copy_dir_recursive(&valid_src, &slot_dir, &mut size_bytes, &mut file_count)?;
+        }
+    }
+    state.slots.push(SaveSlotInfo {
+        id,
+        name,
+        updated_epoch_secs: if file_count > 0 { now } else { 0 },
+        updated_at_display: if file_count > 0 {
+            format_epoch_short(now)
+        } else {
+            "пусто".to_string()
+        },
+        size_bytes,
+        file_count,
+    });
+    save_slots_manifest(data_root, game_id, &state)?;
+    Ok(state)
+}
+
+pub fn switch_save_slot(
+    data_root: &Path,
+    game_id: &str,
+    target_slot_id: &str,
+    save_dir: &Path,
+    game_dir: &Path,
+) -> Result<SaveSlotsState, String> {
+    if !is_valid_slot_id(target_slot_id) {
+        return Err("Некорректный идентификатор слота".to_string());
+    }
+    let valid_save = validate_save_dir_safe(save_dir, game_dir)?;
+    let mut state = list_save_slots(data_root, game_id);
+    if !state.slots.iter().any(|s| s.id == target_slot_id) {
+        return Err("Выбранный слот сохранения не найден".to_string());
+    }
+    if state.active_slot_id == target_slot_id {
+        return Ok(state);
+    }
+
+    if dir_contains_files(&valid_save) {
+        let _ = create_save_snapshot(
+            data_root,
+            game_id,
+            &valid_save,
+            game_dir,
+            "Перед сменой слота",
+        );
+    }
+    state = sync_active_slot_from_save_dir(data_root, game_id, &valid_save, game_dir)?;
+
+    clear_dir_contents_safe(&valid_save)?;
+    let target_dir = slot_data_dir(data_root, game_id, target_slot_id);
+    if target_dir.is_dir() && dir_contains_files(&target_dir) {
+        let mut copied_bytes = 0u64;
+        let mut copied_files = 0usize;
+        copy_dir_recursive(
+            &target_dir,
+            &valid_save,
+            &mut copied_bytes,
+            &mut copied_files,
+        )?;
+    }
+
+    state.active_slot_id = target_slot_id.to_string();
+    save_slots_manifest(data_root, game_id, &state)?;
+    Ok(state)
+}
+
+pub fn delete_save_slot(
+    data_root: &Path,
+    game_id: &str,
+    slot_id: &str,
+) -> Result<SaveSlotsState, String> {
+    if slot_id == DEFAULT_SLOT_ID {
+        return Err("Основной слот сохранения нельзя удалить".to_string());
+    }
+    let mut state = list_save_slots(data_root, game_id);
+    if state.active_slot_id == slot_id {
+        return Err("Сначала переключитесь на другой слот, чтобы удалить этот".to_string());
+    }
+    let before = state.slots.len();
+    state.slots.retain(|s| s.id != slot_id);
+    if state.slots.len() == before {
+        return Err("Слот сохранения не найден".to_string());
+    }
+    if is_valid_slot_id(slot_id) {
+        let dir = slot_data_dir(data_root, game_id, slot_id);
+        let _ = fs::remove_dir_all(dir);
+    }
+    save_slots_manifest(data_root, game_id, &state)?;
+    Ok(state)
 }
 
 fn sanitize_id_component(raw: &str) -> String {
@@ -107,10 +406,49 @@ pub fn validate_save_dir_safe(save_dir: &Path, game_dir: &Path) -> Result<PathBu
     if save_low.contains(r"\windows\") || save_low.ends_with(r"\windows") {
         return Err("Нельзя использовать системный каталог для сохранений".to_string());
     }
+    let save_norm = save_low.trim_end_matches('\\');
+    for var in [
+        "USERPROFILE",
+        "LOCALAPPDATA",
+        "APPDATA",
+        "ProgramFiles",
+        "ProgramFiles(x86)",
+        "ProgramData",
+        "PUBLIC",
+        "TEMP",
+        "TMP",
+    ] {
+        if let Ok(val) = std::env::var(var) {
+            let trimmed = val.trim().replace('/', "\\");
+            let low = trimmed.to_ascii_lowercase();
+            let root = low.trim_end_matches('\\');
+            if !root.is_empty() && save_norm == root {
+                return Err(format!(
+                    "Нельзя использовать общую системную папку '{var}' для сохранений"
+                ));
+            }
+            if var == "USERPROFILE" {
+                for sub in ["desktop", "documents", "downloads", "onedrive"] {
+                    if save_norm == format!("{root}\\{sub}") {
+                        return Err(
+                            "Нельзя использовать корневую пользовательскую папку для сохранений"
+                                .to_string(),
+                        );
+                    }
+                }
+            }
+        }
+    }
     let canon_game =
         fs::canonicalize(game_dir).map_err(|e| format!("Не удалось проверить путь игры: {e}"))?;
     if canon_save == canon_game || canon_save.starts_with(&canon_game) {
         return Err("Zero-Overwrite: нельзя выбирать папку внутри директории игры".to_string());
+    }
+    if canon_game.starts_with(&canon_save) {
+        return Err(
+            "Zero-Overwrite: нельзя выбирать родительскую папку, содержащую директорию игры"
+                .to_string(),
+        );
     }
     Ok(canon_save)
 }
@@ -133,13 +471,15 @@ fn name_variants(game_name: &str) -> Vec<String> {
         .chars()
         .filter(|c| c.is_ascii_alphanumeric() || c.is_whitespace())
         .collect();
-    let mut vars = vec![trimmed.to_string()];
-    if !no_spaces.is_empty() && !vars.contains(&no_spaces) {
-        vars.push(no_spaces);
-    }
-    let alpha_trim = alpha_only.trim().to_string();
-    if !alpha_trim.is_empty() && !vars.contains(&alpha_trim) {
-        vars.push(alpha_trim);
+    let mut vars = Vec::new();
+    for cand in [
+        trimmed.to_string(),
+        no_spaces,
+        alpha_only.trim().to_string(),
+    ] {
+        if is_single_normal_segment(&cand) && !vars.contains(&cand) {
+            vars.push(cand);
+        }
     }
     vars
 }
@@ -498,6 +838,7 @@ fn collect_bundle_entries(
     base: &Path,
     cur: &Path,
     running_bytes: &mut u64,
+    max_bytes: u64,
     out: &mut Vec<(String, Vec<u8>)>,
 ) -> Result<(), String> {
     let entries = fs::read_dir(cur).map_err(|e| format!("Ошибка чтения папки сохранения: {e}"))?;
@@ -510,7 +851,7 @@ fn collect_bundle_entries(
         }
         let p = entry.path();
         if ft.is_dir() {
-            collect_bundle_entries(base, &p, running_bytes, out)?;
+            collect_bundle_entries(base, &p, running_bytes, max_bytes, out)?;
         } else if ft.is_file() {
             let rel = p
                 .strip_prefix(base)
@@ -519,8 +860,11 @@ fn collect_bundle_entries(
                 .replace('\\', "/");
             let bytes = fs::read(&p).map_err(|e| format!("Ошибка чтения файла сохранения: {e}"))?;
             *running_bytes = running_bytes.saturating_add(bytes.len() as u64);
-            if *running_bytes > MAX_SNAPSHOT_BYTES {
-                return Err("Размер архива мира превышает 100 MiB".to_string());
+            if *running_bytes > max_bytes {
+                return Err(format!(
+                    "Размер архива превышает {} MiB",
+                    max_bytes / (1024 * 1024)
+                ));
             }
             out.push((rel, bytes));
         }
@@ -528,21 +872,17 @@ fn collect_bundle_entries(
     Ok(())
 }
 
-/// Packs a snapshot's `files/` folder into a single portable `LMSV1` `.lmsave` bundle.
-pub fn pack_snapshot_to_bundle(
-    snapshot_files_dir: &Path,
+/// Packs a directory into a single portable `LMSV1` bundle with an explicit size limit.
+pub fn pack_dir_to_bundle_with_limit(
+    src_dir: &Path,
     out_bundle_path: &Path,
-) -> Result<u64, String> {
+    max_bytes: u64,
+) -> Result<(usize, u64), String> {
     let mut items = Vec::new();
     let mut total_bytes = 0u64;
-    collect_bundle_entries(
-        snapshot_files_dir,
-        snapshot_files_dir,
-        &mut total_bytes,
-        &mut items,
-    )?;
+    collect_bundle_entries(src_dir, src_dir, &mut total_bytes, max_bytes, &mut items)?;
     if items.is_empty() {
-        return Err("В сохранении нет файлов для упаковки".to_string());
+        return Err("В папке нет файлов для упаковки".to_string());
     }
 
     if let Some(parent) = out_bundle_path.parent() {
@@ -557,25 +897,75 @@ pub fn pack_snapshot_to_bundle(
     for (rel, data) in &items {
         let rel_bytes = rel.as_bytes();
         let rel_len = u16::try_from(rel_bytes.len())
-            .map_err(|_| "Слишком длинный путь файла внутри сохранения".to_string())?;
+            .map_err(|_| "Слишком длинный путь файла внутри пакета".to_string())?;
         buf.extend_from_slice(&rel_len.to_le_bytes());
         buf.extend_from_slice(rel_bytes);
         buf.extend_from_slice(&(data.len() as u64).to_le_bytes());
         buf.extend_from_slice(data);
     }
 
-    fs::write(out_bundle_path, &buf)
-        .map_err(|e| format!("Не удалось записать пакет сохранения: {e}"))?;
-    Ok(buf.len() as u64)
+    fs::write(out_bundle_path, &buf).map_err(|e| format!("Не удалось записать пакет: {e}"))?;
+    Ok((items.len(), buf.len() as u64))
+}
+
+/// Packs a snapshot's `files/` folder into a single portable `LMSV1` `.lmsave` bundle.
+pub fn pack_snapshot_to_bundle(
+    snapshot_files_dir: &Path,
+    out_bundle_path: &Path,
+) -> Result<u64, String> {
+    let (_, len) =
+        pack_dir_to_bundle_with_limit(snapshot_files_dir, out_bundle_path, MAX_SNAPSHOT_BYTES)?;
+    Ok(len)
+}
+
+fn is_reserved_windows_name(seg: &str) -> bool {
+    let stem = seg.split('.').next().unwrap_or(seg).trim_end();
+    let upper = stem.to_ascii_uppercase();
+    matches!(
+        upper.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
 }
 
 fn validate_safe_rel_path(rel: &str) -> Result<PathBuf, String> {
-    if rel.is_empty() || rel.starts_with('/') || rel.starts_with('\\') || rel.contains(':') {
+    if rel.is_empty()
+        || rel.starts_with('/')
+        || rel.starts_with('\\')
+        || rel.contains(':')
+        || rel.chars().any(char::is_control)
+    {
         return Err("Недопустимый путь внутри пакета сохранения".to_string());
     }
     let mut clean = PathBuf::new();
     for seg in rel.split(['/', '\\']) {
-        if seg.is_empty() || seg == "." || seg == ".." {
+        if seg.is_empty()
+            || seg == "."
+            || seg == ".."
+            || seg.ends_with('.')
+            || seg.ends_with(' ')
+            || is_reserved_windows_name(seg)
+        {
             return Err("Небезопасный сегмент пути внутри пакета сохранения".to_string());
         }
         clean.push(seg);
@@ -585,13 +975,25 @@ fn validate_safe_rel_path(rel: &str) -> Result<PathBuf, String> {
 
 /// Unpacks a verified `LMSV1` bundle directly into an isolated staging directory.
 pub fn unpack_bundle_to_dir(bundle_path: &Path, target_dir: &Path) -> Result<usize, String> {
+    unpack_bundle_to_dir_with_limit(bundle_path, target_dir, MAX_SNAPSHOT_BYTES)
+}
+
+/// Unpacks a verified `LMSV1` bundle with an explicit total-content byte limit.
+pub fn unpack_bundle_to_dir_with_limit(
+    bundle_path: &Path,
+    target_dir: &Path,
+    max_bytes: u64,
+) -> Result<usize, String> {
     let meta = fs::symlink_metadata(bundle_path)
         .map_err(|e| format!("Не удалось прочитать свойства пакета LMSV1: {e}"))?;
     if meta.file_type().is_symlink() || !meta.is_file() {
         return Err("Пакет сохранения должен быть обычным файлом".to_string());
     }
-    if meta.len() > MAX_SNAPSHOT_BYTES + 2 * 1024 * 1024 {
-        return Err("Размер пакета LMSV1 превышает лимит 100 MiB".to_string());
+    if meta.len() > max_bytes + 4 * 1024 * 1024 {
+        return Err(format!(
+            "Размер пакета LMSV1 превышает лимит {} MiB",
+            max_bytes / (1024 * 1024)
+        ));
     }
 
     let raw =
@@ -637,7 +1039,7 @@ pub fn unpack_bundle_to_dir(bundle_path: &Path, target_dir: &Path) -> Result<usi
         );
         pos += 8;
         running_bytes = running_bytes.saturating_add(file_len);
-        if running_bytes > MAX_SNAPSHOT_BYTES || pos.saturating_add(file_len as usize) > raw.len() {
+        if running_bytes > max_bytes || pos.saturating_add(file_len as usize) > raw.len() {
             return Err("Превышен допустимый размер содержимого LMSV1".to_string());
         }
         let data = &raw[pos..pos + (file_len as usize)];
@@ -825,6 +1227,11 @@ mod tests {
 
         assert!(validate_save_dir_safe(Path::new(r"C:\"), &game_dir).is_err());
         assert!(validate_save_dir_safe(Path::new(r"\\?\C:\"), &game_dir).is_err());
+        assert!(validate_save_dir_safe(&root, &game_dir).is_err());
+        assert!(validate_save_dir_safe(&game_dir, &game_dir).is_err());
+        assert!(validate_safe_rel_path("save/CON.dat").is_err());
+        assert!(validate_safe_rel_path("save/a\u{0}b.dat").is_err());
+        assert!(validate_safe_rel_path("save/slot1.dat").is_ok());
         assert!(!is_single_normal_segment(".."));
         assert!(!is_single_normal_segment("foo/bar"));
         assert!(!is_single_normal_segment(r"C:foo"));
@@ -834,6 +1241,52 @@ mod tests {
         fs::create_dir_all(&evil_data).unwrap();
         fs::write(evil_data.join("app.info"), "..\nGameName\n").unwrap();
         assert_eq!(read_unity_app_info(&root), None);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn switches_between_isolated_save_slots_without_data_loss() {
+        let root = temp_root("slots");
+        let data_root = root.join("data");
+        let game_dir = root.join("Game");
+        let save_dir = root.join("UserSaves");
+        fs::create_dir_all(&game_dir).unwrap();
+        fs::create_dir_all(&save_dir).unwrap();
+
+        fs::write(save_dir.join("world.sav"), b"main-world-data").unwrap();
+        let created =
+            create_save_slot(&data_root, "g_slot", "С друзьями", None, &game_dir).unwrap();
+        assert_eq!(created.slots.len(), 2);
+        let friends_id = created.slots[1].id.clone();
+
+        // Switch to empty slot -> current world should be mirrored into "default" and save_dir cleared.
+        let switched =
+            switch_save_slot(&data_root, "g_slot", &friends_id, &save_dir, &game_dir).unwrap();
+        assert_eq!(switched.active_slot_id, friends_id);
+        assert!(!save_dir.join("world.sav").exists());
+
+        // Write friends' progress and switch back to "default".
+        fs::write(save_dir.join("world.sav"), b"friends-world-data").unwrap();
+        let back = switch_save_slot(&data_root, "g_slot", "default", &save_dir, &game_dir).unwrap();
+        assert_eq!(back.active_slot_id, "default");
+        assert_eq!(
+            fs::read(save_dir.join("world.sav")).unwrap(),
+            b"main-world-data"
+        );
+
+        // Switch back to friends' slot and confirm data was preserved.
+        let again =
+            switch_save_slot(&data_root, "g_slot", &friends_id, &save_dir, &game_dir).unwrap();
+        assert_eq!(again.active_slot_id, friends_id);
+        assert_eq!(
+            fs::read(save_dir.join("world.sav")).unwrap(),
+            b"friends-world-data"
+        );
+
+        // Cannot delete active or default slot.
+        assert!(delete_save_slot(&data_root, "g_slot", "default").is_err());
+        assert!(delete_save_slot(&data_root, "g_slot", &friends_id).is_err());
 
         let _ = fs::remove_dir_all(&root);
     }

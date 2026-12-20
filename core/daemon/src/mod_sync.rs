@@ -1,6 +1,7 @@
 use crate::inspector::hex_encode;
 use crate::storage::{atomic_write_file, resolve_safe_child};
 use localmulti_protocol::{ModDiff, ModEntry, ModManifest};
+use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeSet, HashMap};
@@ -13,21 +14,43 @@ use std::sync::{Arc, RwLock};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-const MAX_SYNC_FILE_BYTES: u64 = 100 * 1024 * 1024;
+const MAX_SYNC_FILE_BYTES: u64 = 512 * 1024 * 1024;
 const MAX_HEADER_LINE_BYTES: usize = 4096;
 const MAX_SYNC_WORKERS: usize = 8;
 const SYNC_CHUNK_BYTES: usize = 64 * 1024;
-const SYNC_IO_TIMEOUT: Duration = Duration::from_secs(10);
+const SYNC_IO_TIMEOUT: Duration = Duration::from_secs(60);
 static SYNC_TMP_COUNTER: AtomicU64 = AtomicU64::new(1);
 pub const SHARED_SAVE_SYNC_KEY: &str = "__localmulti_shared_save__.lmsave";
 pub const SHARED_STEAM_BRIDGE_SYNC_KEY: &str = "__localmulti_steam_bridge__.lmbridge";
 pub const SHARED_EOS_BRIDGE_SYNC_KEY: &str = "__localmulti_eos_bridge__.lmbridge";
 pub const SHARED_BEPINEX_LOADER_SYNC_KEY: &str = "__localmulti_bepinex_loader__.lmbridge";
 
+pub fn workshop_sync_key(workshop_id: &str) -> Result<String, String> {
+    if workshop_id.is_empty()
+        || workshop_id.len() > 24
+        || !workshop_id.bytes().all(|b| b.is_ascii_digit())
+    {
+        return Err("Некорректный Workshop ID".to_string());
+    }
+    Ok(format!("__localmulti_workshop_{workshop_id}__.lmpack"))
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct ModSyncRequest {
     relative_path: String,
+    #[serde(default)]
+    token: String,
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    a.iter()
+        .zip(b.iter())
+        .fold(0u8, |acc, (x, y)| acc | (x ^ y))
+        == 0
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -74,7 +97,7 @@ pub fn import_mod_file(
         return Err("Можно импортировать только обычный файл мода".to_string());
     }
     if meta.len() > MAX_SYNC_FILE_BYTES {
-        return Err("Размер файла мода превышает лимит 64 MiB".to_string());
+        return Err("Размер файла мода превышает лимит 100 MiB".to_string());
     }
 
     let file_name = source_path
@@ -96,6 +119,7 @@ pub const DEFAULT_MOD_SYNC_PORT: u16 = 47822;
 
 pub struct ModSyncServer {
     port: u16,
+    sync_token: String,
     stop: Arc<AtomicBool>,
     allowlist: Arc<RwLock<HashMap<String, PathBuf>>>,
     handle: Option<JoinHandle<()>>,
@@ -103,6 +127,9 @@ pub struct ModSyncServer {
 
 impl ModSyncServer {
     pub fn start(bind_ip: Ipv4Addr, allowlist: HashMap<String, PathBuf>) -> Result<Self, String> {
+        let mut token_bytes = [0u8; 24];
+        rand::thread_rng().fill_bytes(&mut token_bytes);
+        let sync_token = hex_encode(&token_bytes);
         let listener = TcpListener::bind((bind_ip, DEFAULT_MOD_SYNC_PORT))
             .or_else(|_| TcpListener::bind((bind_ip, 0)))
             .map_err(|e| format!("Не удалось открыть TCP-сервер синхронизации модов: {e}"))?;
@@ -118,7 +145,9 @@ impl ModSyncServer {
         let stop_flag = Arc::clone(&stop);
         let shared_map = Arc::new(RwLock::new(allowlist));
         let reader_map = Arc::clone(&shared_map);
+        let sha_cache: ShaCacheMap = Arc::new(RwLock::new(HashMap::new()));
         let active_workers = Arc::new(AtomicUsize::new(0));
+        let expected_token = Arc::new(sync_token.clone());
 
         let handle = std::thread::spawn(move || {
             while !stop_flag.load(Ordering::Relaxed) {
@@ -129,7 +158,9 @@ impl ModSyncServer {
                             continue;
                         }
                         let map = Arc::clone(&reader_map);
+                        let cache = Arc::clone(&sha_cache);
                         let workers = Arc::clone(&active_workers);
+                        let tok = Arc::clone(&expected_token);
                         workers.fetch_add(1, Ordering::AcqRel);
                         std::thread::spawn(move || {
                             struct WorkerGuard(Arc<AtomicUsize>);
@@ -139,7 +170,7 @@ impl ModSyncServer {
                                 }
                             }
                             let _guard = WorkerGuard(workers);
-                            handle_sync_client(stream, &map);
+                            handle_sync_client(stream, &map, &cache, &tok);
                         });
                     }
                     Err(e)
@@ -160,10 +191,15 @@ impl ModSyncServer {
 
         Ok(Self {
             port,
+            sync_token,
             stop,
             allowlist: shared_map,
             handle: Some(handle),
         })
+    }
+
+    pub fn sync_token(&self) -> &str {
+        &self.sync_token
     }
 
     pub fn register_file(&self, key: String, path: PathBuf) {
@@ -224,7 +260,14 @@ fn read_bounded_line<R: BufRead>(reader: &mut R) -> Result<String, String> {
     Ok(line)
 }
 
-fn handle_sync_client(mut stream: TcpStream, allowlist: &Arc<RwLock<HashMap<String, PathBuf>>>) {
+type ShaCacheMap = Arc<RwLock<HashMap<PathBuf, (u64, Option<std::time::SystemTime>, String)>>>;
+
+fn handle_sync_client(
+    mut stream: TcpStream,
+    allowlist: &Arc<RwLock<HashMap<String, PathBuf>>>,
+    sha_cache: &ShaCacheMap,
+    expected_token: &str,
+) {
     let _ = stream.set_nonblocking(false);
     let _ = stream.set_read_timeout(Some(SYNC_IO_TIMEOUT));
     let _ = stream.set_write_timeout(Some(SYNC_IO_TIMEOUT));
@@ -241,6 +284,11 @@ fn handle_sync_client(mut stream: TcpStream, allowlist: &Arc<RwLock<HashMap<Stri
         send_sync_error(&mut stream, "Некорректный запрос");
         return;
     };
+
+    if !constant_time_eq(req.token.as_bytes(), expected_token.as_bytes()) {
+        send_sync_error(&mut stream, "Ошибка авторизации синхронизации");
+        return;
+    }
 
     let key = req.relative_path.to_ascii_lowercase();
     let file_path = {
@@ -271,31 +319,46 @@ fn handle_sync_client(mut stream: TcpStream, allowlist: &Arc<RwLock<HashMap<Stri
         return;
     };
 
+    let mtime = meta.modified().ok();
+    let cached_sha = sha_cache.read().ok().and_then(|g| {
+        g.get(&file_path)
+            .filter(|(len, mt, _)| *len == meta.len() && *mt == mtime)
+            .map(|(_, _, sha)| sha.clone())
+    });
+
     let mut chunk = vec![0u8; SYNC_CHUNK_BYTES];
-    let mut hasher = Sha256::new();
-    let mut total_size: u64 = 0;
-    loop {
-        match file.read(&mut chunk) {
-            Ok(0) => break,
-            Ok(n) => {
-                total_size = total_size.saturating_add(n as u64);
-                if total_size > MAX_SYNC_FILE_BYTES {
-                    send_sync_error(&mut stream, "Размер файла превышает лимит 100 MiB");
+    let (total_size, sha) = if let Some(hit) = cached_sha {
+        (meta.len(), hit)
+    } else {
+        let mut hasher = Sha256::new();
+        let mut total_size: u64 = 0;
+        loop {
+            match file.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => {
+                    total_size = total_size.saturating_add(n as u64);
+                    if total_size > MAX_SYNC_FILE_BYTES {
+                        send_sync_error(&mut stream, "Размер файла превышает лимит 100 MiB");
+                        return;
+                    }
+                    hasher.update(&chunk[..n]);
+                }
+                Err(_) => {
+                    send_sync_error(&mut stream, "Ошибка чтения файла мода");
                     return;
                 }
-                hasher.update(&chunk[..n]);
-            }
-            Err(_) => {
-                send_sync_error(&mut stream, "Ошибка чтения файла мода");
-                return;
             }
         }
-    }
-    if file.seek(SeekFrom::Start(0)).is_err() {
-        send_sync_error(&mut stream, "Ошибка позиционирования файла мода");
-        return;
-    }
-    let sha = hex_encode(&hasher.finalize());
+        if file.seek(SeekFrom::Start(0)).is_err() {
+            send_sync_error(&mut stream, "Ошибка позиционирования файла мода");
+            return;
+        }
+        let computed = hex_encode(&hasher.finalize());
+        if let Ok(mut g) = sha_cache.write() {
+            g.insert(file_path.clone(), (total_size, mtime, computed.clone()));
+        }
+        (total_size, computed)
+    };
 
     let hdr = ModSyncHeader {
         ok: true,
@@ -358,6 +421,7 @@ pub fn build_host_allowlist(
 fn fetch_verified_file(
     addr: &SocketAddr,
     request_key: &str,
+    sync_token: &str,
     display_name: &str,
     expected_sha256: &str,
     canonical_dest: &Path,
@@ -371,6 +435,7 @@ fn fetch_verified_file(
 
     let req = serde_json::to_string(&ModSyncRequest {
         relative_path: request_key.to_string(),
+        token: sync_token.to_string(),
     })
     .map_err(|e| format!("Ошибка сериализации запроса: {e}"))?;
     writeln!(stream, "{req}").map_err(|e| format!("Ошибка отправки запроса файла: {e}"))?;
@@ -463,6 +528,7 @@ fn fetch_verified_file(
 pub fn download_single_file(
     host_ip: &str,
     mod_sync_port: u16,
+    sync_token: &str,
     key: &str,
     expected_sha256: &str,
     dest_dir: &Path,
@@ -480,6 +546,7 @@ pub fn download_single_file(
     fetch_verified_file(
         &addr,
         key,
+        sync_token,
         dest_file_name,
         expected_sha256,
         &canonical_dest,
@@ -490,6 +557,7 @@ pub fn download_single_file(
 pub fn sync_missing_mods(
     host_ip: &str,
     mod_sync_port: u16,
+    sync_token: &str,
     host_manifest: &ModManifest,
     diff: &ModDiff,
     dest_dir: &Path,
@@ -536,6 +604,7 @@ pub fn sync_missing_mods(
         fetch_verified_file(
             &addr,
             &entry.relative_path,
+            sync_token,
             &entry.name,
             &entry.sha256,
             &canonical_dest,
@@ -605,9 +674,21 @@ mod tests {
         let allowlist = build_host_allowlist(&host_game, None, &host_manifest);
         let mut server = ModSyncServer::start(Ipv4Addr::LOCALHOST, allowlist).unwrap();
 
+        // Reject missing/invalid token before serving any file
+        assert!(sync_missing_mods(
+            "127.0.0.1",
+            server.port(),
+            "wrong-token",
+            &host_manifest,
+            &diff,
+            &client_lib,
+        )
+        .is_err());
+
         let synced = sync_missing_mods(
             "127.0.0.1",
             server.port(),
+            server.sync_token(),
             &host_manifest,
             &diff,
             &client_lib,

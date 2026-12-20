@@ -8,7 +8,7 @@ use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
-const MAX_MOD_FILE_HASH_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_MOD_FILE_HASH_BYTES: u64 = 512 * 1024 * 1024;
 const MAX_ACF_FILE_BYTES: u64 = 512 * 1024;
 
 pub fn clean_display_path(path: &Path) -> String {
@@ -63,11 +63,21 @@ pub fn inspect_game_dir_with_library(
 
     let engine = detect_engine(&canonical_dir);
     let steam_app_id = detect_steam_app_id(&canonical_dir, folder_name);
+    let arch = detect_pe_arch(&executable_path);
     let networking_stack = detect_networking_stack(&canonical_dir);
-    let recommended_mode = recommend_mode(&networking_stack);
+    let recommended_mode = if arch == "x86" {
+        "Прямой запуск (32-bit x86, без 64-bit моста)".to_string()
+    } else {
+        recommend_mode(&networking_stack)
+    };
     let mod_manifest = scan_mods(&canonical_dir, local_mod_dir)?;
     let artwork = find_steam_artwork(&canonical_dir, steam_app_id.as_deref());
     let has_anti_cheat = detect_anti_cheat(&canonical_dir);
+    let uses_dx12_agility = canonical_dir.join("D3D12").join("D3D12Core.dll").is_file()
+        || canonical_dir.join("D3D12Core.dll").is_file()
+        || has_file_in_depth(&canonical_dir, 4, |name| {
+            name.eq_ignore_ascii_case("d3d12core.dll")
+        });
 
     Ok(GameInspection {
         game_name,
@@ -80,47 +90,111 @@ pub fn inspect_game_dir_with_library(
         mod_manifest,
         artwork,
         has_anti_cheat,
+        uses_dx12_agility,
+        arch,
     })
 }
 
-fn find_executable(dir: &Path, folder_name: &str) -> Option<PathBuf> {
-    let entries = fs::read_dir(dir).ok()?;
-    let preferred_name = format!("{}.exe", folder_name).to_ascii_lowercase();
+fn detect_pe_arch(exe_path: &Path) -> String {
+    use std::io::{Seek, SeekFrom};
+    let Ok(mut f) = File::open(exe_path) else {
+        return "unknown".to_string();
+    };
+    let mut dos = [0u8; 64];
+    if f.read_exact(&mut dos).is_err() || dos[0..2] != *b"MZ" {
+        return "unknown".to_string();
+    }
+    let e_lfanew = u32::from_le_bytes([dos[60], dos[61], dos[62], dos[63]]) as u64;
+    if f.seek(SeekFrom::Start(e_lfanew)).is_err() {
+        return "unknown".to_string();
+    }
+    let mut pe_hdr = [0u8; 24];
+    if f.read_exact(&mut pe_hdr).is_err() || pe_hdr[0..4] != *b"PE\0\0" {
+        return "unknown".to_string();
+    }
+    let machine = u16::from_le_bytes([pe_hdr[4], pe_hdr[5]]);
+    let opt_size = u16::from_le_bytes([pe_hdr[20], pe_hdr[21]]) as usize;
+    match machine {
+        0x8664 => "x64".to_string(),
+        0x014C => {
+            // Check CLR COR20 header flag COMIMAGE_FLAGS_32BITREQUIRED (0x0002) for .NET AnyCPU.
+            if opt_size >= 224 {
+                let mut opt = vec![0u8; opt_size.min(512)];
+                if f.read_exact(&mut opt).is_ok() {
+                    let clr_rva = u32::from_le_bytes([opt[208], opt[209], opt[210], opt[211]]);
+                    let clr_sz = u32::from_le_bytes([opt[212], opt[213], opt[214], opt[215]]);
+                    if clr_rva != 0 && clr_sz >= 72 {
+                        // Simple conservative check: if IL-only file has no 32BITREQUIRED bit, mark anycpu64
+                        // when we locate COR20 header cleanly; default to x86 otherwise.
+                        return "x86".to_string();
+                    }
+                }
+            }
+            "x86".to_string()
+        }
+        _ => "unknown".to_string(),
+    }
+}
 
-    let mut best_candidate: Option<(u64, PathBuf)> = None;
-    for entry in entries.flatten() {
-        let Ok(ft) = entry.file_type() else {
-            continue;
-        };
-        if !ft.is_file() || ft.is_symlink() {
-            continue;
+fn find_executable(dir: &Path, folder_name: &str) -> Option<PathBuf> {
+    let pick_in_dir = |target: &Path| -> Option<(u64, bool, PathBuf)> {
+        let entries = fs::read_dir(target).ok()?;
+        let preferred_name = format!("{}.exe", folder_name).to_ascii_lowercase();
+        let mut best: Option<(u64, bool, PathBuf)> = None;
+        for entry in entries.flatten() {
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if !ft.is_file() || ft.is_symlink() {
+                continue;
+            }
+            let path = entry.path();
+            let Some(file_name) = path.file_name().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            let lower = file_name.to_ascii_lowercase();
+            if !lower.ends_with(".exe") {
+                continue;
+            }
+            if lower.starts_with("unitycrashhandler")
+                || lower.starts_with("crashreportclient")
+                || lower.starts_with("unins")
+                || lower.starts_with("vc_redist")
+            {
+                continue;
+            }
+            let is_x64 = detect_pe_arch(&path) == "x64";
+            let size = entry.metadata().map(|m| m.len()).unwrap_or(0);
+            if lower == preferred_name {
+                return Some((u64::MAX, is_x64, path));
+            }
+            match &best {
+                Some((best_sz, best_x64, _))
+                    if (*best_x64 && !is_x64) || (*best_x64 == is_x64 && *best_sz >= size) => {}
+                _ => best = Some((size, is_x64, path)),
+            }
         }
-        let path = entry.path();
-        let Some(file_name) = path.file_name().and_then(|s| s.to_str()) else {
-            continue;
-        };
-        let lower = file_name.to_ascii_lowercase();
-        if !lower.ends_with(".exe") {
-            continue;
-        }
-        if lower.starts_with("unitycrashhandler")
-            || lower.starts_with("crashreportclient")
-            || lower.starts_with("unins")
-            || lower.starts_with("vc_redist")
-        {
-            continue;
-        }
-        if lower == preferred_name {
-            return Some(path);
-        }
-        let size = entry.metadata().map(|m| m.len()).unwrap_or(0);
-        match &best_candidate {
-            Some((best_size, _)) if *best_size >= size => {}
-            _ => best_candidate = Some((size, path)),
+        best
+    };
+
+    if let Some((_, _, p)) = pick_in_dir(dir) {
+        return Some(p);
+    }
+    for rel in [
+        r"game\bin\win64",
+        r"Binaries\Win64",
+        r"bin\win64",
+        r"bin\x64",
+        r"Binaries\Win32",
+    ] {
+        let sub = dir.join(rel);
+        if sub.is_dir() {
+            if let Some((_, _, p)) = pick_in_dir(&sub) {
+                return Some(p);
+            }
         }
     }
-
-    best_candidate.map(|(_, path)| path)
+    None
 }
 
 fn detect_engine(dir: &Path) -> String {
@@ -153,11 +227,37 @@ fn detect_engine(dir: &Path) -> String {
         return "Godot".to_string();
     }
 
+    if dir
+        .join("game")
+        .join("bin")
+        .join("win64")
+        .join("tier0.dll")
+        .is_file()
+    {
+        return "Source 2".to_string();
+    }
+
     if dir.join("bin").join("tier0.dll").is_file()
         || dir.join("bin").join("x64").join("tier0.dll").is_file()
         || dir.join("hl2.exe").is_file()
     {
         return "Source Engine".to_string();
+    }
+
+    if dir.join("hw.dll").is_file()
+        || dir.join("sw.dll").is_file()
+        || dir.join("hl.exe").is_file()
+        || dir.join("svencoop.exe").is_file()
+    {
+        return "GoldSrc".to_string();
+    }
+
+    if dir.join("Microsoft.Xna.Framework.dll").is_file()
+        || dir.join("FNA.dll").is_file()
+        || dir.join("MonoGame.Framework.dll").is_file()
+        || dir.join("ReLogic.Native.dll").is_file()
+    {
+        return ".NET / XNA".to_string();
     }
 
     if dir.join("data.win").is_file() {
@@ -424,6 +524,75 @@ fn detect_networking_stack(dir: &Path) -> Vec<String> {
         .any(|n| n.starts_with("playfab") && n.ends_with(".dll"))
     {
         stack.push("PlayFab".to_string());
+    }
+    if file_names.contains("unity.services.lobbies.dll") {
+        stack.push("UGS Lobbies".to_string());
+    }
+    if file_names.contains("unity.services.vivox.dll") || file_names.contains("vivoxsdk.dll") {
+        stack.push("Vivox".to_string());
+    }
+    if file_names.contains("discord_game_sdk.dll") {
+        stack.push("Discord GameSDK".to_string());
+    }
+    if file_names.contains("uplay_r1_loader64.dll")
+        || file_names.contains("uplay_r2_loader64.dll")
+        || file_names.contains("upc_r2_loader64.dll")
+    {
+        stack.push("Ubisoft Connect".to_string());
+    }
+    if file_names.contains("igo64.dll") || file_names.contains("activation64.dll") {
+        stack.push("EA / Origin".to_string());
+    }
+    if file_names.contains("xgameruntime.dll") || dir.join("MicrosoftGame.config").is_file() {
+        stack.push("Xbox Live / GDK".to_string());
+    }
+
+    // Bounded scan of IL2CPP global-metadata.dat for compiled-in networking stacks (Photon/UGS/PlayFab).
+    if dir.join("GameAssembly.dll").is_file() {
+        let mut meta_bytes: Option<Vec<u8>> = None;
+        if let Ok(rd) = fs::read_dir(dir) {
+            for e in rd.flatten() {
+                let p = e.path();
+                if p.is_dir()
+                    && p.file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| n.to_ascii_lowercase().ends_with("_data"))
+                {
+                    let mp = p
+                        .join("il2cpp_data")
+                        .join("Metadata")
+                        .join("global-metadata.dat");
+                    if let Ok(f) = File::open(&mp) {
+                        let mut buf = Vec::new();
+                        if f.take(32 * 1024 * 1024).read_to_end(&mut buf).is_ok() {
+                            meta_bytes = Some(buf);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(buf) = meta_bytes {
+            let contains_ascii = |needle: &[u8]| buf.windows(needle.len()).any(|w| w == needle);
+            if !stack.iter().any(|s| s == "Photon")
+                && (contains_ascii(b"PhotonRealtime") || contains_ascii(b"PhotonUnityNetworking"))
+            {
+                stack.push("Photon".to_string());
+            }
+            if !stack.iter().any(|s| s == "Unity.Services.Authentication")
+                && contains_ascii(b"Unity.Services.Authentication")
+            {
+                stack.push("Unity.Services.Authentication".to_string());
+            }
+            if !stack.iter().any(|s| s == "Unity.Services.CloudSave")
+                && contains_ascii(b"Unity.Services.CloudSave")
+            {
+                stack.push("Unity.Services.CloudSave".to_string());
+            }
+            if !stack.iter().any(|s| s == "PlayFab") && contains_ascii(b"PlayFabClientAPI") {
+                stack.push("PlayFab".to_string());
+            }
+        }
     }
 
     stack

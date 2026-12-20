@@ -1,8 +1,10 @@
 (() => {
   "use strict";
 
-  const { invoke } = window.__TAURI__.core;
-  const { listen } = window.__TAURI__.event;
+  const tauriCore = window.__TAURI__?.core || null;
+  const tauriEvent = window.__TAURI__?.event || null;
+  const invoke = tauriCore ? tauriCore.invoke : async () => { throw new Error("Tauri API unavailable"); };
+  const listen = tauriEvent ? tauriEvent.listen : async () => () => {};
   const WEB_JOIN_BASE_URL = "https://darirok2.github.io/LocalMulti/join/#";
 
   const PRESET_PALETTES = {
@@ -51,10 +53,16 @@
     hostTransport: "iroh",
     hostAdapterIp: "",
     tunnelRelayUrls: [],
+    externalOverlayEnabled: true,
+    overlayHotkey: "shift_tab_and_alt_l",
+    overlayToastCorner: "bottom-right",
+    autoBackupOnExit: true,
+    asyncCoopRelay: false,
+    customCovers: {},
   };
   let draftSettings = null;
   let updateResult = {
-    currentVersion: "0.1.0",
+    currentVersion: "1.0.0",
     latestVersion: null,
     updateAvailable: false,
     releaseUrl: null,
@@ -68,6 +76,12 @@
   let modLibraryDir = "";
   let currentInviteCode = "";
   let currentSaveStatus = null;
+  let currentSaveSlots = { activeSlotId: "default", slots: [] };
+  let playHistory = { gameStats: {}, sessions: [], friends: [] };
+  let workshopSyncState = { ready: 0, total: 0, downloading: false, currentTitle: "" };
+  let localPeerReady = false;
+  let lastAutoJoinedSyncNonce = 0;
+  let lastAutoJoinedLobbyId = "";
   let lastInvitePayloadKey = "";
   let inviteEncodeSeq = 0;
   let isJoiningCode = false;
@@ -151,9 +165,15 @@
     libraryView: document.getElementById("libraryView"),
     libraryStats: document.getElementById("libraryStats"),
     librarySearchInput: document.getElementById("librarySearchInput"),
+    openHistoryBtn: document.getElementById("openHistoryBtn"),
     autoDiscoverBtn: document.getElementById("autoDiscoverBtn"),
     addSingleGameBtn: document.getElementById("addSingleGameBtn"),
     libraryScanBtn: document.getElementById("libraryScanBtn"),
+    libRepeatBar: document.getElementById("libRepeatBar"),
+    libRepeatTitle: document.getElementById("libRepeatTitle"),
+    libRepeatSub: document.getElementById("libRepeatSub"),
+    libRepeatBtn: document.getElementById("libRepeatBtn"),
+    libRepeatOpenHistoryBtn: document.getElementById("libRepeatOpenHistoryBtn"),
     libLanRoomsBanner: document.getElementById("libLanRoomsBanner"),
     libLanRoomsCount: document.getElementById("libLanRoomsCount"),
     libLanRoomsList: document.getElementById("libLanRoomsList"),
@@ -166,9 +186,11 @@
 
     // Simple Mode Game View (Variant B)
     sgCoverImg: document.getElementById("sgCoverImg"),
+    sgQuickCoverBtn: document.getElementById("sgQuickCoverBtn"),
     sgTitle: document.getElementById("sgTitle"),
     sgModeBadge: document.getElementById("sgModeBadge"),
     sgAntiCheatBadge: document.getElementById("sgAntiCheatBadge"),
+    sgTechBadges: document.getElementById("sgTechBadges"),
     sgLaunchBtn: document.getElementById("sgLaunchBtn"),
     sgSteamLaunchBlock: document.getElementById("sgSteamLaunchBlock"),
     sgSteamOnlineBtn: document.getElementById("sgSteamOnlineBtn"),
@@ -177,6 +199,8 @@
     sgMoreBtn: document.getElementById("sgMoreBtn"),
     sgMoreMenu: document.getElementById("sgMoreMenu"),
     sgRescanBtn: document.getElementById("sgRescanBtn"),
+    sgUploadCoverBtn: document.getElementById("sgUploadCoverBtn"),
+    sgClearCoverBtn: document.getElementById("sgClearCoverBtn"),
     sgOpenFolderBtn: document.getElementById("sgOpenFolderBtn"),
     sgRemoveBtn: document.getElementById("sgRemoveBtn"),
     sgAddModBtn: document.getElementById("sgAddModBtn"),
@@ -184,9 +208,17 @@
     sgProfileCoopBtn: document.getElementById("sgProfileCoopBtn"),
     sgModsStatusText: document.getElementById("sgModsStatusText"),
     sgPickSaveBtn: document.getElementById("sgPickSaveBtn"),
+    sgSaveSlotSelect: document.getElementById("sgSaveSlotSelect"),
+    sgNewSlotBtn: document.getElementById("sgNewSlotBtn"),
+    sgDelSlotBtn: document.getElementById("sgDelSlotBtn"),
+    sgNewSlotForm: document.getElementById("sgNewSlotForm"),
+    sgNewSlotNameInput: document.getElementById("sgNewSlotNameInput"),
+    sgNewSlotCreateConfirmBtn: document.getElementById("sgNewSlotCreateConfirmBtn"),
+    sgNewSlotCreateCancelBtn: document.getElementById("sgNewSlotCreateCancelBtn"),
     sgSaveTime: document.getElementById("sgSaveTime"),
     sgSaveBtn: document.getElementById("sgSaveBtn"),
     sgRestoreBtn: document.getElementById("sgRestoreBtn"),
+    chkAsyncCoopRelay: document.getElementById("chkAsyncCoopRelay"),
 
     sgStepRoom: document.getElementById("sgStepRoom"),
     sgStepRoomText: document.getElementById("sgStepRoomText"),
@@ -227,10 +259,35 @@
     sgPeersCard: document.getElementById("sgPeersCard"),
     sgPeersCount: document.getElementById("sgPeersCount"),
     sgPeersCompatBadge: document.getElementById("sgPeersCompatBadge"),
+    sgReadyBtn: document.getElementById("sgReadyBtn"),
+    sgAutoJoinWrap: document.getElementById("sgAutoJoinWrap"),
+    chkAutoJoinLobby: document.getElementById("chkAutoJoinLobby"),
+    sgSyncStartBtn: document.getElementById("sgSyncStartBtn"),
     sgSyncBanner: document.getElementById("sgSyncBanner"),
     sgSyncBannerText: document.getElementById("sgSyncBannerText"),
     sgSyncModsBtn: document.getElementById("sgSyncModsBtn"),
     sgPeersGrid: document.getElementById("sgPeersGrid"),
+    historyModal: document.getElementById("historyModal"),
+    closeHistoryModalBtn: document.getElementById("closeHistoryModalBtn"),
+    histTabSessionsBtn: document.getElementById("histTabSessionsBtn"),
+    histTabFriendsBtn: document.getElementById("histTabFriendsBtn"),
+    clearHistoryBtn: document.getElementById("clearHistoryBtn"),
+    histPaneSessions: document.getElementById("histPaneSessions"),
+    histPaneFriends: document.getElementById("histPaneFriends"),
+    sgChatCard: document.getElementById("sgChatCard"),
+    sgChatList: document.getElementById("sgChatList"),
+    sgChatForm: document.getElementById("sgChatForm"),
+    sgChatInput: document.getElementById("sgChatInput"),
+    sgChatSendBtn: document.getElementById("sgChatSendBtn"),
+    sgShareConfigBtn: document.getElementById("sgShareConfigBtn"),
+    sgAchievementsBtn: document.getElementById("sgAchievementsBtn"),
+    sgAchievementsBadge: document.getElementById("sgAchievementsBadge"),
+    achievementsModal: document.getElementById("achievementsModal"),
+    achModalTitle: document.getElementById("achModalTitle"),
+    achModalCountBadge: document.getElementById("achModalCountBadge"),
+    achModalProgressFill: document.getElementById("achModalProgressFill"),
+    achModalList: document.getElementById("achModalList"),
+    closeAchModalBtn: document.getElementById("closeAchModalBtn"),
 
     sgLastSessionText: document.getElementById("sgLastSessionText"),
     sgReconnectBtn: document.getElementById("sgReconnectBtn"),
@@ -278,6 +335,7 @@
     activeRoleBadge: document.getElementById("activeRoleBadge"),
     activeRoomAddr: document.getElementById("activeRoomAddr"),
     copyAddrBtn: document.getElementById("copyAddrBtn"),
+    copyLinkBtnPro: document.getElementById("copyLinkBtnPro"),
     copyInviteBtnPro: document.getElementById("copyInviteBtnPro"),
     shareSaveBtnPro: document.getElementById("shareSaveBtnPro"),
     portholeExposeBtn: document.getElementById("portholeExposeBtn"),
@@ -392,6 +450,11 @@
 
     chkMinimizeToTray: document.getElementById("chkMinimizeToTray"),
     chkCheckUpdatesOnStart: document.getElementById("chkCheckUpdatesOnStart"),
+    chkExternalOverlayEnabled: document.getElementById("chkExternalOverlayEnabled"),
+    selOverlayHotkey: document.getElementById("selOverlayHotkey"),
+    selOverlayToastCorner: document.getElementById("selOverlayToastCorner"),
+    openOverlayNowBtn: document.getElementById("openOverlayNowBtn"),
+    testOverlayToastBtn: document.getElementById("testOverlayToastBtn"),
     settingsUpdateStatusText: document.getElementById("settingsUpdateStatusText"),
     checkUpdatesNowBtn: document.getElementById("checkUpdatesNowBtn"),
     installUpdateNowBtn: document.getElementById("installUpdateNowBtn"),
@@ -622,6 +685,198 @@
     if (tag !== "INPUT") return false;
     const t = (target.type || "text").toLowerCase();
     return ["text", "search", "url", "email", "password", "number"].includes(t);
+  }
+
+  let activeCtxMenu = null;
+
+  function closeCustomCtxMenu() {
+    if (activeCtxMenu && activeCtxMenu.parentNode) {
+      activeCtxMenu.parentNode.removeChild(activeCtxMenu);
+    }
+    activeCtxMenu = null;
+  }
+
+  function showCustomCtxMenu(x, y, headerText, items) {
+    closeCustomCtxMenu();
+    const menu = document.createElement("div");
+    menu.className = "ctx-menu";
+    menu.setAttribute("role", "menu");
+    if (headerText) {
+      const hdr = document.createElement("div");
+      hdr.className = "ctx-header";
+      hdr.textContent = headerText;
+      menu.appendChild(hdr);
+    }
+    for (const item of items) {
+      if (item.sep) {
+        const sep = document.createElement("div");
+        sep.className = "ctx-sep";
+        menu.appendChild(sep);
+        continue;
+      }
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "ctx-item" + (item.primary ? " is-primary" : "");
+      btn.textContent = item.label;
+      btn.disabled = Boolean(item.disabled);
+      btn.addEventListener("click", async () => {
+        closeCustomCtxMenu();
+        if (typeof item.onClick === "function") {
+          await item.onClick();
+        }
+      });
+      menu.appendChild(btn);
+    }
+    document.body.appendChild(menu);
+    const rect = menu.getBoundingClientRect();
+    const nx = Math.max(8, Math.min(x, window.innerWidth - rect.width - 8));
+    const ny = Math.max(8, Math.min(y, window.innerHeight - rect.height - 8));
+    menu.style.left = `${nx}px`;
+    menu.style.top = `${ny}px`;
+    activeCtxMenu = menu;
+  }
+
+  function openEditableContextMenu(target, x, y) {
+    const readOnly = Boolean(target.readOnly || target.disabled);
+    const hasSel = (target.selectionEnd || 0) > (target.selectionStart || 0);
+    showCustomCtxMenu(x, y, null, [
+      {
+        label: "Вырезать",
+        disabled: readOnly || !hasSel,
+        onClick: async () => {
+          const start = target.selectionStart || 0;
+          const end = target.selectionEnd || 0;
+          const sel = target.value.slice(start, end);
+          if (!sel) return;
+          try { await invoke("write_clipboard_text", { text: sel }); } catch {}
+          target.setRangeText("", start, end, "start");
+          target.dispatchEvent(new Event("input", { bubbles: true }));
+          target.focus();
+        },
+      },
+      {
+        label: "Копировать",
+        disabled: !hasSel,
+        onClick: async () => {
+          const sel = target.value.slice(target.selectionStart || 0, target.selectionEnd || 0);
+          if (!sel) return;
+          try { await invoke("write_clipboard_text", { text: sel }); } catch {}
+          target.focus();
+        },
+      },
+      {
+        label: "Вставить",
+        disabled: readOnly,
+        onClick: async () => {
+          try {
+            const txt = await invoke("read_clipboard_text");
+            if (typeof txt === "string" && txt.length > 0) {
+              const start = target.selectionStart ?? target.value.length;
+              const end = target.selectionEnd ?? target.value.length;
+              target.setRangeText(txt, start, end, "end");
+              target.dispatchEvent(new Event("input", { bubbles: true }));
+            }
+          } catch {}
+          target.focus();
+        },
+      },
+      { sep: true },
+      {
+        label: "Выделить всё",
+        onClick: () => {
+          target.focus();
+          if (typeof target.select === "function") target.select();
+        },
+      },
+    ]);
+  }
+
+  function openPeerContextMenu(peer, x, y) {
+    const sess = daemonState?.session;
+    const myName = daemonState?.playerName || "";
+    const isSelf = peer.playerName === myName;
+    const role = peer.isHost ? "Хост" : "Друг";
+    const ping = typeof peer.pingMs === "number" ? ` · ${peer.pingMs} мс` : "";
+    const gameName = sess?.gameName || "игра";
+    const inviteCode = currentInviteCode || uiSettings?.lastSession?.inviteCode || "";
+    const items = [];
+    if (!isSelf) {
+      items.push({
+        label: "Пригласить в лобби",
+        primary: true,
+        onClick: async () => {
+          const lobbyTag = sess?.gameLobbyId ? ` [lobby:${sess.gameLobbyId}]` : "";
+          const text = `@${peer.playerName} Приглашаю в лобби «${gameName}»${lobbyTag}`;
+          try {
+            daemonState = await invoke("send_chat_message", { text, kind: "invite" });
+            render();
+            showInfo(`Приглашение отправлено игроку ${peer.playerName}`);
+          } catch (err) {
+            showError(String(err));
+          }
+        },
+      });
+    }
+    if (peer.isHost && sess?.status === "joined" && sess?.gameLobbyId && sess?.gameId) {
+      items.push({
+        label: "Присоединиться к лобби",
+        primary: true,
+        onClick: async () => {
+          try {
+            await invoke("join_running_game_lobby", { gameId: sess.gameId, lobbyId: sess.gameLobbyId });
+            showInfo("Команда входа в лобби отправлена игре");
+          } catch (err) {
+            showError(String(err));
+          }
+        },
+      });
+    }
+    items.push({
+      label: "Написать в чат",
+      onClick: () => {
+        if (el.sgChatInput) {
+          el.sgChatInput.value = `@${peer.playerName} `;
+          el.sgChatInput.focus();
+        }
+      },
+    });
+    items.push({
+      label: "Отправить конфиг",
+      onClick: async () => {
+        const mods = getSelectedGame()?.inspection?.modManifest?.mods?.length || 0;
+        const tr = uiSettings?.hostTransport || "iroh";
+        const text = `@${peer.playerName} Конфиг: ${gameName} · транспорт ${tr} · модов ${mods}`;
+        try {
+          daemonState = await invoke("send_chat_message", { text, kind: "config" });
+          render();
+          showInfo("Конфиг отправлен в чат комнаты");
+        } catch (err) {
+          showError(String(err));
+        }
+      },
+    });
+    if (inviteCode) {
+      items.push({ sep: true });
+      items.push({
+        label: "Копировать ссылку приглашения",
+        onClick: async () => {
+          try {
+            await invoke("write_clipboard_text", { text: `https://darirok2.github.io/LocalMulti/join/#${inviteCode}` });
+            showInfo("Ссылка приглашения скопирована");
+          } catch {}
+        },
+      });
+      items.push({
+        label: "Копировать код LM-…",
+        onClick: async () => {
+          try {
+            await invoke("write_clipboard_text", { text: inviteCode });
+            showInfo("Код приглашения скопирован");
+          } catch {}
+        },
+      });
+    }
+    showCustomCtxMenu(x, y, `${peer.playerName} · ${role}${ping}`, items);
   }
 
   function pickMissingSharedBridge(session) {
@@ -1093,6 +1348,7 @@
     renderAll();
     refreshModLibraryPath(gameId);
     refreshSaveStatus(gameId);
+    refreshSaveSlots(gameId);
     refreshRunningGameStatus(gameId);
   }
 
@@ -1337,7 +1593,12 @@
     }
     renderTransportSelectors();
     const game = getSelectedGame();
-    if (game && state?.session && (state.session.status === "hosting" || state.session.status === "joined")) {
+    if (
+      game &&
+      state?.session &&
+      (!state.session.gameId || state.session.gameId === game.id) &&
+      (state.session.status === "hosting" || state.session.status === "joined")
+    ) {
       if (state.session.status === "hosting") {
         const sessionPort = state.session.sessionPort || clampPort(el.sessionPortInput?.value, 47821);
         const gamePort = clampPort(el.gamePortInput?.value, 47584);
@@ -1678,10 +1939,16 @@
   }
 
   async function stopPortholeBestEffort() {
-    if (!portholeStatus?.activeMode) return;
-    try {
-      portholeStatus = await invoke("porthole_stop");
-    } catch {}
+    if (tunnelStatus?.provider === "iroh" && tunnelStatus.activeMode) {
+      try {
+        tunnelStatus = await invoke("tunnel_stop");
+      } catch {}
+    }
+    if (portholeStatus?.activeMode) {
+      try {
+        portholeStatus = await invoke("porthole_stop");
+      } catch {}
+    }
   }
 
   async function joinByUniversalCode(rawInput, fallbackGameId) {
@@ -1689,6 +1956,9 @@
     const deepMatch = code.match(/localmulti:\/\/join\/(LM-[A-Za-z0-9_-]{8,})|(LM-[A-Za-z0-9_-]{8,})/i);
     if (deepMatch) {
       code = deepMatch[1] || deepMatch[2] || code;
+    }
+    if (/^lm-/i.test(code)) {
+      code = "LM-" + code.slice(3);
     }
     if (!code) {
       showError("Вставьте ссылку localmulti://join/…, код LM-… или SHARE_CODE из Porthole.");
@@ -1713,6 +1983,7 @@
         }
         await openGamePage(matchedGame.id);
 
+        let usedTransport = "прямое подключение";
         if (payload.tunnelTicket && (!payload.tunnelProvider || payload.tunnelProvider === "iroh")) {
           try {
             updateBusyOverlay("Подключение к встроенному P2P-туннелю iroh…");
@@ -1732,6 +2003,7 @@
               sessionPort,
               gameId: matchedGame.id,
             });
+            usedTransport = "iroh";
             renderPortholeTunnelBar();
           } catch (irohErr) {
             try {
@@ -1749,6 +2021,7 @@
                   sessionPort,
                   gameId: matchedGame.id,
                 });
+                usedTransport = "прямое подключение";
               } catch {
                 throw irohErr;
               }
@@ -1780,6 +2053,7 @@
               sessionPort,
               gameId: matchedGame.id,
             });
+            usedTransport = "Porthole";
           } catch (portholeErr) {
             await stopPortholeBestEffort();
             if (payload.directAddr) {
@@ -1794,6 +2068,7 @@
                   sessionPort,
                   gameId: matchedGame.id,
                 });
+                usedTransport = "прямое подключение";
               } catch {
                 throw portholeErr;
               }
@@ -1810,11 +2085,11 @@
             sessionPort,
             gameId: matchedGame.id,
           });
+          usedTransport = "прямое подключение";
           appendLog("Прямое подключение по коду LM-… -> " + payload.directAddr);
         } else {
           throw new Error("В коде приглашения нет ни Porthole, ни прямого адреса");
         }
-        const via = payload.portholeCode ? "Porthole" : "прямое подключение";
         // join_room only starts Joining; JoinAccept arrives asynchronously.
         showInfo(
           "Запрос на вход в «" +
@@ -1822,10 +2097,10 @@
             "» отправлен (" +
             matchedGame.inspection.gameName +
             ", " +
-            via +
+            usedTransport +
             ")…"
         );
-        appendLog("Вход по коду LM-… в «" + matchedGame.inspection.gameName + "» (" + via + ")");
+        appendLog("Вход по коду LM-… в «" + matchedGame.inspection.gameName + "» (" + usedTransport + ")");
         renderAll();
         refreshSaveStatus(matchedGame.id);
         return;
@@ -1873,6 +2148,182 @@
   }
 
   // --- Rendering ---
+
+  function formatPlaytime(totalSecs) {
+    const secs = Number(totalSecs) || 0;
+    if (secs < 60) return "";
+    const mins = Math.floor(secs / 60);
+    if (mins < 60) return `${mins} мин`;
+    const hours = (secs / 3600).toFixed(1).replace(/\.0$/, "");
+    return `${hours} ч`;
+  }
+
+  function formatEpochDateShort(epochSecs) {
+    if (!epochSecs) return "";
+    try {
+      const d = new Date(epochSecs * 1000);
+      const dd = String(d.getDate()).padStart(2, "0");
+      const mo = String(d.getMonth() + 1).padStart(2, "0");
+      const hh = String(d.getHours()).padStart(2, "0");
+      const mm = String(d.getMinutes()).padStart(2, "0");
+      return `${dd}.${mo}, ${hh}:${mm}`;
+    } catch {
+      return "";
+    }
+  }
+
+  async function refreshPlayHistory() {
+    try {
+      playHistory = await invoke("get_play_history");
+      renderRepeatBar();
+      renderLibraryGrid();
+      if (currentView === "game") {
+        const g = getSelectedGame();
+        if (g) renderSimpleGameView(g);
+      }
+      if (el.historyModal && !el.historyModal.classList.contains("hidden")) {
+        renderHistoryModal();
+      }
+    } catch {}
+  }
+
+  async function refreshSaveSlots(gameId) {
+    if (!gameId) return;
+    try {
+      currentSaveSlots = await invoke("get_save_slots", { gameId });
+      renderSimpleSaveBlock();
+    } catch {}
+  }
+
+  function renderRepeatBar() {
+    if (!el.libRepeatBar) return;
+    const sessions = playHistory?.sessions || [];
+    const last = sessions.find((s) => s.role !== "solo") || sessions[0];
+    if (!last || state?.session?.status !== "idle") {
+      el.libRepeatBar.classList.add("hidden");
+      return;
+    }
+    el.libRepeatBar.classList.remove("hidden");
+    el.libRepeatTitle.textContent = last.gameName || "Игра";
+    const parts = [];
+    if (last.roomName) parts.push(last.roomName);
+    if (last.peers && last.peers.length > 0) parts.push(`с ${last.peers.join(", ")}`);
+    const pt = formatPlaytime(last.durationSecs);
+    if (pt) parts.push(pt);
+    el.libRepeatSub.textContent = parts.join(" · ");
+  }
+
+  async function repeatSessionEntry(entry) {
+    if (!entry) return;
+    const game = (state?.games || []).find((g) => g.id === entry.gameId);
+    if (!game) {
+      showError(`Игра «${entry.gameName}» не найдена в библиотеке`);
+      return;
+    }
+    if (entry.role === "joined" && entry.inviteCode) {
+      await joinByUniversalCode(entry.inviteCode, game.id);
+      return;
+    }
+    await openGamePage(game.id);
+    if (el.sgRoomNameInput && entry.roomName && entry.roomName !== "Соло") {
+      el.sgRoomNameInput.value = entry.roomName;
+    }
+    showInfo(`Открыта карточка «${entry.gameName}» — нажмите «Создать комнату и код» для повтора.`);
+  }
+
+  function renderHistoryModal() {
+    if (!el.histPaneSessions || !el.histPaneFriends) return;
+    while (el.histPaneSessions.firstChild) el.histPaneSessions.removeChild(el.histPaneSessions.firstChild);
+    while (el.histPaneFriends.firstChild) el.histPaneFriends.removeChild(el.histPaneFriends.firstChild);
+
+    const sessions = playHistory?.sessions || [];
+    if (sessions.length === 0) {
+      const empty = document.createElement("div");
+      empty.className = "muted";
+      empty.textContent = "Пока нет завершённых сессий. После игры здесь появятся длительность, участники и кнопка повтора.";
+      el.histPaneSessions.appendChild(empty);
+    } else {
+      for (const s of sessions) {
+        const row = document.createElement("div");
+        row.className = "history-row";
+        const meta = document.createElement("div");
+        meta.className = "history-row-meta";
+        const title = document.createElement("div");
+        title.className = "history-row-title";
+        title.textContent = s.gameName;
+        const roleBadge = document.createElement("span");
+        roleBadge.className = "badge " + (s.role === "hosting" ? "badge-ok" : s.role === "joined" ? "badge-accent" : "badge-muted");
+        roleBadge.textContent = s.role === "hosting" ? "Хост" : s.role === "joined" ? "Участник" : "Соло";
+        title.appendChild(roleBadge);
+        const dur = formatPlaytime(s.durationSecs) || "<1 мин";
+        const sub = document.createElement("div");
+        sub.className = "history-row-sub mono";
+        const parts = [formatEpochDateShort(s.startedEpochSecs), dur];
+        if (s.peers?.length) parts.push(`Игроки: ${s.peers.join(", ")}`);
+        if (s.saveSlotName) parts.push(`Мир: ${s.saveSlotName}`);
+        sub.textContent = parts.join(" · ");
+        meta.appendChild(title);
+        meta.appendChild(sub);
+
+        const repBtn = document.createElement("button");
+        repBtn.type = "button";
+        repBtn.className = "btn btn-primary btn-sm";
+        repBtn.textContent = "▶ Повторить";
+        repBtn.addEventListener("click", () => {
+          el.historyModal.classList.add("hidden");
+          repeatSessionEntry(s);
+        });
+        row.appendChild(meta);
+        row.appendChild(repBtn);
+        el.histPaneSessions.appendChild(row);
+      }
+    }
+
+    const friends = playHistory?.friends || [];
+    if (friends.length === 0) {
+      const empty = document.createElement("div");
+      empty.className = "muted";
+      empty.textContent = "Список друзей формируется локально (Zero-Telemetry), когда вы играете с кем-то в одной комнате.";
+      el.histPaneFriends.appendChild(empty);
+    } else {
+      for (const f of friends) {
+        const row = document.createElement("div");
+        row.className = "history-row";
+        const meta = document.createElement("div");
+        meta.className = "history-row-meta";
+        const title = document.createElement("div");
+        title.className = "history-row-title";
+        title.textContent = f.name;
+        const cnt = document.createElement("span");
+        cnt.className = "badge badge-muted mono";
+        cnt.textContent = `Каток: ${f.sessionsTogether || 1}`;
+        title.appendChild(cnt);
+        const sub = document.createElement("div");
+        sub.className = "history-row-sub mono";
+        const parts = [];
+        if (f.lastGameName) parts.push(`Последняя: ${f.lastGameName}`);
+        const dt = formatEpochDateShort(f.lastSeenEpochSecs);
+        if (dt) parts.push(dt);
+        sub.textContent = parts.join(" · ");
+        meta.appendChild(title);
+        meta.appendChild(sub);
+
+        const rmBtn = document.createElement("button");
+        rmBtn.type = "button";
+        rmBtn.className = "btn btn-secondary btn-sm";
+        rmBtn.textContent = "Убрать";
+        rmBtn.addEventListener("click", async () => {
+          try {
+            playHistory = await invoke("remove_local_friend", { name: f.name });
+            renderHistoryModal();
+          } catch {}
+        });
+        row.appendChild(meta);
+        row.appendChild(rmBtn);
+        el.histPaneFriends.appendChild(row);
+      }
+    }
+  }
 
   function renderLibraryGrid() {
     while (el.gamesGrid.firstChild) {
@@ -1974,7 +2425,7 @@
       const coverWrap = document.createElement("div");
       coverWrap.className = "game-cover-wrap";
 
-      const artPath = insp.artwork?.capsulePath || insp.artwork?.headerPath;
+      const artPath = uiSettings?.customCovers?.[game.id] || insp.artwork?.capsulePath || insp.artwork?.headerPath;
       if (artPath) {
         const img = document.createElement("img");
         img.className = "game-cover-img hidden";
@@ -1989,6 +2440,25 @@
         ft.textContent = insp.gameName;
         fb.appendChild(ft);
         coverWrap.appendChild(fb);
+      }
+
+      const ptLabel = formatPlaytime(playHistory?.gameStats?.[game.id]?.totalSeconds || 0);
+      if (ptLabel) {
+        const ptPill = document.createElement("span");
+        ptPill.className = "game-playtime-pill mono";
+        ptPill.textContent = ptLabel;
+        coverWrap.appendChild(ptPill);
+      }
+      if (insp.usesDx12Agility) {
+        const techPill = document.createElement("span");
+        techPill.className = "game-tech-pill mono";
+        techPill.textContent = "DX12";
+        coverWrap.appendChild(techPill);
+      } else if (String(insp.engine || "").includes("IL2CPP")) {
+        const techPill = document.createElement("span");
+        techPill.className = "game-tech-pill mono";
+        techPill.textContent = "IL2CPP";
+        coverWrap.appendChild(techPill);
       }
 
       const activeRoomsCount = rooms.filter(
@@ -2033,6 +2503,33 @@
 
   function renderSimpleSaveBlock() {
     if (!el.sgSaveTime) return;
+    if (el.chkAsyncCoopRelay) {
+      el.chkAsyncCoopRelay.checked = Boolean(uiSettings.asyncCoopRelay);
+    }
+    if (el.sgSaveSlotSelect) {
+      const slots = currentSaveSlots?.slots || [];
+      const activeId = currentSaveSlots?.activeSlotId || "default";
+      while (el.sgSaveSlotSelect.firstChild) {
+        el.sgSaveSlotSelect.removeChild(el.sgSaveSlotSelect.firstChild);
+      }
+      if (slots.length === 0) {
+        const opt = document.createElement("option");
+        opt.value = "default";
+        opt.textContent = "Основной мир";
+        el.sgSaveSlotSelect.appendChild(opt);
+      } else {
+        for (const sl of slots) {
+          const opt = document.createElement("option");
+          opt.value = sl.id;
+          opt.textContent = sl.name;
+          if (sl.id === activeId) opt.selected = true;
+          el.sgSaveSlotSelect.appendChild(opt);
+        }
+      }
+      if (el.sgDelSlotBtn) {
+        el.sgDelSlotBtn.classList.toggle("hidden", slots.length <= 1);
+      }
+    }
     const st = currentSaveStatus;
     if (!st) {
       el.sgSaveTime.textContent = "Поиск папки сохранений…";
@@ -2113,18 +2610,35 @@
   }
 
   function renderSimpleGameView(game) {
+    refreshAchievementsBadge(game);
     const insp = game.inspection;
     const compat = chooseGameCompatibility(insp);
     const mods = insp.modManifest?.mods || [];
     const profile = getModProfileForGame(game.id);
 
-    const artPath = insp.artwork?.heroPath || insp.artwork?.headerPath || insp.artwork?.capsulePath;
+    const customCover = uiSettings?.customCovers?.[game.id] || "";
+    const artPath = customCover || insp.artwork?.heroPath || insp.artwork?.headerPath || insp.artwork?.capsulePath;
     loadArtworkInto(el.sgCoverImg, artPath);
+    if (el.sgClearCoverBtn) el.sgClearCoverBtn.classList.toggle("hidden", !customCover);
     el.sgTitle.textContent = insp.gameName;
 
     el.sgModeBadge.className = `badge ${compat.badgeClass}`;
     el.sgModeBadge.textContent = compat.fullLabel;
     el.sgAntiCheatBadge.classList.toggle("hidden", !insp.hasAntiCheat);
+    if (el.sgTechBadges) {
+      while (el.sgTechBadges.firstChild) el.sgTechBadges.removeChild(el.sgTechBadges.firstChild);
+      const addTech = (txt, cls) => {
+        const b = document.createElement("span");
+        b.className = "badge " + (cls || "badge-muted") + " mono";
+        b.textContent = txt;
+        el.sgTechBadges.appendChild(b);
+      };
+      if (insp.engine) addTech(insp.engine.replace("Unity ", ""));
+      if (insp.usesDx12Agility) addTech("DX12 Agility SDK", "badge-accent");
+      if (insp.steamAppId) addTech(`AppID: ${insp.steamAppId}`);
+      const pt = formatPlaytime(playHistory?.gameStats?.[game.id]?.totalSeconds || 0);
+      if (pt) addTech(`Наиграно: ${pt}`, "badge-ok");
+    }
     renderSimpleSteamLaunchChoice(game);
 
     el.sgProfileVanillaBtn.classList.toggle("active", profile === "vanilla");
@@ -2201,8 +2715,13 @@
     el.sgIdleCard.classList.toggle("hidden", isRoomVisible);
     el.sgActiveCard.classList.toggle("hidden", !isRoomVisible);
     el.sgPeersCard.classList.toggle("hidden", !isActive);
+    if (el.sgChatCard) {
+      el.sgChatCard.classList.toggle("hidden", !isActive);
+      if (isActive) renderRoomChat(session);
+    }
 
     if (!isRoomVisible) {
+      workshopSyncState = { ready: 0, total: 0, downloading: false, currentTitle: "" };
       if (el.sgReconnectBanner) el.sgReconnectBanner.classList.add("hidden");
       if (el.sgSharedSaveBanner) el.sgSharedSaveBanner.classList.add("hidden");
       if (el.sgSharedBridgeBanner) el.sgSharedBridgeBanner.classList.add("hidden");
@@ -2253,6 +2772,18 @@
         : "Прямое подключение (LAN / VPN) · Авто-реконнект активен";
     } else {
       tunnelLabel = "Локальная сеть / Radmin VPN · Авто-реконнект активен";
+    }
+    const wsOffers = session.sharedWorkshop || [];
+    if (session.status === "hosting" && wsOffers.length > 0) {
+      tunnelLabel += ` · Раздача паков: ${wsOffers.length}`;
+    } else if (session.status === "joined" && wsOffers.length > 0) {
+      if (workshopSyncState.downloading) {
+        tunnelLabel += ` · Паки: ${workshopSyncState.ready}/${workshopSyncState.total} (загрузка…)`;
+      } else if (workshopSyncState.total > 0) {
+        tunnelLabel += ` · Паки: ${workshopSyncState.ready}/${workshopSyncState.total} готовы`;
+      } else {
+        tunnelLabel += ` · Паки хоста: ${wsOffers.length}`;
+      }
     }
     el.sgActiveSubInfo.textContent = tunnelLabel;
 
@@ -2321,11 +2852,29 @@
       el.sgSyncBanner.classList.add("hidden");
     }
 
-    // Peer tiles
+    // Peer tiles & Ready Check toolbar
     el.sgPeersCount.textContent = `${peers.length} / ${session.maxPlayers}`;
     const allOk = peers.every((p) => p.isHost || p.modDiff?.isCompatible !== false);
+    const readyCount = peers.filter((p) => p.preflight?.ready).length;
     el.sgPeersCompatBadge.className = "badge " + (allOk ? "badge-ok" : "badge-warn");
     el.sgPeersCompatBadge.textContent = allOk ? "Все сборки совместимы" : "Есть отличия модов";
+
+    if (el.sgReadyBtn) {
+      el.sgReadyBtn.classList.toggle("btn-success", localPeerReady);
+      el.sgReadyBtn.classList.toggle("btn-secondary", !localPeerReady);
+      el.sgReadyBtn.textContent = localPeerReady ? "✓ Я готов" : "Готов";
+    }
+    if (el.sgAutoJoinWrap) {
+      el.sgAutoJoinWrap.classList.toggle("hidden", session.status !== "joined");
+    }
+    if (el.sgSyncStartBtn) {
+      el.sgSyncStartBtn.classList.toggle("hidden", session.status !== "hosting");
+      el.sgSyncStartBtn.textContent = `▶ Синхронный старт (${readyCount}/${peers.length})`;
+    }
+
+    const hostPeer = peers.find((x) => x.isHost);
+    const hostFp = hostPeer?.preflight?.exeFingerprint || "";
+    const hostSz = hostPeer?.preflight?.exeSizeBytes || 0;
 
     while (el.sgPeersGrid.firstChild) {
       el.sgPeersGrid.removeChild(el.sgPeersGrid.firstChild);
@@ -2339,7 +2888,7 @@
       const nameWrap = document.createElement("div");
       nameWrap.className = "peer-tile-name";
       const dot = document.createElement("span");
-      dot.className = "status-dot dot-ok";
+      dot.className = "status-dot " + (p.preflight?.ready ? "dot-ok" : "dot-warn");
       const nameTxt = document.createElement("span");
       nameTxt.textContent = p.playerName;
       nameWrap.appendChild(dot);
@@ -2359,7 +2908,30 @@
       addrSub.className = "muted";
       addrSub.textContent = p.isHost ? "Локальный узел" : `Сеть: ${p.addr}`;
 
-      const modWrap = document.createElement("div");
+      const preflightRow = document.createElement("div");
+      preflightRow.className = "peer-preflight-row";
+
+      const rBadge = document.createElement("span");
+      rBadge.className = "badge " + (p.preflight?.ready ? "badge-ok" : "badge-muted");
+      rBadge.textContent = p.preflight?.ready ? "✓ Готов" : "Не готов";
+      preflightRow.appendChild(rBadge);
+
+      if (p.preflight?.exeFingerprint) {
+        const exeSame =
+          !hostFp || (p.preflight.exeFingerprint === hostFp && p.preflight.exeSizeBytes === hostSz);
+        const eBadge = document.createElement("span");
+        eBadge.className = "badge " + (exeSame ? "badge-ok" : "badge-warn");
+        eBadge.textContent = exeSame ? "Версия .exe OK" : "⚠ Разные .exe";
+        preflightRow.appendChild(eBadge);
+      }
+
+      if (p.preflight) {
+        const bBadge = document.createElement("span");
+        bBadge.className = "badge " + (p.preflight.bridgeReady ? "badge-ok" : "badge-warn");
+        bBadge.textContent = p.preflight.bridgeReady ? "Мост OK" : "Нет моста";
+        preflightRow.appendChild(bBadge);
+      }
+
       const mBadge = document.createElement("span");
       if (p.isHost) {
         mBadge.className = "badge badge-ok";
@@ -2369,11 +2941,19 @@
         mBadge.className = `badge ${info.badgeClass}`;
         mBadge.textContent = `Моды: ${info.text}`;
       }
-      modWrap.appendChild(mBadge);
+      preflightRow.appendChild(mBadge);
 
       tile.appendChild(top);
       tile.appendChild(addrSub);
-      tile.appendChild(modWrap);
+      tile.appendChild(preflightRow);
+      tile.addEventListener("contextmenu", (ev) => {
+        ev.preventDefault();
+        ev.stopPropagation();
+        if (!isBusyOverlayVisible) {
+          openPeerContextMenu(p, ev.clientX, ev.clientY);
+        }
+      });
+
       el.sgPeersGrid.appendChild(tile);
     }
   }
@@ -2640,7 +3220,12 @@
     el.leaveOrCloseBtn.textContent =
       session.status === "hosting" ? "Закрыть комнату" : "Выйти из комнаты";
 
-    const hasActiveTunnel = Boolean(portholeStatus?.activeMode);
+    const hasActiveTunnel =
+      Boolean(portholeStatus?.activeMode) ||
+      Boolean(tunnelStatus?.provider === "iroh" && tunnelStatus.activeMode);
+    if (el.copyLinkBtnPro) {
+      el.copyLinkBtnPro.classList.remove("hidden");
+    }
     if (el.copyInviteBtnPro) {
       el.copyInviteBtnPro.classList.remove("hidden");
     }
@@ -2904,6 +3489,15 @@
 
     el.chkMinimizeToTray.checked = Boolean(draftSettings.minimizeToTray);
     el.chkCheckUpdatesOnStart.checked = Boolean(draftSettings.checkUpdatesOnStart);
+    if (el.chkExternalOverlayEnabled) {
+      el.chkExternalOverlayEnabled.checked = draftSettings.externalOverlayEnabled !== false;
+    }
+    if (el.selOverlayHotkey) {
+      el.selOverlayHotkey.value = draftSettings.overlayHotkey || "shift_tab_and_alt_l";
+    }
+    if (el.selOverlayToastCorner) {
+      el.selOverlayToastCorner.value = draftSettings.overlayToastCorner || "bottom-right";
+    }
 
     // Network overview
     if (bridgesStatus) {
@@ -2973,7 +3567,7 @@
   }
 
   function renderUpdateUi() {
-    const cur = updateResult?.currentVersion || "0.1.0";
+    const cur = updateResult?.currentVersion || "1.0.0";
     if (el.settingsModalVersion) {
       el.settingsModalVersion.textContent = `v${cur}`;
     }
@@ -3258,7 +3852,7 @@
     if (isSyncingMods) return;
     isSyncingMods = true;
     if (el.sgSyncModsBtn) el.sgSyncModsBtn.disabled = true;
-    if (el.syncFromHostBtn) el.syncFromHostBtn.disabled = true;
+    if (el.syncModsBtn) el.syncModsBtn.disabled = true;
     showError("");
     showInfo("");
     try {
@@ -3272,7 +3866,124 @@
     } finally {
       isSyncingMods = false;
       if (el.sgSyncModsBtn) el.sgSyncModsBtn.disabled = false;
-      if (el.syncFromHostBtn) el.syncFromHostBtn.disabled = false;
+      if (el.syncModsBtn) el.syncModsBtn.disabled = false;
+    }
+  }
+
+  // --- Room Mini-Chat & Achievements Modal (v0.6.5) ---
+
+  function renderRoomChat(session) {
+    if (!el.sgChatList) return;
+    const msgs = session?.chatMessages || [];
+    while (el.sgChatList.firstChild) {
+      el.sgChatList.removeChild(el.sgChatList.firstChild);
+    }
+    if (msgs.length === 0) {
+      const empty = document.createElement("div");
+      empty.className = "muted";
+      empty.textContent = "Пока нет сообщений — напишите другу прямо здесь.";
+      el.sgChatList.appendChild(empty);
+      return;
+    }
+    for (const m of msgs) {
+      const row = document.createElement("div");
+      row.className = "room-chat-msg"
+        + (m.kind === "config" ? " room-chat-msg-config" : "")
+        + (m.kind === "invite" ? " room-chat-msg-invite" : "");
+      const meta = document.createElement("div");
+      meta.className = "room-chat-meta";
+      const sender = document.createElement("span");
+      sender.className = "room-chat-sender";
+      const suffix = m.kind === "config" ? " · конфиг" : (m.kind === "invite" ? " · приглашение" : "");
+      sender.textContent = m.senderName + suffix;
+      const time = document.createElement("span");
+      time.className = "mono";
+      time.textContent = m.timestampDisplay || "";
+      meta.appendChild(sender);
+      meta.appendChild(time);
+      const text = document.createElement("div");
+      text.className = "room-chat-text";
+      text.textContent = m.text;
+      row.appendChild(meta);
+      row.appendChild(text);
+      el.sgChatList.appendChild(row);
+    }
+    el.sgChatList.scrollTop = el.sgChatList.scrollHeight;
+  }
+
+  let lastAchBadgeGameId = "";
+  async function refreshAchievementsBadge(game, force = false) {
+    if (!el.sgAchievementsBadge || !game) return;
+    if (!force && lastAchBadgeGameId === game.id) return;
+    lastAchBadgeGameId = game.id;
+    try {
+      const snap = await invoke("get_game_achievements", { gameId: game.id });
+      if (selectedGameId === game.id) {
+        el.sgAchievementsBadge.textContent = `${snap.unlockedCount}/${snap.totalCount}`;
+      }
+    } catch {}
+  }
+
+  async function openAchievementsModal(game) {
+    if (!el.achievementsModal || !game) return;
+    el.achModalTitle.textContent = `Достижения · ${game.inspection.gameName}`;
+    el.achModalCountBadge.textContent = "…";
+    el.achModalProgressFill.style.width = "0%";
+    while (el.achModalList.firstChild) {
+      el.achModalList.removeChild(el.achModalList.firstChild);
+    }
+    el.achievementsModal.classList.remove("hidden");
+    try {
+      const snap = await invoke("get_game_achievements", { gameId: game.id });
+      el.achModalCountBadge.textContent = `${snap.unlockedCount} / ${snap.totalCount}`;
+      if (el.sgAchievementsBadge) {
+        el.sgAchievementsBadge.textContent = `${snap.unlockedCount}/${snap.totalCount}`;
+      }
+      const pct = snap.totalCount > 0 ? Math.round((snap.unlockedCount / snap.totalCount) * 100) : 0;
+      el.achModalProgressFill.style.width = `${pct}%`;
+      if (!snap.items || snap.items.length === 0) {
+        const empty = document.createElement("div");
+        empty.className = "muted";
+        empty.textContent = "Локальная схема достижений и файл achievements.json пока не найдены.";
+        el.achModalList.appendChild(empty);
+        return;
+      }
+      for (const item of snap.items) {
+        const row = document.createElement("div");
+        row.className = "ach-row" + (item.unlocked ? " unlocked" : "");
+        const icon = document.createElement("div");
+        icon.className = "ach-icon";
+        if (item.iconDataUrl) {
+          const img = document.createElement("img");
+          img.src = item.iconDataUrl;
+          img.alt = "";
+          icon.appendChild(img);
+        } else {
+          icon.textContent = item.unlocked ? "★" : "○";
+        }
+        const info = document.createElement("div");
+        info.className = "ach-info";
+        const title = document.createElement("div");
+        title.className = "ach-title";
+        title.textContent = item.displayName;
+        const desc = document.createElement("div");
+        desc.className = "ach-desc";
+        desc.textContent =
+          item.hidden && !item.unlocked
+            ? "Скрытое достижение"
+            : item.description || item.apiName;
+        info.appendChild(title);
+        info.appendChild(desc);
+        const badge = document.createElement("span");
+        badge.className = "badge mono " + (item.unlocked ? "badge-ok" : "badge-muted");
+        badge.textContent = item.unlocked ? "Открыто" : "Закрыто";
+        row.appendChild(icon);
+        row.appendChild(info);
+        row.appendChild(badge);
+        el.achModalList.appendChild(row);
+      }
+    } catch (err) {
+      showError(String(err));
     }
   }
 
@@ -3347,8 +4058,8 @@
     if (!el.updateProgressText) return;
     el.updateProgressText.textContent = msg || "";
     el.updateProgressText.classList.toggle("hidden", !msg);
-    el.updateProgressText.classList.toggle("is-ok", ok === true);
-    el.updateProgressText.classList.toggle("is-err", ok === false);
+    el.updateProgressText.classList.toggle("av-status-ok", Boolean(msg) && ok === true);
+    el.updateProgressText.classList.toggle("av-status-err", Boolean(msg) && ok === false);
   }
 
   async function installUpdateNow() {
@@ -3386,8 +4097,8 @@
     if (!el.fwStatusText) return;
     el.fwStatusText.textContent = msg || "";
     el.fwStatusText.classList.toggle("hidden", !msg);
-    el.fwStatusText.classList.toggle("is-ok", ok === true);
-    el.fwStatusText.classList.toggle("is-err", ok === false);
+    el.fwStatusText.classList.toggle("av-status-ok", Boolean(msg) && ok === true);
+    el.fwStatusText.classList.toggle("av-status-err", Boolean(msg) && ok === false);
   }
 
   function renderFirewallRules(report) {
@@ -3489,7 +4200,178 @@
     }
   }
 
+  function runV070Preview(mode) {
+    uiSettings = {
+      ...uiSettings,
+      uiMode: "simple",
+      themePreset: "1A_electric_cobalt",
+      hostTransport: "iroh",
+      asyncCoopRelay: true,
+      autoBackupOnExit: true,
+      customCovers: {},
+      lastSession: {
+        gameId: "g1",
+        gameName: "Echo Mates",
+        roomName: "Кооп-вечер",
+        inviteCode: "LM-DEMO-V070-CODE",
+        role: "hosting",
+      },
+    };
+    state = {
+      playerName: "Игрок 1",
+      bindIp: "127.0.0.1",
+      broadcastAddrs: [],
+      localLoopbackDiscovery: true,
+      discoveryPort: 47820,
+      discoveredRooms: [],
+      games: [
+        {
+          id: "g1",
+          inspection: {
+            gameName: "Echo Mates",
+            gameDir: "Games/EchoMates",
+            executablePath: "Games/EchoMates/EchoMates.exe",
+            engine: "Unity (IL2CPP)",
+            steamAppId: "3123450",
+            networkingStack: ["Steamworks"],
+            recommendedMode: "LAN-мост",
+            modManifest: { loader: "bepinex", mods: [{ name: "CoopFix.dll", relativePath: "LocalMulti/CoopFix.dll", sha256: "abc123", sizeBytes: 120000, source: "localmulti" }], manifestHash: "abc" },
+            artwork: {},
+            hasAntiCheat: false,
+            usesDx12Agility: true,
+          },
+        },
+        {
+          id: "g2",
+          inspection: {
+            gameName: "Carrot Planet",
+            gameDir: "Games/CarrotPlanet",
+            executablePath: "Games/CarrotPlanet/CarrotPlanet.exe",
+            engine: "Unity (Mono)",
+            steamAppId: "4963520",
+            networkingStack: ["Steamworks"],
+            recommendedMode: "LAN-мост",
+            modManifest: { loader: "none", mods: [], manifestHash: "" },
+            artwork: {},
+            hasAntiCheat: false,
+            usesDx12Agility: false,
+          },
+        },
+      ],
+      session: mode === "v070_game"
+        ? {
+            status: "hosting",
+            roomId: "r1",
+            roomName: "Кооп-вечер",
+            gameId: "g1",
+            gameName: "Echo Mates",
+            hostAddr: "127.0.0.1:47821",
+            sessionPort: 47821,
+            maxPlayers: 4,
+            gameLobbyId: "109775240967234373",
+            peers: [
+              {
+                peerId: "p1",
+                playerName: "Игрок 1",
+                addr: "127.0.0.1:47821",
+                isHost: true,
+                pingMs: 0,
+                preflight: { exeSizeBytes: 2048000, exeFingerprint: "a1b2c3d4e5f60718", bridgeReady: true, ready: true, autoJoinLobby: false },
+              },
+              {
+                peerId: "p2",
+                playerName: "Друг",
+                addr: "P2P (iroh)",
+                isHost: false,
+                pingMs: 24,
+                modDiff: { isCompatible: true, missingOnClient: [], extraOnClient: [], versionMismatch: [] },
+                preflight: { exeSizeBytes: 2048000, exeFingerprint: "a1b2c3d4e5f60718", bridgeReady: true, ready: true, autoJoinLobby: true },
+              },
+            ],
+            chatMessages: [
+              { id: 1, senderName: "Игрок 1", text: "Создал комнату, все готовы?", timestampDisplay: "15:10", kind: "chat" },
+              { id: 2, senderName: "Друг", text: "Готов! Авто-вход включён.", timestampDisplay: "15:11", kind: "chat" },
+            ],
+          }
+        : { status: "idle", maxPlayers: 4, peers: [], chatMessages: [] },
+    };
+    playHistory = {
+      gameStats: {
+        g1: { totalSeconds: 15120, sessionsCount: 5, lastPlayedEpochSecs: 1797678000 },
+        g2: { totalSeconds: 4500, sessionsCount: 2, lastPlayedEpochSecs: 1797650000 },
+      },
+      sessions: [
+        {
+          id: "s1",
+          gameId: "g1",
+          gameName: "Echo Mates",
+          roomName: "Кооп-вечер",
+          role: "hosting",
+          transport: "iroh",
+          inviteCode: "LM-DEMO-V070-CODE",
+          startedEpochSecs: 1797675000,
+          durationSecs: 5040,
+          peers: ["Друг"],
+          saveSlotName: "С друзьями",
+        },
+        {
+          id: "s2",
+          gameId: "g2",
+          gameName: "Carrot Planet",
+          roomName: "Пятничный забег",
+          role: "joined",
+          transport: "iroh",
+          inviteCode: "LM-DEMO-CP",
+          startedEpochSecs: 1797645000,
+          durationSecs: 2700,
+          peers: ["Напарник"],
+          saveSlotName: "Основной мир",
+        },
+      ],
+      friends: [
+        { name: "Друг", lastGameName: "Echo Mates", lastSeenEpochSecs: 1797678000, sessionsTogether: 5 },
+        { name: "Напарник", lastGameName: "Carrot Planet", lastSeenEpochSecs: 1797650000, sessionsTogether: 2 },
+      ],
+    };
+    currentSaveSlots = {
+      activeSlotId: "slot_1",
+      slots: [
+        { id: "default", name: "Основной мир", updatedAtDisplay: "14:20 UTC", sizeBytes: 12400, fileCount: 2 },
+        { id: "slot_1", name: "С друзьями", updatedAtDisplay: "15:05 UTC", sizeBytes: 28600, fileCount: 3 },
+      ],
+    };
+    currentSaveStatus = {
+      detectedSaveDir: "Saves/EchoMates",
+      snapshotsRoot: "saves/g1",
+      snapshots: [{ id: "snap1", createdAtDisplay: "15:05 UTC", sizeBytes: 28600, fileCount: 3, note: "После выхода · С друзьями" }],
+    };
+    currentInviteCode = "LM-DEMO-V070-CODE";
+    localPeerReady = true;
+    applySettingsToUi();
+    setDaemonStatus(true, "Сервис активен");
+    if (mode === "v070_game") {
+      selectedGameId = "g1";
+      setView("game");
+      renderAll();
+    } else if (mode === "v070_history") {
+      setView("library");
+      renderAll();
+      renderRepeatBar();
+      el.historyModal.classList.remove("hidden");
+      renderHistoryModal();
+    } else {
+      setView("library");
+      renderAll();
+      renderRepeatBar();
+    }
+  }
+
   async function init() {
+    const previewMode = new URLSearchParams(window.location.search).get("preview");
+    if (previewMode && previewMode.startsWith("v070_")) {
+      runV070Preview(previewMode);
+      return;
+    }
     // Mode toggle in top bar
     el.modeSimpleBtn.addEventListener("click", () => switchUiModeImmediate("simple"));
     el.modeProBtn.addEventListener("click", () => switchUiModeImmediate("pro"));
@@ -3719,6 +4601,7 @@
       }
       try {
         bridgesStatus = await invoke(cmdName);
+        lastLaunchModeGameId = null;
         renderAll();
         const msg = `${label} скачан у хоста и установлен!`;
         showInfo(msg);
@@ -3744,9 +4627,18 @@
       );
     }
     if (el.sgJoinHostLobbyBtn) {
-      el.sgJoinHostLobbyBtn.addEventListener("click", () =>
-        launchSelectedGame(null, state?.session?.gameLobbyId || null)
-      );
+      el.sgJoinHostLobbyBtn.addEventListener("click", () => {
+        const game = getSelectedGame();
+        const hasSteam = game?.inspection?.networkingStack?.some((s) =>
+          s.toLowerCase().startsWith("steamworks")
+        );
+        const explicitMode = game
+          ? hasSteam && !game.inspection.hasAntiCheat
+            ? getSimpleSteamLaunchMode(game)
+            : chooseGameCompatibility(game.inspection).mode
+          : null;
+        launchSelectedGame(explicitMode, state?.session?.gameLobbyId || null);
+      });
     }
     if (el.joinHostLobbyBtnPro) {
       el.joinHostLobbyBtnPro.addEventListener("click", () =>
@@ -3890,6 +4782,14 @@
     });
 
     el.launchGameBtn.addEventListener("click", () => launchSelectedGame(null));
+    if (el.launchModeSelect) {
+      el.launchModeSelect.addEventListener("change", () => {
+        const g = getSelectedGame();
+        if (g) {
+          simpleSteamLaunchChoices.set(g.id, el.launchModeSelect.value);
+        }
+      });
+    }
     el.rescanGameBtn.addEventListener("click", rescanSelectedGame);
     el.removeGameBtn.addEventListener("click", removeSelectedGame);
 
@@ -3949,9 +4849,14 @@
       joinByUniversalCode(el.portholeCodeInput.value, selectedGameId)
     );
 
+    if (el.copyLinkBtnPro) {
+      el.copyLinkBtnPro.addEventListener("click", async () => {
+        await copyInviteNow("Ссылка приглашения скопирована", true);
+      });
+    }
     if (el.copyInviteBtnPro) {
       el.copyInviteBtnPro.addEventListener("click", async () => {
-        await copyInviteNow("Код приглашения LM-… скопирован");
+        await copyInviteNow("Код приглашения LM-… скопирован", false);
       });
     }
 
@@ -3988,8 +4893,9 @@
       el.portholeStopBtn.disabled = true;
       showError("");
       try {
-        portholeStatus = await invoke("porthole_stop");
-        appendLog("Туннель Porthole остановлен");
+        tunnelStatus = await invoke("tunnel_stop");
+        portholeStatus = await invoke("get_porthole_status");
+        appendLog("Туннель остановлен");
         renderAll();
       } catch (err) {
         showError(String(err));
@@ -4063,6 +4969,7 @@
     }
     if (el.setInstallPortholeBtn) {
       el.setInstallPortholeBtn.addEventListener("click", async () => {
+        if (isDownloadingBridge) return;
         el.setInstallPortholeBtn.disabled = true;
         isDownloadingBridge = true;
         try {
@@ -4089,6 +4996,9 @@
         uiSettings.tunnelRelayUrls = list;
         try {
           uiSettings = await invoke("save_ui_settings", { newSettings: uiSettings });
+          if (draftSettings) {
+            draftSettings.tunnelRelayUrls = [...(uiSettings.tunnelRelayUrls || [])];
+          }
           showInfo(
             list.length
               ? `Сохранено своих релеев iroh: ${list.length}`
@@ -4120,8 +5030,10 @@
           !found ||
           found === currentInviteCode ||
           found === dismissedClipboardInvite ||
+          isJoiningCode ||
           state?.session?.status === "hosting" ||
-          state?.session?.status === "joined"
+          state?.session?.status === "joined" ||
+          state?.session?.status === "joining"
         ) {
           return;
         }
@@ -4173,6 +5085,7 @@
         try {
           const res = await invoke("install_steam_bridge");
           bridgesStatus = await invoke("get_bridges_status");
+          lastLaunchModeGameId = null;
           const filesList = (res.installedFiles || []).join(", ");
           const msg = `Steam-мост установлен (${res.tagName}, ${res.variant}): ${filesList}`;
           showInfo(msg);
@@ -4201,6 +5114,7 @@
           el.importSteamBridgeBtn.textContent = "Импорт…";
           const res = await invoke("import_steam_bridge", { filePath });
           bridgesStatus = await invoke("get_bridges_status");
+          lastLaunchModeGameId = null;
           const filesList = (res.installedFiles || []).join(", ");
           const msg = `Steam-мост импортирован (${res.variant}): ${filesList}`;
           showInfo(msg);
@@ -4225,6 +5139,7 @@
         button.textContent = "Импорт…";
         const res = await invoke("import_eos_bridge", { filePath });
         bridgesStatus = await invoke("get_bridges_status");
+        lastLaunchModeGameId = null;
         const filesList = (res.installedFiles || []).join(", ");
         const msg = `EOS-мост импортирован (${res.variant}): ${filesList}`;
         showInfo(msg);
@@ -4264,6 +5179,7 @@
         try {
           const res = await invoke("install_bepinex_loader");
           bridgesStatus = await invoke("get_bridges_status");
+          lastLaunchModeGameId = null;
           const msg = `BepInEx установлен (${res.variant}): ${res.preloaderDll}`;
           showInfo(msg);
           appendLog(msg);
@@ -4289,6 +5205,7 @@
           el.importBepInExBtn.textContent = "Импорт…";
           const res = await invoke("import_bepinex_loader", { filePath });
           bridgesStatus = await invoke("get_bridges_status");
+          lastLaunchModeGameId = null;
           const msg = `BepInEx лоадер установлен (${res.variant}): ${res.preloaderDll}`;
           showInfo(msg);
           appendLog(msg);
@@ -4361,16 +5278,30 @@
     el.settingsModal.addEventListener("click", (e) => {
       if (e.target === el.settingsModal) closeSettingsModal();
     });
-    document.addEventListener("contextmenu", (e) => {
-      if (isBusyOverlayVisible || !isEditableContextTarget(e.target)) {
-        e.preventDefault();
+    document.addEventListener("mousedown", (e) => {
+      if (activeCtxMenu && !activeCtxMenu.contains(e.target)) {
+        closeCustomCtxMenu();
       }
-    });
+    }, true);
+    window.addEventListener("blur", closeCustomCtxMenu);
+    window.addEventListener("resize", closeCustomCtxMenu);
+
+    document.addEventListener("contextmenu", (e) => {
+      e.preventDefault();
+      if (isBusyOverlayVisible) return;
+      if (isEditableContextTarget(e.target)) {
+        openEditableContextMenu(e.target, e.clientX, e.clientY);
+      } else {
+        closeCustomCtxMenu();
+      }
+    }, true);
     document.addEventListener("keydown", (e) => {
       const key = (e.key || "").toLowerCase();
       if (
         e.key === "F5" ||
-        ((e.ctrlKey || e.metaKey) && (key === "r" || key === "p" || key === "s")) ||
+        e.key === "F12" ||
+        ((e.ctrlKey || e.metaKey) && (key === "r" || key === "p" || key === "s" || key === "u" || key === "f" || key === "g")) ||
+        ((e.ctrlKey || e.metaKey) && e.shiftKey && (key === "i" || key === "j" || key === "c" || key === "r")) ||
         (e.altKey && (e.key === "ArrowLeft" || e.key === "ArrowRight"))
       ) {
         e.preventDefault();
@@ -4380,10 +5311,16 @@
         e.preventDefault();
         return;
       }
-      if (e.key === "Escape" && !el.settingsModal.classList.contains("hidden")) {
-        closeSettingsModal();
+      if (e.key === "Escape") {
+        if (activeCtxMenu) {
+          closeCustomCtxMenu();
+          return;
+        }
+        if (!el.settingsModal.classList.contains("hidden")) {
+          closeSettingsModal();
+        }
       }
-    });
+    }, true);
 
     el.setNavAppearance.addEventListener("click", () => setSettingsTab("appearance"));
     el.setNavTray.addEventListener("click", () => setSettingsTab("tray"));
@@ -4420,6 +5357,268 @@
     });
     el.chkCheckUpdatesOnStart.addEventListener("change", () => {
       if (draftSettings) draftSettings.checkUpdatesOnStart = el.chkCheckUpdatesOnStart.checked;
+    });
+    if (el.chkExternalOverlayEnabled) {
+      el.chkExternalOverlayEnabled.addEventListener("change", () => {
+        if (draftSettings) draftSettings.externalOverlayEnabled = el.chkExternalOverlayEnabled.checked;
+      });
+    }
+    if (el.selOverlayHotkey) {
+      el.selOverlayHotkey.addEventListener("change", () => {
+        if (draftSettings) draftSettings.overlayHotkey = el.selOverlayHotkey.value;
+      });
+    }
+    if (el.selOverlayToastCorner) {
+      el.selOverlayToastCorner.addEventListener("change", () => {
+        if (draftSettings) draftSettings.overlayToastCorner = el.selOverlayToastCorner.value;
+      });
+    }
+    if (el.openOverlayNowBtn) {
+      el.openOverlayNowBtn.addEventListener("click", async () => {
+        try {
+          await invoke("set_overlay_interactive", { interactive: true, tab: "lobby" });
+        } catch (err) {
+          showError(String(err));
+        }
+      });
+    }
+    if (el.testOverlayToastBtn) {
+      el.testOverlayToastBtn.addEventListener("click", async () => {
+        try {
+          await invoke("trigger_test_overlay_toast");
+        } catch (err) {
+          showError(String(err));
+        }
+      });
+    }
+
+    // Room Mini-Chat & Achievements Modal
+    const submitChatNow = async () => {
+      if (!el.sgChatInput) return;
+      const text = el.sgChatInput.value.trim();
+      if (!text) return;
+      try {
+        state = await invoke("send_chat_message", { text, kind: "chat" });
+        el.sgChatInput.value = "";
+        renderRoomChat(state?.session);
+      } catch (err) {
+        showError(String(err));
+      }
+    };
+    if (el.sgChatSendBtn) el.sgChatSendBtn.addEventListener("click", submitChatNow);
+    if (el.sgChatForm) {
+      el.sgChatForm.addEventListener("submit", (ev) => {
+        ev.preventDefault();
+        submitChatNow();
+      });
+    }
+    if (el.sgShareConfigBtn) {
+      el.sgShareConfigBtn.addEventListener("click", async () => {
+        const g = getSelectedGame();
+        const name = g?.inspection?.gameName || state?.session?.gameName || "Игра";
+        const tr = uiSettings.hostTransport || "iroh";
+        const mods = g?.inspection?.modManifest?.mods?.length || 0;
+        const text = `Конфиг: ${name} · транспорт ${tr} · модов ${mods}`;
+        try {
+          state = await invoke("send_chat_message", { text, kind: "config" });
+          renderRoomChat(state?.session);
+          showInfo("Конфиг отправлен в чат комнаты");
+        } catch (err) {
+          showError(String(err));
+        }
+      });
+    }
+    if (el.sgAchievementsBtn) {
+      el.sgAchievementsBtn.addEventListener("click", () => {
+        const g = getSelectedGame();
+        if (g) openAchievementsModal(g);
+      });
+    }
+    if (el.closeAchModalBtn) {
+      el.closeAchModalBtn.addEventListener("click", () => {
+        if (el.achievementsModal) el.achievementsModal.classList.add("hidden");
+      });
+    }
+
+    // --- v0.7.0: History & Friends Modal, Repeat Bar, Save Slots, Custom Cover, Ready Check & Sync Start ---
+    const openHistoryModal = async (tab = "sessions") => {
+      if (!el.historyModal) return;
+      const isFriends = tab === "friends";
+      el.histTabSessionsBtn?.classList.toggle("active", !isFriends);
+      el.histTabFriendsBtn?.classList.toggle("active", isFriends);
+      el.histPaneSessions?.classList.toggle("hidden", isFriends);
+      el.histPaneFriends?.classList.toggle("hidden", !isFriends);
+      el.clearHistoryBtn?.classList.toggle("hidden", isFriends);
+      el.historyModal.classList.remove("hidden");
+      await refreshPlayHistory();
+      renderHistoryModal();
+    };
+    el.openHistoryBtn?.addEventListener("click", () => openHistoryModal("sessions"));
+    el.libRepeatOpenHistoryBtn?.addEventListener("click", () => openHistoryModal("sessions"));
+    el.closeHistoryModalBtn?.addEventListener("click", () => el.historyModal?.classList.add("hidden"));
+    el.historyModal?.addEventListener("click", (ev) => {
+      if (ev.target === el.historyModal) el.historyModal.classList.add("hidden");
+    });
+    el.histTabSessionsBtn?.addEventListener("click", () => openHistoryModal("sessions"));
+    el.histTabFriendsBtn?.addEventListener("click", () => openHistoryModal("friends"));
+    el.clearHistoryBtn?.addEventListener("click", async () => {
+      try {
+        playHistory = await invoke("clear_session_history");
+        renderHistoryModal();
+        renderRepeatBar();
+        showInfo("Журнал каток очищен");
+      } catch (err) {
+        showError(String(err));
+      }
+    });
+    el.libRepeatBtn?.addEventListener("click", () => {
+      const sessions = playHistory?.sessions || [];
+      const last = sessions.find((s) => s.role !== "solo") || sessions[0];
+      repeatSessionEntry(last);
+    });
+
+    const uploadCustomCover = async () => {
+      const g = getSelectedGame();
+      if (!g) return;
+      el.sgMoreMenu?.classList.add("hidden");
+      try {
+        const updated = await invoke("pick_and_set_custom_cover", { gameId: g.id });
+        if (updated) {
+          const oldPath = uiSettings?.customCovers?.[g.id];
+          if (oldPath) artworkCache.delete(oldPath);
+          uiSettings = updated;
+          const newPath = uiSettings?.customCovers?.[g.id];
+          if (newPath) artworkCache.delete(newPath);
+          renderAll();
+          showInfo(`Обложка для «${g.inspection.gameName}» обновлена`);
+        }
+      } catch (err) {
+        showError(String(err));
+      }
+    };
+    el.sgQuickCoverBtn?.addEventListener("click", uploadCustomCover);
+    el.sgUploadCoverBtn?.addEventListener("click", uploadCustomCover);
+    el.sgClearCoverBtn?.addEventListener("click", async () => {
+      const g = getSelectedGame();
+      if (!g) return;
+      el.sgMoreMenu?.classList.add("hidden");
+      try {
+        const oldPath = uiSettings?.customCovers?.[g.id];
+        if (oldPath) artworkCache.delete(oldPath);
+        uiSettings = await invoke("clear_custom_cover", { gameId: g.id });
+        renderAll();
+        showInfo("Своя обложка сброшена");
+      } catch (err) {
+        showError(String(err));
+      }
+    });
+
+    el.sgSaveSlotSelect?.addEventListener("change", async () => {
+      const g = getSelectedGame();
+      if (!g) return;
+      const slotId = el.sgSaveSlotSelect.value;
+      try {
+        currentSaveSlots = await invoke("switch_save_slot", { gameId: g.id, slotId });
+        await refreshSaveStatus(g.id);
+        const activeSlot = (currentSaveSlots.slots || []).find((s) => s.id === currentSaveSlots.activeSlotId);
+        showInfo(`Активный мир: «${activeSlot?.name || slotId}»`);
+      } catch (err) {
+        showError(String(err));
+        renderSimpleSaveBlock();
+      }
+    });
+    el.sgNewSlotBtn?.addEventListener("click", () => {
+      el.sgNewSlotForm?.classList.toggle("hidden");
+      if (el.sgNewSlotForm && !el.sgNewSlotForm.classList.contains("hidden")) {
+        el.sgNewSlotNameInput.value = "";
+        el.sgNewSlotNameInput.focus();
+      }
+    });
+    el.sgNewSlotCreateCancelBtn?.addEventListener("click", () => {
+      el.sgNewSlotForm?.classList.add("hidden");
+    });
+    el.sgNewSlotCreateConfirmBtn?.addEventListener("click", async () => {
+      const g = getSelectedGame();
+      const name = String(el.sgNewSlotNameInput?.value || "").trim();
+      if (!g || !name) return;
+      try {
+        currentSaveSlots = await invoke("create_save_slot", {
+          gameId: g.id,
+          name,
+          copyCurrent: false,
+        });
+        el.sgNewSlotForm?.classList.add("hidden");
+        renderSimpleSaveBlock();
+        showInfo(`Создан слот сохранения «${name}»`);
+      } catch (err) {
+        showError(String(err));
+      }
+    });
+    el.sgDelSlotBtn?.addEventListener("click", async () => {
+      const g = getSelectedGame();
+      if (!g) return;
+      const activeId = currentSaveSlots?.activeSlotId || "default";
+      if (activeId === "default") {
+        showInfo("Основной слот удалить нельзя — выберите пользовательский слот.");
+        return;
+      }
+      try {
+        await invoke("switch_save_slot", { gameId: g.id, slotId: "default" });
+        currentSaveSlots = await invoke("delete_save_slot", { gameId: g.id, slotId: activeId });
+        await refreshSaveStatus(g.id);
+        renderSimpleSaveBlock();
+        showInfo("Пользовательский слот удалён");
+      } catch (err) {
+        showError(String(err));
+      }
+    });
+    el.chkAsyncCoopRelay?.addEventListener("change", async () => {
+      uiSettings.asyncCoopRelay = Boolean(el.chkAsyncCoopRelay.checked);
+      try {
+        uiSettings = await invoke("save_ui_settings", { newSettings: uiSettings });
+        showInfo(
+          uiSettings.asyncCoopRelay
+            ? "Эстафета мира включена: при выходе хоста сейв автоматически передастся друзьям"
+            : "Эстафета мира отключена"
+        );
+      } catch (err) {
+        showError(String(err));
+      }
+    });
+
+    const publishLocalPreflight = async (gameId, readyFlag) => {
+      if (!gameId) return;
+      try {
+        state = await invoke("set_peer_ready", {
+          gameId,
+          ready: Boolean(readyFlag),
+          autoJoinLobby: Boolean(el.chkAutoJoinLobby?.checked ?? true),
+        });
+        renderAll();
+      } catch {}
+    };
+    el.sgReadyBtn?.addEventListener("click", async () => {
+      const g = getSelectedGame();
+      if (!g) return;
+      localPeerReady = !localPeerReady;
+      await publishLocalPreflight(g.id, localPeerReady);
+    });
+    el.chkAutoJoinLobby?.addEventListener("change", async () => {
+      const g = getSelectedGame();
+      if (!g) return;
+      await publishLocalPreflight(g.id, localPeerReady);
+    });
+    el.sgSyncStartBtn?.addEventListener("click", async () => {
+      try {
+        state = await invoke("trigger_sync_start");
+        showInfo("Сигнал синхронного старта отправлен участникам!");
+        renderAll();
+        if (!runningGameStatus.running && el.sgLaunchBtn) {
+          el.sgLaunchBtn.click();
+        }
+      } catch (err) {
+        showError(String(err));
+      }
     });
 
     el.resetPaletteBtn.addEventListener("click", () => {
@@ -4666,17 +5865,125 @@
         setUpdateProgress(`${p.detail} (${p.percent ?? 0}%)`, null);
       }
     });
+    await listen("achievements-updated", (event) => {
+      const g = getSelectedGame();
+      if (g && (!event.payload || event.payload === g.id)) {
+        refreshAchievementsBadge(g, true);
+      }
+    });
+    await listen("overlay-toast", (event) => {
+      const p = event.payload;
+      if (p?.title) {
+        showInfo(p.title);
+      }
+    });
+    await listen("workshop-sync-toast", (event) => {
+      const p = event.payload;
+      if (!p?.message) return;
+      if (p.level === "error") showError(p.message);
+      else showInfo(p.message);
+    });
+    await listen("workshop-sync-progress", (event) => {
+      const p = event.payload;
+      if (!p) return;
+      workshopSyncState = {
+        ready: Number(p.ready) || 0,
+        total: Number(p.total) || 0,
+        downloading: Boolean(p.downloading),
+        currentTitle: String(p.currentTitle || ""),
+      };
+      if (typeof renderAll === "function") {
+        renderAll();
+      }
+    });
+    await listen("play-history-updated", (event) => {
+      if (event.payload) {
+        playHistory = event.payload;
+        renderRepeatBar();
+        renderLibraryGrid();
+        if (currentView === "game") {
+          const g = getSelectedGame();
+          if (g) renderSimpleGameView(g);
+        }
+        if (el.historyModal && !el.historyModal.classList.contains("hidden")) {
+          renderHistoryModal();
+        }
+      }
+    });
+    await listen("saves-updated", (event) => {
+      const gid = event.payload?.gameId;
+      if (gid && gid === selectedGameId) {
+        refreshSaveStatus(gid);
+        refreshSaveSlots(gid);
+      }
+    });
+    await listen("async-coop-relayed", (event) => {
+      const sn = event.payload?.slotName || "Основной мир";
+      showInfo(`Эстафета мира: обновлённый мир «${sn}» опубликован для друзей`);
+    });
+    await listen("sync-start-triggered", async (event) => {
+      const p = event.payload || {};
+      const nonce = Number(p.nonce) || 0;
+      if (nonce <= lastAutoJoinedSyncNonce) return;
+      lastAutoJoinedSyncNonce = nonce;
+      if (state?.session?.status !== "joined") return;
+      if (el.chkAutoJoinLobby && !el.chkAutoJoinLobby.checked) {
+        showInfo("Хост начал синхронный старт комнаты!");
+        return;
+      }
+      const gid = p.gameId || selectedGameId;
+      if (!gid) return;
+      if (runningGameStatus.running && p.lobbyId) {
+        try {
+          await invoke("join_running_game_lobby", { gameId: gid, lobbyId: p.lobbyId });
+          showInfo("Синхронный старт: выполнен вход в лобби хоста");
+        } catch (err) {
+          showError(String(err));
+        }
+      } else if (el.sgLaunchBtn && !isLaunchingGame) {
+        showInfo("Синхронный старт: запускаем игру…");
+        el.sgLaunchBtn.click();
+      }
+    });
 
     // Daemon events
     await listen("daemon-state", (event) => {
       const nextState = event.payload;
       const nextStatus = nextState?.session?.status || "idle";
+      const becameActive =
+        (!prevSessionStatus || prevSessionStatus === "idle") &&
+        (nextStatus === "hosting" || nextStatus === "joined");
       const becameIdle =
         prevSessionStatus && prevSessionStatus !== "idle" && nextStatus === "idle";
       const statusChanged = prevSessionStatus !== nextStatus;
       prevSessionStatus = nextStatus;
       state = nextState;
       renderAll();
+      if (becameActive && nextState?.session?.gameId) {
+        localPeerReady = false;
+        publishLocalPreflight(nextState.session.gameId, false);
+      }
+      if (becameIdle) {
+        localPeerReady = false;
+        lastAutoJoinedSyncNonce = 0;
+        lastAutoJoinedLobbyId = "";
+      }
+      if (
+        nextStatus === "joined" &&
+        nextState?.session?.gameLobbyId &&
+        nextState.session.gameLobbyId !== lastAutoJoinedLobbyId &&
+        el.chkAutoJoinLobby?.checked &&
+        runningGameStatus.running &&
+        nextState.session.gameId
+      ) {
+        lastAutoJoinedLobbyId = nextState.session.gameLobbyId;
+        invoke("join_running_game_lobby", {
+          gameId: nextState.session.gameId,
+          lobbyId: nextState.session.gameLobbyId,
+        })
+          .then(() => showInfo("Авто-вход в открывшееся лобби хоста"))
+          .catch(() => {});
+      }
       if (statusChanged) {
         invoke("get_photon_status")
           .then((st) => {
@@ -4687,7 +5994,11 @@
       }
       // Keep active host ("expose") tunnel alive across room close / game switches so
       // creating the next room reuses it immediately; only stop client ("connect") tunnels.
-      if (becameIdle && portholeStatus?.activeMode === "connect") {
+      if (
+        becameIdle &&
+        (portholeStatus?.activeMode === "connect" ||
+          (tunnelStatus?.provider === "iroh" && tunnelStatus.activeMode === "connect"))
+      ) {
         stopPortholeBestEffort().then(() => {
           renderAll();
         });
@@ -4763,17 +6074,33 @@
 
       setDaemonStatus(true, "Сервис активен");
       appendLog(`Демон LocalMulti запущен (discovery UDP:${state.discoveryPort})`);
+      try {
+        playHistory = await invoke("get_play_history");
+      } catch {}
+      renderRepeatBar();
       renderAll();
 
+      let lastTunnelPollSig = "";
       setInterval(() => {
+        if (document.hidden) return;
         if (selectedGameId && currentView === "game") {
           refreshRunningGameStatus(selectedGameId);
         }
         invoke("get_tunnel_status")
           .then((st) => {
+            const sig = st
+              ? `${st.provider || ""}|${st.activeMode || ""}|${st.connectionKind || ""}|${st.rttMs ?? ""}|${st.shareToken || ""}`
+              : "";
             tunnelStatus = st;
-            renderPortholeTunnelBar();
-            renderTransportSelectors();
+            if (sig !== lastTunnelPollSig) {
+              lastTunnelPollSig = sig;
+              renderPortholeTunnelBar();
+              renderTransportSelectors();
+              if (selectedGameId && currentView === "game" && uiSettings.uiMode !== "pro") {
+                const g = getSelectedGame();
+                if (g) renderSimpleGameView(g);
+              }
+            }
           })
           .catch(() => {});
       }, 2500);
@@ -4781,8 +6108,11 @@
       const handleDeepLinkInvite = async (rawCode) => {
         const text = String(rawCode || "").trim();
         const m = text.match(/localmulti:\/\/join\/(LM-[A-Za-z0-9_-]{8,})|(LM-[A-Za-z0-9_-]{8,})/i);
-        const code = m ? (m[1] || m[2] || "") : "";
+        let code = m ? (m[1] || m[2] || "") : "";
         if (!code) return;
+        if (/^lm-/i.test(code)) {
+          code = "LM-" + code.slice(3);
+        }
         const activeStatus = state?.session?.status;
         if (activeStatus === "hosting" || activeStatus === "joined") {
           if (code === currentInviteCode) {
@@ -4826,9 +6156,335 @@
       if (uiSettings.checkUpdatesOnStart) {
         runUpdateCheck(false);
       }
+      initPluginsAndEngineUi();
     } catch (err) {
       setDaemonStatus(false, "Ошибка сервиса");
       showError(`Не удалось подключиться к localmulti-daemon: ${err}`);
+    }
+  }
+
+  // --- v1.0.0 Plugins, Registries, Engine Switcher & CSP-safe UiNode renderer ---
+  function riskBadgeLabel(risk) {
+    switch (risk) {
+      case "green": return { label: "Зелёный", cls: "badge badge-ok" };
+      case "low": return { label: "Низкий", cls: "badge badge-ok" };
+      case "medium": return { label: "Средний", cls: "badge badge-accent" };
+      case "elevated": return { label: "Повышенный", cls: "badge badge-warn" };
+      case "high": return { label: "Высокий", cls: "badge badge-err" };
+      default: return { label: "Данные", cls: "badge" };
+    }
+  }
+
+  function buildUiNodeEl(pluginId, node, onInvoke) {
+    if (!node || typeof node !== "object") return null;
+    if (node.type === "group") {
+      const wrap = document.createElement("div");
+      wrap.className = "plugin-group" + (node.direction === "row" ? " plugin-group-row" : "");
+      if (node.title) {
+        const title = document.createElement("strong");
+        title.textContent = String(node.title);
+        wrap.appendChild(title);
+      }
+      for (const ch of node.children || []) {
+        const childEl = buildUiNodeEl(pluginId, ch, onInvoke);
+        if (childEl) wrap.appendChild(childEl);
+      }
+      return wrap;
+    }
+    if (node.type === "text") {
+      const p = document.createElement("span");
+      p.className = node.muted ? "muted" : "";
+      p.textContent = String(node.text || "");
+      return p;
+    }
+    if (node.type === "badge") {
+      const b = document.createElement("span");
+      const tone = node.tone === "ok" ? "badge-ok" : node.tone === "warn" ? "badge-warn" : node.tone === "err" ? "badge-err" : "badge-accent";
+      b.className = `badge ${tone}`;
+      b.textContent = String(node.label || "");
+      return b;
+    }
+    if (node.type === "button") {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = node.variant === "primary" ? "btn btn-primary btn-sm" : node.variant === "danger" ? "btn btn-danger btn-sm" : "btn btn-secondary btn-sm";
+      btn.textContent = String(node.label || "Действие");
+      btn.disabled = Boolean(node.disabled);
+      btn.addEventListener("click", () => onInvoke(pluginId, node.action_id, {}));
+      return btn;
+    }
+    if (node.type === "toggle") {
+      const lbl = document.createElement("label");
+      lbl.className = "side-check-row";
+      const chk = document.createElement("input");
+      chk.type = "checkbox";
+      chk.checked = Boolean(node.checked);
+      chk.addEventListener("change", () => onInvoke(pluginId, node.action_id, { checked: chk.checked }));
+      const span = document.createElement("span");
+      span.textContent = String(node.label || "");
+      lbl.append(chk, span);
+      return lbl;
+    }
+    if (node.type === "progress") {
+      const wrap = document.createElement("div");
+      const lbl = document.createElement("div");
+      lbl.className = "muted";
+      lbl.textContent = `${String(node.label || "")} (${node.value || 0}/${node.max || 100})`;
+      const prog = document.createElement("progress");
+      prog.max = Math.max(1, Number(node.max) || 100);
+      prog.value = Math.min(prog.max, Math.max(0, Number(node.value) || 0));
+      wrap.append(lbl, prog);
+      return wrap;
+    }
+    if (node.type === "kv_list") {
+      const list = document.createElement("div");
+      list.className = "kv-list";
+      for (const kv of node.items || []) {
+        const row = document.createElement("div");
+        row.className = "kv-row";
+        const k = document.createElement("span");
+        k.className = "muted";
+        k.textContent = String(kv.key || "");
+        const v = document.createElement("span");
+        v.className = "mono";
+        v.textContent = String(kv.value || "");
+        row.append(k, v);
+        list.appendChild(row);
+      }
+      return list;
+    }
+    return null;
+  }
+
+  function renderPluginUiNodes(container, contributions, onInvoke) {
+    if (!container) return;
+    container.textContent = "";
+    const list = Array.isArray(contributions) ? contributions : [];
+    let added = 0;
+    for (const c of list) {
+      for (const node of c.nodes || []) {
+        const elNode = buildUiNodeEl(c.plugin_id, node, onInvoke);
+        if (elNode) {
+          container.appendChild(elNode);
+          added += 1;
+        }
+      }
+    }
+    container.classList.toggle("hidden", added === 0);
+  }
+
+  function initPluginsAndEngineUi() {
+    const selEngine = document.getElementById("selGameBridgeEngine");
+    const safeBadge = document.getElementById("pluginsSafeModeBadge");
+    const listEl = document.getElementById("pluginsList");
+    const regListEl = document.getElementById("pluginRegistriesList");
+    const statusEl = document.getElementById("pluginsStatusText");
+    const pkgInput = document.getElementById("pluginPackagePathInput");
+    const installBtn = document.getElementById("pluginInstallBtn");
+    const regInput = document.getElementById("pluginRegistryInput");
+    const addRegBtn = document.getElementById("pluginAddRegistryBtn");
+    const gameSlotEl = document.getElementById("pluginSlotGameActions");
+
+    const setPlugStatus = (msg) => {
+      if (!statusEl) return;
+      statusEl.textContent = msg || "";
+      statusEl.classList.toggle("hidden", !msg);
+    };
+
+    const renderPlugins = (snap) => {
+      if (!snap) return;
+      if (safeBadge) {
+        safeBadge.textContent = snap.safeMode ? "Safe Mode" : "Обычный режим";
+        safeBadge.className = snap.safeMode ? "badge badge-warn mono" : "badge badge-ok mono";
+      }
+      if (selEngine) {
+        for (const opt of Array.from(selEngine.querySelectorAll("option[data-plugin]"))) {
+          opt.remove();
+        }
+        for (const bp of snap.bridgeProviders || []) {
+          const opt = document.createElement("option");
+          opt.value = `plugin:${bp.manifest.id}`;
+          opt.textContent = `Плагин: ${bp.manifest.name}`;
+          opt.dataset.plugin = "1";
+          selEngine.appendChild(opt);
+        }
+        if (selectedGameId && uiSettings?.gameBridgeEngines) {
+          selEngine.value = uiSettings.gameBridgeEngines[selectedGameId] || "auto";
+        }
+      }
+      if (listEl) {
+        listEl.textContent = "";
+        if (!snap.plugins || snap.plugins.length === 0) {
+          const empty = document.createElement("div");
+          empty.className = "muted";
+          empty.textContent = snap.safeMode
+            ? "Плагины отключены (--safe-mode)."
+            : "Установленных плагинов пока нет.";
+          listEl.appendChild(empty);
+        } else {
+          for (const p of snap.plugins) {
+            const row = document.createElement("div");
+            row.className = "plugin-item";
+            const meta = document.createElement("div");
+            meta.className = "plugin-item-meta";
+            const titleRow = document.createElement("div");
+            titleRow.className = "plugin-item-title";
+            const nameEl = document.createElement("span");
+            nameEl.textContent = `${p.manifest.name} v${p.manifest.version}`;
+            const rb = riskBadgeLabel(p.maxRisk);
+            const badge = document.createElement("span");
+            badge.className = rb.cls;
+            badge.textContent = rb.label;
+            titleRow.append(nameEl, badge);
+            const sub = document.createElement("div");
+            sub.className = "plugin-item-sub";
+            sub.textContent = p.loadError || p.manifest.description || p.manifest.id;
+            meta.append(titleRow, sub);
+
+            const actions = document.createElement("div");
+            actions.className = "plugin-item-actions";
+            const toggleBtn = document.createElement("button");
+            toggleBtn.type = "button";
+            toggleBtn.className = p.enabled ? "btn btn-secondary btn-sm" : "btn btn-primary btn-sm";
+            toggleBtn.textContent = p.enabled ? "Откл." : "Вкл.";
+            toggleBtn.addEventListener("click", async () => {
+              const enabling = !p.enabled;
+              if (enabling && p.requiresConsent && !p.consented) {
+                const perms = Array.isArray(p.manifest.permissions)
+                  ? p.manifest.permissions.join(", ")
+                  : "";
+                if (toggleBtn.dataset.confirmPending !== "1") {
+                  toggleBtn.dataset.confirmPending = "1";
+                  toggleBtn.textContent = "Подтвердить права";
+                  setPlugStatus(
+                    `Плагин «${p.manifest.name}» запрашивает повышенные права: ${perms}. Нажмите «Подтвердить права» ещё раз для включения.`
+                  );
+                  return;
+                }
+                delete toggleBtn.dataset.confirmPending;
+              }
+              try {
+                const next = await invoke("set_plugin_enabled", {
+                  pluginId: p.manifest.id,
+                  enabled: enabling,
+                  consentGranted: enabling && Boolean(p.requiresConsent),
+                });
+                renderPlugins(next);
+              } catch (err) {
+                setPlugStatus(String(err));
+              }
+            });
+            const delBtn = document.createElement("button");
+            delBtn.type = "button";
+            delBtn.className = "btn btn-secondary btn-sm";
+            delBtn.textContent = "Удалить";
+            delBtn.addEventListener("click", async () => {
+              try {
+                const next = await invoke("remove_plugin", { pluginId: p.manifest.id });
+                renderPlugins(next);
+              } catch (err) {
+                setPlugStatus(String(err));
+              }
+            });
+            actions.append(toggleBtn, delBtn);
+            row.append(meta, actions);
+            listEl.appendChild(row);
+          }
+        }
+      }
+      if (regListEl) {
+        regListEl.textContent = "";
+        for (const url of snap.registries || []) {
+          const row = document.createElement("div");
+          row.className = "plugin-item";
+          const meta = document.createElement("div");
+          meta.className = "plugin-item-meta";
+          const sub = document.createElement("div");
+          sub.className = "plugin-item-sub mono";
+          sub.textContent = url;
+          meta.appendChild(sub);
+          const actions = document.createElement("div");
+          actions.className = "plugin-item-actions";
+          const checkBtn = document.createElement("button");
+          checkBtn.type = "button";
+          checkBtn.className = "btn btn-secondary btn-sm";
+          checkBtn.textContent = "Проверить";
+          checkBtn.addEventListener("click", async () => {
+            setPlugStatus(`Проверяем ${url}…`);
+            try {
+              const reg = await invoke("fetch_plugin_registry", { url });
+              setPlugStatus(`Каталог «${reg.name}»: доступно пакетов — ${(reg.packages || []).length}`);
+            } catch (err) {
+              setPlugStatus(String(err));
+            }
+          });
+          const rmBtn = document.createElement("button");
+          rmBtn.type = "button";
+          rmBtn.className = "btn btn-secondary btn-sm";
+          rmBtn.textContent = "Удалить";
+          rmBtn.addEventListener("click", async () => {
+            try {
+              renderPlugins(await invoke("remove_plugin_registry", { url }));
+            } catch (err) {
+              setPlugStatus(String(err));
+            }
+          });
+          actions.append(checkBtn, rmBtn);
+          row.append(meta, actions);
+          regListEl.appendChild(row);
+        }
+      }
+    };
+
+    if (selEngine) {
+      selEngine.addEventListener("change", async () => {
+        if (!selectedGameId) return;
+        try {
+          uiSettings = await invoke("set_game_bridge_engine", {
+            gameId: selectedGameId,
+            engine: selEngine.value,
+          });
+        } catch (err) {
+          showError(String(err));
+        }
+      });
+    }
+    if (installBtn && pkgInput) {
+      installBtn.addEventListener("click", async () => {
+        const p = pkgInput.value.trim();
+        if (!p) return;
+        try {
+          renderPlugins(await invoke("install_plugin_package", { path: p }));
+          pkgInput.value = "";
+          setPlugStatus("Плагин установлен.");
+        } catch (err) {
+          setPlugStatus(String(err));
+        }
+      });
+    }
+    if (addRegBtn && regInput) {
+      addRegBtn.addEventListener("click", async () => {
+        const url = regInput.value.trim();
+        if (!url) return;
+        try {
+          renderPlugins(await invoke("add_plugin_registry", { url }));
+          regInput.value = "";
+          setPlugStatus("Каталог добавлен.");
+        } catch (err) {
+          setPlugStatus(String(err));
+        }
+      });
+    }
+
+    invoke("get_plugins_state").then(renderPlugins).catch(() => {});
+    if (gameSlotEl) {
+      invoke("get_plugin_ui_slots", { slot: "game.actions", context: {} })
+        .then((contribs) =>
+          renderPluginUiNodes(gameSlotEl, contribs, (pluginId, actionId, values) =>
+            invoke("invoke_plugin_action", { pluginId, actionId, values }).catch(() => {}),
+          ),
+        )
+        .catch(() => {});
     }
   }
 

@@ -2,6 +2,6 @@
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
   "description": "Default capability for the main LocalMulti window",
-  "windows": ["main"],
+  "windows": ["main", "overlay"],
   "permissions": ["core:default"]
 }

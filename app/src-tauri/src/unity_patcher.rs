@@ -347,8 +347,6 @@ fn stub_cil_method_body(
             let Some(csz) = read_u32(pe, body_off + 4) else {
                 return false;
             };
-            // Clear CorILMethod_MoreSects (0x08) so orphaned EH clauses are skipped.
-            pe[body_off] &= !0x08;
             (body_off + hdr_bytes.max(12), csz as usize)
         }
         _ => return false,
@@ -356,6 +354,10 @@ fn stub_cil_method_body(
 
     if code_size < stub_bytes.len() || il_start.saturating_add(code_size) > pe.len() {
         return false;
+    }
+    if (pe[body_off] & 0x03) == 0x03 {
+        // Clear CorILMethod_MoreSects (0x08) only after validating code size/bounds.
+        pe[body_off] &= !0x08;
     }
     pe[il_start..il_start + stub_bytes.len()].copy_from_slice(stub_bytes);
     for byte in &mut pe[il_start + stub_bytes.len()..il_start + code_size] {

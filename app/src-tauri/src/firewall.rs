@@ -108,8 +108,9 @@ pub fn sanitize_rule_label(raw: &str) -> String {
     }
 }
 
-fn ps_quote(s: &str) -> String {
-    format!("'{}'", s.replace('\'', "''"))
+fn ps_utf8_base64_expr(s: &str) -> String {
+    let b64 = base64_std(s.as_bytes());
+    format!("([System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('{b64}')))")
 }
 
 fn base64_std(bytes: &[u8]) -> String {
@@ -190,13 +191,11 @@ pub fn build_elevated_firewall_script(targets: &[FirewallTarget]) -> Result<Stri
         let label = sanitize_rule_label(&t.display_name);
         let in_name = format!("LocalMulti - {label} (Inbound)");
         let out_name = format!("LocalMulti - {label} (Outbound)");
-        let exe_q = ps_quote(&exe.to_string_lossy());
+        let exe_expr = ps_utf8_base64_expr(&exe.to_string_lossy());
+        let in_expr = ps_utf8_base64_expr(&in_name);
+        let out_expr = ps_utf8_base64_expr(&out_name);
         lines.push(format!(
-            "try {{ Get-NetFirewallRule -DisplayName {} -ErrorAction SilentlyContinue | Remove-NetFirewallRule -ErrorAction SilentlyContinue; New-NetFirewallRule -DisplayName {} -Direction Inbound -Action Allow -Profile Any -Program {exe_q} | Out-Null; Get-NetFirewallRule -DisplayName {} -ErrorAction SilentlyContinue | Remove-NetFirewallRule -ErrorAction SilentlyContinue; New-NetFirewallRule -DisplayName {} -Direction Outbound -Action Allow -Profile Any -Program {exe_q} | Out-Null }} catch {{ exit {EXIT_ADD_FAILED} }}",
-            ps_quote(&in_name),
-            ps_quote(&in_name),
-            ps_quote(&out_name),
-            ps_quote(&out_name),
+            "try {{ $p = {exe_expr}; $inN = {in_expr}; $outN = {out_expr}; Get-NetFirewallRule -DisplayName $inN -ErrorAction SilentlyContinue | Remove-NetFirewallRule -ErrorAction SilentlyContinue; New-NetFirewallRule -DisplayName $inN -Direction Inbound -Action Allow -Profile Any -Program $p | Out-Null; Get-NetFirewallRule -DisplayName $outN -ErrorAction SilentlyContinue | Remove-NetFirewallRule -ErrorAction SilentlyContinue; New-NetFirewallRule -DisplayName $outN -Direction Outbound -Action Allow -Profile Any -Program $p | Out-Null }} catch {{ exit {EXIT_ADD_FAILED} }}"
         ));
     }
     lines.push(format!("exit {EXIT_OK}"));
@@ -346,7 +345,12 @@ pub fn add_firewall_rules(targets: &[FirewallTarget]) -> Result<FirewallOutcome,
 pub fn open_firewall_settings() -> Result<(), String> {
     #[cfg(windows)]
     {
-        std::process::Command::new("explorer.exe")
+        let explorer = std::env::var("SystemRoot")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .map(|root| format!(r"{root}\explorer.exe"))
+            .unwrap_or_else(|| r"C:\Windows\explorer.exe".to_string());
+        std::process::Command::new(explorer)
             .arg("windowsdefender://network")
             .creation_flags(CREATE_NO_WINDOW)
             .spawn()
@@ -376,15 +380,25 @@ mod tests {
 
     #[test]
     fn builds_safe_allow_only_firewall_script() {
-        let targets = vec![FirewallTarget {
-            display_name: "Daemon".to_string(),
-            exe_path: PathBuf::from(r"D:\It's\LocalMulti\localmulti-daemon.exe"),
-        }];
+        let targets = vec![
+            FirewallTarget {
+                display_name: "Daemon".to_string(),
+                exe_path: PathBuf::from(r"D:\It's\LocalMulti\localmulti-daemon.exe"),
+            },
+            FirewallTarget {
+                display_name: "Baldur’s Gate 3".to_string(),
+                exe_path: PathBuf::from(
+                    "D:\\Games\\a\u{2019}; Start-Process calc; #\u{2018}\\game.exe",
+                ),
+            },
+        ];
         let script = build_elevated_firewall_script(&targets).unwrap();
         assert!(script.contains("New-NetFirewallRule"));
         assert!(script.contains("-Direction Inbound -Action Allow -Profile Any"));
         assert!(script.contains("-Direction Outbound -Action Allow -Profile Any"));
-        assert!(script.contains(r"'D:\It''s\LocalMulti\localmulti-daemon.exe'"));
+        assert!(script.contains("FromBase64String('"));
+        assert!(!script.contains("Start-Process calc"));
+        assert!(!script.contains('\u{2019}'));
         assert!(!script.contains("Set-NetFirewallProfile"));
         assert!(!script.contains("Enabled False"));
     }

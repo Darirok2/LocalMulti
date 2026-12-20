@@ -7,12 +7,12 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Release tag / version (e.g. v0.4.3)"
+        description: "Release tag / version (e.g. v1.0.0)"
         required: true
-        default: "v0.4.3"
+        default: "v1.0.0"
 
 permissions:
-  contents: write
+  contents: read
 
 env:
   CARGO_TERM_COLOR: always
@@ -21,6 +21,8 @@ jobs:
   build-and-release:
     name: Build Windows Installer & Portable Release
     if: github.actor == github.repository_owner
+    permissions:
+      contents: write
     runs-on: windows-latest
     steps:
       - name: Checkout repository
@@ -60,7 +62,7 @@ jobs:
           $setup = "dist\LocalMulti-Setup-${{ steps.ver.outputs.version }}-win64.exe"
           $p = Start-Process -FilePath $setup -ArgumentList @("--silent-install", $tmp) -Wait -PassThru
           if ($p.ExitCode -ne 0) { throw "Setup exited with $($p.ExitCode)" }
-          foreach ($f in @("LocalMulti.exe", "localmulti-daemon.exe", "localmulti_bridge.dll")) {
+          foreach ($f in @("LocalMulti.exe", "localmulti-daemon.exe", "localmulti_bridge.dll", "lm_eos_shim64.dll", "lm_sw_shim64.dll")) {
             if (-not (Test-Path (Join-Path $tmp $f))) { throw "Missing $f after install" }
           }
           Remove-Item $tmp -Recurse -Force

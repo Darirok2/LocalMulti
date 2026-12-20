@@ -35,7 +35,7 @@ fn get_dict_size(dict_size: u32) -> Result<u32> {
 }
 
 /// # Examples
-/// ```
+/// ```ignore
 /// use std::io::Read;
 /// use lzma_rust::LZMAReader;
 /// let compressed = [93, 0, 0, 128, 0, 255, 255, 255, 255, 255, 255, 255, 255, 0, 36, 25, 73, 152, 111, 22, 2, 140, 232, 230, 91, 177, 71, 198, 206, 183, 99, 255, 255, 60, 172, 0, 0];

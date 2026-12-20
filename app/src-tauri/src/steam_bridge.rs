@@ -28,6 +28,15 @@ pub const STEAM_LAN_DEFAULT_PORT: u16 = 47584;
 pub const STEAM_LAN_PORTHOLE_CLIENT_PORT: u16 = 47586;
 
 #[derive(Debug, Clone)]
+pub struct WorkshopMount {
+    pub workshop_id: String,
+    pub title: String,
+    pub source_dir: PathBuf,
+    pub total_size_bytes: u64,
+    pub time_updated: u64,
+}
+
+#[derive(Debug, Clone)]
 pub struct SteamBridgeLaunchParams {
     pub game_id: String,
     pub steam_app_id: Option<String>,
@@ -40,6 +49,7 @@ pub struct SteamBridgeLaunchParams {
     pub porthole_game_endpoint: Option<String>,
     pub custom_game_port: Option<u16>,
     pub overlay_enabled: bool,
+    pub workshop_packs: Vec<WorkshopMount>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -196,6 +206,116 @@ pub(crate) fn sync_dll_if_needed(src: &Path, dst: &Path) -> Result<(), String> {
     Ok(())
 }
 
+fn clear_workshop_mods_dir_safely(mods_dir: &Path) {
+    let Ok(rd) = fs::read_dir(mods_dir) else {
+        return;
+    };
+    for entry in rd.flatten() {
+        let p = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&p) else {
+            continue;
+        };
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+            if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+                // Remove ONLY the junction/symlink, never recursing into the target directory.
+                let _ = fs::remove_dir(&p).or_else(|_| fs::remove_file(&p));
+                continue;
+            }
+        }
+        if meta.file_type().is_symlink() {
+            let _ = fs::remove_dir(&p).or_else(|_| fs::remove_file(&p));
+        } else if meta.is_dir() {
+            let _ = fs::remove_dir_all(&p);
+        } else {
+            let _ = fs::remove_file(&p);
+        }
+    }
+}
+
+fn mount_workshop_packs(settings_dir: &Path, packs: &[WorkshopMount]) -> Result<(), String> {
+    let mods_dir = settings_dir.join("mods");
+    let mods_json_path = settings_dir.join("mods.json");
+    if mods_dir.exists() {
+        // Safely unlink any legacy junctions without touching Steam's workshop folders.
+        clear_workshop_mods_dir_safely(&mods_dir);
+        let _ = fs::remove_dir(&mods_dir);
+    }
+    if packs.is_empty() {
+        let _ = fs::remove_file(&mods_json_path);
+        return Ok(());
+    }
+
+    let mut json_root = serde_json::Map::new();
+    for pack in packs {
+        if pack.workshop_id.is_empty() || !pack.workshop_id.bytes().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        let mut obj = serde_json::Map::new();
+        obj.insert(
+            "title".to_string(),
+            serde_json::Value::String(pack.title.clone()),
+        );
+        obj.insert(
+            "description".to_string(),
+            serde_json::Value::String(String::new()),
+        );
+        // gbe_fork requires `steam_id_owner` as a JSON integer (not a string),
+        // otherwise it silently rejects the entire mods.json entry.
+        obj.insert("steam_id_owner".to_string(), serde_json::Value::from(0u64));
+        obj.insert(
+            "time_created".to_string(),
+            serde_json::Value::from(pack.time_updated),
+        );
+        obj.insert(
+            "time_updated".to_string(),
+            serde_json::Value::from(pack.time_updated),
+        );
+        obj.insert(
+            "time_added".to_string(),
+            serde_json::Value::from(pack.time_updated),
+        );
+        obj.insert("tags".to_string(), serde_json::Value::String(String::new()));
+        obj.insert(
+            "primary_filename".to_string(),
+            serde_json::Value::String("_pack_info.ini".to_string()),
+        );
+        obj.insert(
+            "primary_filesize".to_string(),
+            serde_json::Value::from(pack.total_size_bytes),
+        );
+        obj.insert(
+            "preview_filename".to_string(),
+            serde_json::Value::String(String::new()),
+        );
+        obj.insert(
+            "preview_filesize".to_string(),
+            serde_json::Value::from(0u64),
+        );
+        obj.insert(
+            "total_files_sizes".to_string(),
+            serde_json::Value::from(pack.total_size_bytes),
+        );
+        let safe_dir = crate::workshop::to_ascii_safe_path(&pack.source_dir);
+        obj.insert(
+            "path".to_string(),
+            serde_json::Value::String(safe_dir.to_string_lossy().to_string()),
+        );
+        json_root.insert(pack.workshop_id.clone(), serde_json::Value::Object(obj));
+    }
+
+    if json_root.is_empty() {
+        let _ = fs::remove_file(&mods_json_path);
+        return Ok(());
+    }
+    let text = serde_json::to_string_pretty(&serde_json::Value::Object(json_root))
+        .map_err(|e| format!("Ошибка сериализации mods.json: {e}"))?;
+    fs::write(&mods_json_path, text).map_err(|e| format!("Ошибка записи mods.json: {e}"))?;
+    Ok(())
+}
+
 /// Prepares an isolated Steamworks LAN runtime directory and `steam_settings` configuration
 /// under `data_root` (never modifying any file inside the game's directory).
 pub fn prepare_steam_bridge_runtime(
@@ -231,14 +351,23 @@ pub fn prepare_steam_bridge_runtime(
     }
 
     let base_port = params.custom_game_port.unwrap_or(STEAM_LAN_DEFAULT_PORT);
-    let listen_port = if matches!(params.session_role.as_str(), "client" | "joined")
-        && params.porthole_game_endpoint.is_some()
+    let ep_is_loopback_same_port = params
+        .porthole_game_endpoint
+        .as_deref()
+        .and_then(|s| s.parse::<std::net::SocketAddr>().ok())
+        .is_some_and(|sa| sa.ip().is_loopback() && sa.port() == base_port);
+    let listen_port = if ep_is_loopback_same_port
+        || (matches!(params.session_role.as_str(), "client" | "joined")
+            && params.porthole_game_endpoint.is_some())
     {
         if base_port == STEAM_LAN_PORTHOLE_CLIENT_PORT {
             base_port.saturating_add(1)
         } else {
             STEAM_LAN_PORTHOLE_CLIENT_PORT
         }
+    } else if params.instance_id > 1 {
+        let offset = (params.instance_id - 1).min(50) as u16;
+        base_port.saturating_add(offset)
     } else {
         base_port
     };
@@ -335,6 +464,8 @@ pub fn prepare_steam_bridge_runtime(
             let _ = fs::remove_file(&auto_accept_path);
         }
     }
+
+    mount_workshop_packs(&settings_dir, &params.workshop_packs)?;
 
     Ok(PreparedSteamBridge {
         steam_api64_path: dst_api64,
@@ -574,15 +705,79 @@ pub(crate) fn sanitize_archive_name(raw: &str) -> String {
     }
 }
 
+fn is_reserved_windows_name(seg: &str) -> bool {
+    let stem = seg.split('.').next().unwrap_or(seg).trim_end();
+    let upper = stem.to_ascii_uppercase();
+    matches!(
+        upper.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
+}
+
+fn ensure_ancestors_no_symlink(root: &Path, dst: &Path) -> Result<(), String> {
+    let Ok(rel) = dst.strip_prefix(root) else {
+        return Err("Целевой путь вышел за пределы каталога распаковки".to_string());
+    };
+    let mut cur = root.to_path_buf();
+    for comp in rel.components() {
+        if let Component::Normal(part) = comp {
+            cur.push(part);
+            if let Ok(meta) = fs::symlink_metadata(&cur) {
+                if meta.file_type().is_symlink() {
+                    return Err(format!(
+                        "Целевой путь {} содержит симлинк",
+                        display_safe_path(&cur)
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 fn safe_zip_rel_path(raw: &str) -> Result<Option<PathBuf>, String> {
     let normalized = raw.replace('\\', "/");
     if normalized.ends_with('/') {
         return Ok(None);
     }
+    if normalized.contains(':') || normalized.chars().any(char::is_control) {
+        return Err(format!(
+            "Опасный путь внутри архива (недопустимые символы): {raw}"
+        ));
+    }
     let mut out = PathBuf::new();
     for comp in Path::new(&normalized).components() {
         match comp {
-            Component::Normal(part) => out.push(part),
+            Component::Normal(part) => {
+                let s = part.to_string_lossy();
+                if s.ends_with('.') || s.ends_with(' ') || is_reserved_windows_name(&s) {
+                    return Err(format!(
+                        "Опасный сегмент пути внутри архива (Windows device name): {raw}"
+                    ));
+                }
+                out.push(part);
+            }
             Component::CurDir => {}
             _ => {
                 return Err(format!(
@@ -867,15 +1062,17 @@ pub(crate) fn extract_7z_pure_rust(
             let Some(rel) = safe_zip_rel_path(name).map_err(sevenz_rust::Error::other)? else {
                 return Ok(true);
             };
+            let remaining = MAX_ZIP_TOTAL_BYTES.saturating_sub(total_bytes);
             let mut payload = Vec::new();
-            rdr.read_to_end(&mut payload)
+            std::io::Read::take(rdr, remaining.saturating_add(1))
+                .read_to_end(&mut payload)
                 .map_err(sevenz_rust::Error::io)?;
-            total_bytes = total_bytes.saturating_add(payload.len() as u64);
-            if total_bytes > MAX_ZIP_TOTAL_BYTES {
+            if payload.len() as u64 > remaining {
                 return Err(sevenz_rust::Error::other(
                     "Суммарный размер распакованного 7z превышает лимит".to_string(),
                 ));
             }
+            total_bytes = total_bytes.saturating_add(payload.len() as u64);
             let dst = extract_dir.join(&rel);
             if let Some(parent) = dst.parent() {
                 fs::create_dir_all(parent).map_err(|e| {
@@ -885,12 +1082,7 @@ pub(crate) fn extract_7z_pure_rust(
                     ))
                 })?;
             }
-            if fs::symlink_metadata(&dst).is_ok_and(|m| m.file_type().is_symlink()) {
-                return Err(sevenz_rust::Error::other(format!(
-                    "Целевой путь {} является симлинком",
-                    display_safe_path(&dst)
-                )));
-            }
+            ensure_ancestors_no_symlink(extract_dir, &dst).map_err(sevenz_rust::Error::other)?;
             fs::write(&dst, &payload).map_err(|e| {
                 sevenz_rust::Error::other(format!(
                     "Не удалось записать {}: {e}",
@@ -932,17 +1124,20 @@ pub(crate) fn extract_archive_to_dir(
         return Ok(());
     }
 
-    // 2. Pure-Rust 7z first (BCJ2 / gbe_fork). External 7-Zip remains a fallback only.
-    let mut pure_7z_err: Option<String> = None;
-    if is_7z_magic {
-        match extract_7z_pure_rust(archive_path, extract_dir) {
-            Ok(_) => return Ok(()),
-            Err(err) => pure_7z_err = Some(err),
+    // 2. Pure-Rust 7z extractor handles all .7z archives directly (including BCJ2).
+    // Never fall through to external extractors on security/limit/corruption errors.
+    let is_7z_ext = asset_name.to_ascii_lowercase().ends_with(".7z");
+    if is_7z_magic || is_7z_ext {
+        if let Err(err) = extract_7z_pure_rust(archive_path, extract_dir) {
+            let _ = fs::remove_dir_all(extract_dir);
+            return Err(err);
         }
+        return Ok(());
     }
 
-    // 3. Optional external 7-Zip / WinRAR if present on the machine.
-    if is_7z_magic || !is_zip_ext {
+    // 3. Optional external 7-Zip / WinRAR only for non-.zip / non-.7z formats.
+    let pure_7z_err: Option<String> = None;
+    if !is_zip_ext {
         for exe_7z in find_external_7z_tool() {
             let mut cmd = Command::new(&exe_7z);
             cmd.args([
@@ -1427,6 +1622,7 @@ mod tests {
             porthole_game_endpoint: Some("127.0.0.1:47584".to_string()),
             custom_game_port: None,
             overlay_enabled: true,
+            workshop_packs: Vec::new(),
         };
 
         let prep = prepare_steam_bridge_runtime(&data_root, &bridge_src, &params).unwrap();
@@ -1476,6 +1672,63 @@ mod tests {
         prepare_steam_bridge_runtime(&data_root, &bridge_src, &idle_params).unwrap();
         assert!(!settings.join("auto_send_invite.txt").exists());
         assert!(!settings.join("auto_accept_invite.txt").exists());
+
+        let _ = fs::remove_dir_all(&temp_root);
+    }
+
+    #[test]
+    fn mounts_workshop_pack_and_cleans_junction_without_touching_source() {
+        let temp_root =
+            std::env::temp_dir().join(format!("localmulti_steam_ws_mount_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&temp_root);
+        let data_root = temp_root.join("data");
+        let bridge_src = temp_root.join("bridge_src");
+        let pack_src = temp_root.join("steam_ws").join("3813990972");
+        fs::create_dir_all(&bridge_src).unwrap();
+        fs::create_dir_all(&pack_src).unwrap();
+        fs::write(bridge_src.join("steam_api64.dll"), vec![0x4Du8; 64]).unwrap();
+        fs::write(pack_src.join("sample.mp3"), b"audio-bytes").unwrap();
+
+        let params = SteamBridgeLaunchParams {
+            game_id: "dub_test".to_string(),
+            steam_app_id: Some("5020310".to_string()),
+            player_name: "Host".to_string(),
+            instance_id: 1,
+            session_role: "hosting".to_string(),
+            host_addr: None,
+            peer_addrs: Vec::new(),
+            extra_broadcast_addrs: Vec::new(),
+            porthole_game_endpoint: None,
+            custom_game_port: None,
+            overlay_enabled: false,
+            workshop_packs: vec![WorkshopMount {
+                workshop_id: "3813990972".to_string(),
+                title: "Мы один человек".to_string(),
+                source_dir: pack_src.clone(),
+                total_size_bytes: 11,
+                time_updated: 1_700_000_000,
+            }],
+        };
+
+        let prep = prepare_steam_bridge_runtime(&data_root, &bridge_src, &params).unwrap();
+        let settings = prep.runtime_dir.join("steam_settings");
+        let mods_json = fs::read_to_string(settings.join("mods.json")).unwrap();
+        assert!(mods_json.contains("\"3813990972\""));
+        assert!(mods_json.contains("Мы один человек"));
+        let parsed: serde_json::Value = serde_json::from_str(&mods_json).unwrap();
+        assert_eq!(parsed["3813990972"]["steam_id_owner"], 0);
+        assert_eq!(parsed["3813990972"]["primary_filesize"], 11);
+        assert_eq!(
+            parsed["3813990972"]["path"].as_str(),
+            Some(pack_src.to_string_lossy().as_ref())
+        );
+
+        // Clear workshop packs and re-prepare: source directory must stay intact.
+        let mut empty_params = params;
+        empty_params.workshop_packs.clear();
+        prepare_steam_bridge_runtime(&data_root, &bridge_src, &empty_params).unwrap();
+        assert!(!settings.join("mods.json").exists());
+        assert!(pack_src.join("sample.mp3").is_file());
 
         let _ = fs::remove_dir_all(&temp_root);
     }
@@ -1736,5 +1989,25 @@ mod tests {
             picked.2,
             "https://github.com/Detanup01/gbe_fork/releases/download/release-2026_09_27/emu-win-release-vs22.7z"
         );
+    }
+
+    #[test]
+    fn rejects_unsafe_archive_paths_and_invalid_7z_without_fallback() {
+        assert!(safe_zip_rel_path("../evil.dll").is_err());
+        assert!(safe_zip_rel_path("dir/file.dll:ads").is_err());
+        assert!(safe_zip_rel_path("CON.txt").is_err());
+        assert!(safe_zip_rel_path("bad\u{0}name.dll").is_err());
+        assert!(safe_zip_rel_path("trail.").is_err());
+        assert!(safe_zip_rel_path("ok/steam_api64.dll").unwrap().is_some());
+
+        let root = std::env::temp_dir().join(format!("lm_bad_7z_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let fake_7z = root.join("bad.7z");
+        fs::write(&fake_7z, [0x37, 0x7A, 0xBC, 0xAF, 0x27, 0x1C, 0x00, 0x01]).unwrap();
+        let out_dir = root.join("out");
+        assert!(extract_archive_to_dir(&fake_7z, "bad.7z", &out_dir).is_err());
+        assert!(!out_dir.exists());
+        let _ = fs::remove_dir_all(&root);
     }
 }

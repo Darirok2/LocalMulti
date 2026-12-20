@@ -5,26 +5,161 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; base-uri 'none'; form-action 'none';" />
   <meta name="referrer" content="no-referrer" />
-  <title>LocalMulti — Локальный и P2P кооп</title>
-  <link rel="stylesheet" href="join/styles.css" />
+  <title>LocalMulti — Кооп по LAN и P2P без лишних серверов</title>
+  <link rel="stylesheet" href="site.css" />
 </head>
 <body>
-  <main class="shell">
-    <section class="card">
-      <div class="brand-row">
+  <header class="topbar">
+    <div class="topbar-inner">
+      <a class="brand" href="./">
         <span class="brand-mark" aria-hidden="true">L</span>
-        <span class="brand-name">LocalMulti</span>
-        <span class="privacy-badge">Zero-Telemetry</span>
-      </div>
-      <h1>LocalMulti</h1>
-      <p class="muted">
-        Лаунчер для локального и P2P коопа без перезаписи файлов игр. Приглашения открываются через страницу <span class="mono">/join/#LM-…</span>.
-      </p>
-      <div class="actions">
-        <a class="btn btn-primary" href="https://github.com/Darirok2/LocalMulti/releases/latest" rel="noopener noreferrer">Скачать последний релиз</a>
-        <a class="btn btn-secondary" href="https://github.com/Darirok2/LocalMulti" rel="noopener noreferrer">Репозиторий на GitHub</a>
-      </div>
-    </section>
+        <span>LocalMulti</span>
+        <span class="version-pill">v1.0.0</span>
+      </a>
+      <nav class="nav-links" aria-label="Основная навигация">
+        <a href="#quickstart">Быстрый старт</a>
+        <a href="#demo">Демо</a>
+        <a href="#features">Возможности</a>
+        <a href="plugins/">Плагины (Dev)</a>
+        <a href="https://github.com/Darirok2/LocalMulti" rel="noopener noreferrer">GitHub</a>
+        <a class="btn btn-primary btn-sm" href="https://github.com/Darirok2/LocalMulti/releases/latest" rel="noopener noreferrer">Скачать</a>
+      </nav>
+    </div>
+  </header>
+
+  <main>
+    <div class="container">
+      <section class="hero">
+        <div>
+          <div class="hero-badges">
+            <span class="badge badge-ok">Zero-Telemetry</span>
+            <span class="badge badge-low">Zero-Overwrite</span>
+            <span class="badge">Windows x64</span>
+            <span class="badge">MIT</span>
+          </div>
+          <h1>Кооператив с друзьями без лишних серверов</h1>
+          <p class="hero-lead">
+            Запускайте игры по локальной сети, Radmin VPN или прямому P2P-туннелю.
+            Файлы игр остаются нетронутыми, а для входа другу достаточно одной ссылки.
+          </p>
+          <div class="cta-row">
+            <a class="btn btn-primary" href="https://github.com/Darirok2/LocalMulti/releases/latest" rel="noopener noreferrer">Скачать v1.0.0</a>
+            <a class="btn btn-secondary" href="plugins/">Документация плагинов</a>
+          </div>
+        </div>
+        <div class="hero-frame">
+          <img src="media/demo-coop-flow.gif" alt="Демонстрация создания комнаты и подключения в LocalMulti" />
+        </div>
+      </section>
+
+      <section id="quickstart" class="section">
+        <h2 class="section-title">Быстрый старт за 3 шага</h2>
+        <p class="section-sub">Без регистрации, облачных аккаунтов и ручной настройки портов.</p>
+        <div class="steps-grid">
+          <article class="step-card">
+            <span class="step-num">1</span>
+            <h3>Установите LocalMulti</h3>
+            <p>Скачайте <code>Setup.exe</code> или Portable ZIP со страницы релизов. Права администратора не требуются.</p>
+          </article>
+          <article class="step-card">
+            <span class="step-num">2</span>
+            <h3>Добавьте игры</h3>
+            <p>Нажмите «Найти из магазинов» или выберите папку с играми — настройки и моды хранятся отдельно.</p>
+          </article>
+          <article class="step-card">
+            <span class="step-num">3</span>
+            <h3>Отправьте ссылку другу</h3>
+            <p>Создайте комнату и нажмите «Копировать ссылку». Код приглашения передаётся прямо в браузере через <code>#LM-…</code>.</p>
+          </article>
+        </div>
+      </section>
+
+      <section id="demo" class="section">
+        <h2 class="section-title">Как это работает вживую</h2>
+        <p class="section-sub">Ключевые сценарии: создание комнаты, внешний оверлей и настройка тем/плагинов.</p>
+        <div class="demo-tabs" role="tablist" aria-label="Скринкасты LocalMulti">
+          <button class="tab-btn active" type="button" data-demo-tab="coop">Кооп и лобби</button>
+          <button class="tab-btn" type="button" data-demo-tab="overlay">Внешний оверлей</button>
+          <button class="tab-btn" type="button" data-demo-tab="plugins">Темы и плагины</button>
+        </div>
+        <div class="demo-stage">
+          <div class="demo-panel active" data-demo-panel="coop">
+            <img src="media/demo-coop-flow.gif" alt="Создание комнаты, копирование ссылки и проверка готовности" />
+            <div class="demo-caption">Выбор игры → создание комнаты → ссылка приглашения → Ready Check участников перед синхронным стартом.</div>
+          </div>
+          <div class="demo-panel" data-demo-panel="overlay">
+            <img src="media/demo-overlay.gif" alt="Плавающие окна внешнего оверлея поверх игры" />
+            <div class="demo-caption">Лобби, чат комнаты, достижения, заметки с закреплением и список модов прямо поверх игры (<code>Shift+Tab</code> / <code>Alt+L</code>).</div>
+          </div>
+          <div class="demo-panel" data-demo-panel="plugins">
+            <img src="media/demo-themes-plugins.gif" alt="Студия тем и менеджер плагинов" />
+            <div class="demo-caption">Мгновенная смена палитр оформления и управление установленными плагинами с явным контролем прав.</div>
+          </div>
+        </div>
+      </section>
+
+      <section id="features" class="section">
+        <h2 class="section-title">Основные возможности</h2>
+        <p class="section-sub">Сделано для комфортного коопа без риска повредить установленные игры.</p>
+        <div class="features-grid">
+          <article class="feature-card">
+            <h3>Бережно к играм</h3>
+            <p>Ни один файл внутри папки игры не перезаписывается. Моды, конфиги и сохранения изолированы в профиле пользователя.</p>
+          </article>
+          <article class="feature-card">
+            <h3>P2P без аренды серверов</h3>
+            <p>Встроенный P2P-туннель соединяет друзей напрямую, а при необходимости работает через LAN, Radmin VPN или Porthole.</p>
+          </article>
+          <article class="feature-card">
+            <h3>Внешний оверлей</h3>
+            <p>Независимые окна лобби, чата, достижений и заметок поверх игры. Открываются и настраиваются без вмешательства в рендер.</p>
+          </article>
+          <article class="feature-card">
+            <h3>Слоты сохранений и моды</h3>
+            <p>Отдельные миры для разных компаний, автобэкап при выходе, «Эстафета мира» и проверка совпадения модов перед запуском.</p>
+          </article>
+          <article class="feature-card">
+            <h3>Студия тем</h3>
+            <p>Встроенные пресеты <code>Electric Cobalt</code>, <code>Cyber Cyan</code>, <code>Signal Amber</code> и свой редактор палитр с обменом кодом темы.</p>
+          </article>
+          <article class="feature-card">
+            <h3>Система плагинов</h3>
+            <p>Добавляйте темы, переводы, рецепты запуска, безопасные виджеты и расширения на любом языке без пересборки лаунчера.</p>
+          </article>
+        </div>
+      </section>
+
+      <section class="section">
+        <div class="dev-banner">
+          <div>
+            <h2>Пишете плагины или интеграции?</h2>
+            <p>
+              Откройте подробное руководство для разработчиков: быстрый старт за 5 минут, готовые шаблоны
+              <code>plugin.json</code>, <code>recipe.json</code>, <code>theme.json</code>, примеры воркеров на
+              PowerShell и Python, спецификация виджетов <code>UiNode</code> и децентрализованных каталогов.
+            </p>
+          </div>
+          <div class="cta-row">
+            <a class="btn btn-primary" href="plugins/">Открыть доку по плагинам</a>
+            <a class="btn btn-secondary" href="https://github.com/Darirok2/LocalMulti/blob/main/docs/COMPATIBILITY.md" rel="noopener noreferrer">Совместимость</a>
+          </div>
+        </div>
+      </section>
+    </div>
   </main>
+
+  <footer class="footer">
+    <div class="footer-inner">
+      <span>LocalMulti · Zero-Telemetry · MIT License</span>
+      <div class="footer-links">
+        <a href="plugins/">Плагины (Dev)</a>
+        <a href="join/">Страница приглашений</a>
+        <a href="https://github.com/Darirok2/LocalMulti/releases/latest" rel="noopener noreferrer">Релизы</a>
+        <a href="https://github.com/Darirok2/LocalMulti" rel="noopener noreferrer">GitHub</a>
+      </div>
+    </div>
+  </footer>
+
+  <script src="site.js" defer></script>
 </body>
 </html>

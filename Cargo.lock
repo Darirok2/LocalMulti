@@ -526,9 +526,9 @@ dependencies = [
 
 [[package]]
 name = "cookie"
-version = "0.18.2"
+version = "0.18.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1a373e3602691c3cdea496d2f0ee5935151e6168fe87739483c463db1b2f2f87"
+checksum = "6d1051564d50bd034562c2205b1757823903e6bdf5f9cc4b0bb1d3d757889010"
 dependencies = [
  "time",
  "version_check",
@@ -684,7 +684,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d045de693cb712d0b22c6a64be5b953f67b3ce00ab5ad3dd5d8b441886ab8e1a"
 dependencies = [
  "quote",
- "syn 3.0.10",
+ "syn 2.0.119",
 ]
 
 [[package]]
@@ -797,7 +797,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c54e03a951783e8b327515db3f2a2fd0e3bed362a96b066f341ce66ed49b4ead"
 dependencies = [
  "data-encoding",
- "syn 3.0.10",
+ "syn 1.0.109",
 ]
 
 [[package]]
@@ -1226,9 +1226,9 @@ checksum = "aa9a19cbb55df58761df49b23516a86d432839add4af60fc256da840f66ed35b"
 
 [[package]]
 name = "form_urlencoded"
-version = "1.2.2"
+version = "1.2.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cb4cb245038516f5f85277875cdaa4f7d2c9a0fa0468de06ed190163b1581fcf"
+checksum = "afa489199eaffb1211795df1c6236ce1ad0d41a6fa45250add73e3b02420f06e"
 dependencies = [
  "percent-encoding",
 ]
@@ -2543,11 +2543,12 @@ checksum = "47d9d19d1d6efa0109d2f65ff4c85cddd50bd572e5a00127ab10987290bcefae"
 
 [[package]]
 name = "localmulti-app"
-version = "0.6.0"
+version = "1.0.0"
 dependencies = [
  "base64 0.23.1",
  "flate2",
  "localmulti-photon",
+ "localmulti-plugins",
  "localmulti-protocol",
  "localmulti-tunnel",
  "serde",
@@ -2562,15 +2563,16 @@ dependencies = [
 
 [[package]]
 name = "localmulti-bridge"
-version = "0.6.0"
+version = "1.0.0"
 dependencies = [
  "windows-sys 0.52.0",
 ]
 
 [[package]]
 name = "localmulti-daemon"
-version = "0.6.0"
+version = "1.0.0"
 dependencies = [
+ "localmulti-lan-mesh",
  "localmulti-protocol",
  "localmulti-transport",
  "rand 0.8.8",
@@ -2580,12 +2582,61 @@ dependencies = [
 ]
 
 [[package]]
+name = "localmulti-lan-mesh"
+version = "1.0.0"
+dependencies = [
+ "base64 0.23.1",
+ "hex",
+ "rand 0.8.8",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "localmulti-netshim-eos"
+version = "1.0.0"
+dependencies = [
+ "base64 0.23.1",
+ "hex",
+ "localmulti-lan-mesh",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+]
+
+[[package]]
+name = "localmulti-netshim-sw"
+version = "1.0.0"
+dependencies = [
+ "base64 0.23.1",
+ "hex",
+ "localmulti-lan-mesh",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+]
+
+[[package]]
 name = "localmulti-photon"
-version = "0.6.0"
+version = "1.0.0"
+
+[[package]]
+name = "localmulti-plugins"
+version = "1.0.0"
+dependencies = [
+ "crc32fast",
+ "ed25519-dalek",
+ "flate2",
+ "hex",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "windows-sys 0.52.0",
+]
 
 [[package]]
 name = "localmulti-protocol"
-version = "0.6.0"
+version = "1.0.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -2593,7 +2644,7 @@ dependencies = [
 
 [[package]]
 name = "localmulti-setup"
-version = "0.6.0"
+version = "1.0.0"
 dependencies = [
  "flate2",
  "serde",
@@ -2606,7 +2657,7 @@ dependencies = [
 
 [[package]]
 name = "localmulti-transport"
-version = "0.6.0"
+version = "1.0.0"
 dependencies = [
  "localmulti-protocol",
  "serde_json",
@@ -2615,7 +2666,7 @@ dependencies = [
 
 [[package]]
 name = "localmulti-tunnel"
-version = "0.6.0"
+version = "1.0.0"
 dependencies = [
  "base64 0.23.1",
  "bytes",
@@ -4796,6 +4847,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "72b64191b275b66ffe2469e8af2c1cfe3bafa67b529ead792a6d0160888b4237"
 dependencies = [
  "proc-macro2",
+ "quote",
  "unicode-ident",
 ]
 
@@ -5618,9 +5670,9 @@ checksum = "8ecb6da28b8a351d773b68d5825ac39017e680750f980f3a1a85cd8dd28a47c1"
 
 [[package]]
 name = "url"
-version = "2.5.8"
+version = "2.5.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ff67a8a4397373c3ef660812acab3268222035010ab8680ec4215f38ba3d0eed"
+checksum = "f00cd2407bb42c0ef17be88d4cf020f5cceffd121665bac9b8b9493a369b3b1a"
 dependencies = [
  "form_urlencoded",
  "idna",

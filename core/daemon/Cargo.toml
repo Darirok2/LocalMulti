@@ -1,9 +1,11 @@
-[package]
+﻿[package]
 name = "localmulti-daemon"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 
 [dependencies]
+localmulti-lan-mesh = { path = "../lan-mesh" }
 localmulti-protocol = { path = "../protocol" }
 localmulti-transport = { path = "../transport" }
 rand = "0.8"

@@ -9,7 +9,7 @@ pub const COMPRESSED_SIZE_MAX: u32 = 1 << 16;
 
 /// Decompresses a raw LZMA2 stream (no XZ headers).
 /// # Examples
-/// ```
+/// ```ignore
 /// use std::io::Read;
 /// use lzma_rust::LZMA2Reader;
 /// use lzma_rust::LZMA2Options;

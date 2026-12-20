@@ -183,7 +183,7 @@ fn read_http_request(stream: &mut TcpStream) -> HttpReadOutcome {
             return HttpReadOutcome::BadRequest;
         };
         if n == 0 {
-            break;
+            return HttpReadOutcome::BadRequest;
         }
         body.extend_from_slice(&chunk[..n]);
     }
@@ -357,7 +357,10 @@ fn handle_http_client(mut stream: TcpStream, store_root: &Path, io_lock: &Mutex<
                     results.push(serde_json::json!({ "key": key, "writeLock": "1" }));
                 }
             }
-            let _ = save_store(&bucket_dir, &store);
+            if save_store(&bucket_dir, &store).is_err() {
+                write_json_response(&mut stream, 500, r#"{"detail":"save failed"}"#);
+                return;
+            }
         }
         let json = serde_json::json!({ "results": results });
         write_json_response(&mut stream, 200, &json.to_string());
@@ -389,7 +392,10 @@ fn handle_http_client(mut stream: TcpStream, store_root: &Path, io_lock: &Mutex<
                     if let Some(key) = parsed.get("key").and_then(|v| v.as_str()) {
                         let val = parsed.get("value").cloned().unwrap_or(Value::Null);
                         store.items.insert(key.to_string(), val);
-                        let _ = save_store(&bucket_dir, &store);
+                        if save_store(&bucket_dir, &store).is_err() {
+                            write_json_response(&mut stream, 500, r#"{"detail":"save failed"}"#);
+                            return;
+                        }
                         let json = serde_json::json!({ "writeLock": "1" });
                         write_json_response(&mut stream, 200, &json.to_string());
                         return;
@@ -400,7 +406,10 @@ fn handle_http_client(mut stream: TcpStream, store_root: &Path, io_lock: &Mutex<
             }
             "DELETE" => {
                 store.items.clear();
-                let _ = save_store(&bucket_dir, &store);
+                if save_store(&bucket_dir, &store).is_err() {
+                    write_json_response(&mut stream, 500, r#"{"detail":"save failed"}"#);
+                    return;
+                }
                 write_json_response(&mut stream, 200, "{}");
                 return;
             }
@@ -412,7 +421,10 @@ fn handle_http_client(mut stream: TcpStream, store_root: &Path, io_lock: &Mutex<
         if !key_part.is_empty() {
             if method == "DELETE" {
                 store.items.remove(key_part);
-                let _ = save_store(&bucket_dir, &store);
+                if save_store(&bucket_dir, &store).is_err() {
+                    write_json_response(&mut stream, 500, r#"{"detail":"save failed"}"#);
+                    return;
+                }
                 write_json_response(&mut stream, 200, "{}");
                 return;
             } else if method == "GET" {

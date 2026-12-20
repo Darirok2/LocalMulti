@@ -1,0 +1,33 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://localmulti.local/schemas/registry.schema.json",
+  "title": "LocalMulti Plugin Registry",
+  "type": "object",
+  "required": ["schema_version", "name", "packages"],
+  "properties": {
+    "schema_version": { "const": 1 },
+    "name": { "type": "string", "minLength": 1, "maxLength": 80 },
+    "public_key_hex": { "type": "string", "pattern": "^[0-9a-fA-F]{64}$" },
+    "packages": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["id", "name", "version", "sha256", "mirrors"],
+        "properties": {
+          "id": { "type": "string", "pattern": "^[a-z0-9._-]{3,64}$" },
+          "name": { "type": "string" },
+          "version": { "type": "string" },
+          "description": { "type": "string" },
+          "sha256": { "type": "string", "pattern": "^[0-9a-fA-F]{64}$" },
+          "signature_hex": { "type": "string", "pattern": "^[0-9a-fA-F]{128}$" },
+          "mirrors": {
+            "type": "array",
+            "minItems": 1,
+            "items": { "type": "string", "pattern": "^https://" }
+          },
+          "permissions": { "type": "array", "items": { "type": "string" } }
+        }
+      }
+    }
+  }
+}

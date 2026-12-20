@@ -32,10 +32,9 @@ fn make_init_event_name() -> String {
 /// (case-insensitive, normalized slashes). Avoids false positives for generic names like `Game.exe`.
 pub fn find_running_process_by_exe(exe_path: &Path) -> Option<u32> {
     let expected_name = exe_path.file_name()?.to_str()?;
-    let expected_norm = exe_path
-        .to_string_lossy()
-        .replace('/', "\\")
-        .to_ascii_lowercase();
+    let raw_expected = exe_path.to_string_lossy();
+    let stripped_expected = raw_expected.strip_prefix(r"\\?\").unwrap_or(&raw_expected);
+    let expected_norm = stripped_expected.replace('/', "\\").to_ascii_lowercase();
 
     // SAFETY: Standard Win32 Toolhelp process enumeration; handles are always closed.
     unsafe {
@@ -115,6 +114,57 @@ pub fn wait_for_pid_exit(pid: u32, max_wait_ms: u32) -> Option<u32> {
         };
         let _ = CloseHandle(handle);
         code
+    }
+}
+
+/// Monitors a running process handle for both early-exit Crash Guard and eventual full exit.
+/// Holds a single Win32 handle across the lifetime to avoid PID-reuse races.
+pub fn wait_for_pid_lifecycle<F: FnOnce(u32, u64)>(
+    pid: u32,
+    early_window_ms: u32,
+    on_early_exit: F,
+) -> Option<(u32, u64)> {
+    if pid == 0 {
+        return None;
+    }
+    let started = std::time::Instant::now();
+    // SAFETY: Standard Win32 process synchronization on a single owned handle.
+    unsafe {
+        let handle = OpenProcess(
+            PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION,
+            FALSE,
+            pid,
+        );
+        if handle == 0 || handle == INVALID_HANDLE_VALUE {
+            return None;
+        }
+        let early_res = WaitForSingleObject(handle, early_window_ms);
+        let result = if early_res == WAIT_OBJECT_0 {
+            let mut exit_code: u32 = 0;
+            let code = if GetExitCodeProcess(handle, &mut exit_code) != 0 {
+                exit_code
+            } else {
+                1
+            };
+            let elapsed = started.elapsed().as_secs();
+            on_early_exit(code, elapsed);
+            Some((code, elapsed))
+        } else {
+            let full_res = WaitForSingleObject(handle, 0xFFFF_FFFF);
+            if full_res == WAIT_OBJECT_0 {
+                let mut exit_code: u32 = 0;
+                let code = if GetExitCodeProcess(handle, &mut exit_code) != 0 {
+                    exit_code
+                } else {
+                    1
+                };
+                Some((code, started.elapsed().as_secs()))
+            } else {
+                None
+            }
+        };
+        let _ = CloseHandle(handle);
+        result
     }
 }
 

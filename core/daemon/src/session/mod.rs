@@ -6,14 +6,15 @@ use crate::inspector::{
 };
 use crate::mod_sync::{
     build_host_allowlist, download_single_file, game_mod_library_dir, import_mod_file,
-    sync_missing_mods, ModSyncServer, SHARED_SAVE_SYNC_KEY,
+    sync_missing_mods, workshop_sync_key, ModSyncServer, SHARED_SAVE_SYNC_KEY,
 };
 use crate::storage::{ConfigStorage, PersistedConfig};
 use localmulti_protocol::net::LanPacket;
 use localmulti_protocol::{
     compute_mod_diff, sanitize_text, validate_max_players, validate_player_name, validate_port,
-    validate_room_name, DaemonStateSnapshot, GameInspection, GameProfile, ModManifest, PeerInfo,
-    RoomSummary, SessionStateSnapshot, SharedBridgeOffer, SharedSaveOffer, PROTOCOL_VERSION,
+    validate_room_name, ChatMessage, DaemonStateSnapshot, GameInspection, GameProfile, ModManifest,
+    PeerInfo, PreflightInfo, RoomSummary, SessionStateSnapshot, SharedBridgeOffer, SharedSaveOffer,
+    SharedWorkshopOffer, MAX_CHAT_TEXT_LEN, MAX_WORKSHOP_OFFERS, PROTOCOL_VERSION,
 };
 use localmulti_transport::lan::LanTransport;
 use localmulti_transport::{Transport, TransportError};
@@ -24,8 +25,8 @@ use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::path::Path;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use types::{
-    bridge_sync_meta, current_epoch_ms, fs_safe_game_id, parse_ipv4_list, ActiveSession,
-    DiscoveredRoomEntry, RemotePeer, SharedBridgeSlots,
+    bridge_sync_meta, current_epoch_ms, format_utc_hhmm, fs_safe_game_id, parse_ipv4_list,
+    push_chat_bounded, ActiveSession, DiscoveredRoomEntry, RemotePeer, SharedBridgeSlots,
 };
 
 const BEACON_INTERVAL: Duration = Duration::from_millis(1500);
@@ -37,8 +38,59 @@ const JOIN_RETRY_INTERVAL: Duration = Duration::from_millis(1000);
 const RECONNECT_INTERVAL: Duration = Duration::from_secs(3);
 const MAX_RECONNECT_ATTEMPTS: u8 = 10;
 const MAX_SHARED_SAVE_BYTES: u64 = 100 * 1024 * 1024;
+const MAX_SHARED_WORKSHOP_BYTES: u64 = 512 * 1024 * 1024;
 const MAX_PACKETS_PER_TICK: usize = 64;
 const MAX_DISCOVERED_ROOMS: usize = 64;
+pub struct PreparedSingleDownload {
+    pub sync_ip: String,
+    pub sync_port: u16,
+    pub sync_token: String,
+    pub sync_key: String,
+    pub expected_sha256: String,
+    pub dest_dir: std::path::PathBuf,
+    pub dest_name: String,
+}
+
+impl PreparedSingleDownload {
+    pub fn execute(self) -> Result<String, String> {
+        let out_path = download_single_file(
+            &self.sync_ip,
+            self.sync_port,
+            &self.sync_token,
+            &self.sync_key,
+            &self.expected_sha256,
+            &self.dest_dir,
+            &self.dest_name,
+        )?;
+        Ok(out_path.to_string_lossy().to_string())
+    }
+}
+
+pub struct PreparedModSync {
+    pub sync_ip: String,
+    pub sync_port: u16,
+    pub sync_token: String,
+    pub game_id: String,
+    pub game_dir: String,
+    pub host_manifest: ModManifest,
+    pub diff: localmulti_protocol::ModDiff,
+    pub dest_dir: std::path::PathBuf,
+}
+
+impl PreparedModSync {
+    pub fn execute(self) -> Result<(String, String, ModManifest, Vec<String>), String> {
+        let synced = sync_missing_mods(
+            &self.sync_ip,
+            self.sync_port,
+            &self.sync_token,
+            &self.host_manifest,
+            &self.diff,
+            &self.dest_dir,
+        )?;
+        Ok((self.game_id, self.game_dir, self.host_manifest, synced))
+    }
+}
+
 pub struct SessionManager {
     storage: ConfigStorage,
     transport: LanTransport,
@@ -54,6 +106,7 @@ pub struct SessionManager {
     active: ActiveSession,
     /// When joining through Porthole, TCP sync may listen on a remapped local port.
     mod_sync_endpoint_override: Option<(Ipv4Addr, u16)>,
+    local_preflight: PreflightInfo,
     dirty: bool,
 }
 
@@ -123,6 +176,7 @@ impl SessionManager {
                 error_message: None,
             },
             mod_sync_endpoint_override: None,
+            local_preflight: PreflightInfo::default(),
             dirty: false,
         };
 
@@ -165,7 +219,11 @@ impl SessionManager {
                 mod_sync_server,
                 shared_save,
                 shared_bridges,
+                shared_workshop,
                 game_lobby_id,
+                chat_messages,
+                host_preflight,
+                sync_start_nonce,
                 remote_peers,
                 ..
             } => {
@@ -177,6 +235,7 @@ impl SessionManager {
                     is_host: true,
                     mod_diff: None,
                     ping_ms: Some(0),
+                    preflight: Some(host_preflight.clone()),
                 });
                 for rp in remote_peers {
                     peers.push(rp.info.clone());
@@ -203,7 +262,10 @@ impl SessionManager {
                     shared_steam_bridge: shared_bridges.steam.clone(),
                     shared_eos_bridge: shared_bridges.eos.clone(),
                     shared_bepinex_loader: shared_bridges.bepinex.clone(),
+                    shared_workshop: shared_workshop.clone(),
                     game_lobby_id: game_lobby_id.clone(),
+                    chat_messages: chat_messages.clone(),
+                    sync_start_nonce: *sync_start_nonce,
                 }
             }
             ActiveSession::Joining {
@@ -229,7 +291,10 @@ impl SessionManager {
                 shared_steam_bridge: None,
                 shared_eos_bridge: None,
                 shared_bepinex_loader: None,
+                shared_workshop: Vec::new(),
                 game_lobby_id: None,
+                chat_messages: Vec::new(),
+                sync_start_nonce: 0,
             },
             ActiveSession::Reconnecting {
                 room_id,
@@ -240,7 +305,10 @@ impl SessionManager {
                 max_players,
                 shared_save,
                 shared_bridges,
+                shared_workshop,
                 game_lobby_id,
+                chat_messages,
+                sync_start_nonce,
                 attempts,
                 ..
             } => SessionStateSnapshot {
@@ -263,7 +331,10 @@ impl SessionManager {
                 shared_steam_bridge: shared_bridges.steam.clone(),
                 shared_eos_bridge: shared_bridges.eos.clone(),
                 shared_bepinex_loader: shared_bridges.bepinex.clone(),
+                shared_workshop: shared_workshop.clone(),
                 game_lobby_id: game_lobby_id.clone(),
+                chat_messages: chat_messages.clone(),
+                sync_start_nonce: *sync_start_nonce,
             },
             ActiveSession::Joined {
                 room_id,
@@ -278,7 +349,10 @@ impl SessionManager {
                 host_manifest,
                 shared_save,
                 shared_bridges,
+                shared_workshop,
                 game_lobby_id,
+                chat_messages,
+                sync_start_nonce,
                 ..
             } => SessionStateSnapshot {
                 status: "joined".to_string(),
@@ -298,7 +372,10 @@ impl SessionManager {
                 shared_steam_bridge: shared_bridges.steam.clone(),
                 shared_eos_bridge: shared_bridges.eos.clone(),
                 shared_bepinex_loader: shared_bridges.bepinex.clone(),
+                shared_workshop: shared_workshop.clone(),
                 game_lobby_id: game_lobby_id.clone(),
+                chat_messages: chat_messages.clone(),
+                sync_start_nonce: *sync_start_nonce,
             },
         };
 
@@ -466,13 +543,19 @@ impl SessionManager {
         }
     }
 
-    pub fn sync_mods_from_host(&mut self) -> Result<Vec<String>, String> {
-        let (host_ip, game_id, mod_diff, sync_port, host_manifest) = match &self.active {
+    pub fn local_peer_id(&self) -> &str {
+        &self.peer_id
+    }
+
+    pub fn prepare_sync_mods_from_host(&self) -> Result<PreparedModSync, String> {
+        let (host_ip, game_id, mod_diff, sync_port, sync_token, host_manifest) = match &self.active
+        {
             ActiveSession::Joined {
                 host_addr,
                 game_id,
                 mod_diff,
                 mod_sync_port,
+                mod_sync_token,
                 host_manifest,
                 ..
             } => (
@@ -480,6 +563,7 @@ impl SessionManager {
                 game_id.clone(),
                 mod_diff.clone(),
                 *mod_sync_port,
+                mod_sync_token.clone().unwrap_or_default(),
                 host_manifest.clone(),
             ),
             _ => return Err("Синхронизация доступна только при подключении к комнате".to_string()),
@@ -491,14 +575,6 @@ impl SessionManager {
             host_manifest.ok_or_else(|| "Манифест модов хоста отсутствует".to_string())?;
         let diff = mod_diff.ok_or_else(|| "Нет отличий модов для синхронизации".to_string())?;
 
-        if diff.missing_on_client.is_empty() && diff.version_mismatch.is_empty() {
-            return Ok(Vec::new());
-        }
-
-        let dest_dir = game_mod_library_dir(self.storage.data_dir(), &game_id)?;
-        let (sync_ip, sync_port) = self.resolve_mod_sync_target(&host_ip, sync_port);
-        let synced = sync_missing_mods(&sync_ip, sync_port, &host_manifest, &diff, &dest_dir)?;
-
         let game_dir = self
             .games
             .iter()
@@ -506,12 +582,49 @@ impl SessionManager {
             .map(|g| g.inspection.game_dir.clone())
             .ok_or_else(|| "Локальный профиль игры не найден".to_string())?;
 
-        let updated = self.add_game(&game_dir)?;
-        let new_diff = compute_mod_diff(&host_manifest, &updated.inspection.mod_manifest);
-        if let ActiveSession::Joined { mod_diff, .. } = &mut self.active {
-            *mod_diff = Some(new_diff);
+        let dest_dir = game_mod_library_dir(self.storage.data_dir(), &game_id)?;
+        let (sync_ip, sync_port) = self.resolve_mod_sync_target(&host_ip, sync_port);
+        Ok(PreparedModSync {
+            sync_ip,
+            sync_port,
+            sync_token,
+            game_id,
+            game_dir,
+            host_manifest,
+            diff,
+            dest_dir,
+        })
+    }
+
+    pub fn finish_sync_mods_from_host(
+        &mut self,
+        game_id: &str,
+        game_dir: &str,
+        host_manifest: &ModManifest,
+    ) -> Result<(), String> {
+        let updated = self.add_game(game_dir)?;
+        let new_diff = compute_mod_diff(host_manifest, &updated.inspection.mod_manifest);
+        if let ActiveSession::Joined {
+            game_id: active_gid,
+            mod_diff,
+            ..
+        } = &mut self.active
+        {
+            if active_gid == game_id {
+                *mod_diff = Some(new_diff);
+            }
         }
         self.dirty = true;
+        Ok(())
+    }
+
+    pub fn sync_mods_from_host(&mut self) -> Result<Vec<String>, String> {
+        let prep = self.prepare_sync_mods_from_host()?;
+        if prep.diff.missing_on_client.is_empty() && prep.diff.version_mismatch.is_empty() {
+            return Ok(Vec::new());
+        }
+        let (game_id, game_dir, host_manifest, synced) = prep.execute()?;
+        self.finish_sync_mods_from_host(&game_id, &game_dir, &host_manifest)?;
         Ok(synced)
     }
 
@@ -634,7 +747,12 @@ impl SessionManager {
             mod_sync_server,
             shared_save: None,
             shared_bridges: SharedBridgeSlots::default(),
+            shared_workshop: Vec::new(),
             game_lobby_id: None,
+            chat_messages: Vec::new(),
+            next_chat_id: 1,
+            host_preflight: self.local_preflight.clone(),
+            sync_start_nonce: 0,
             remote_peers: Vec::new(),
             last_beacon_at: None,
         };
@@ -682,6 +800,138 @@ impl SessionManager {
         Ok(())
     }
 
+    pub fn send_chat_message(&mut self, raw_text: &str, raw_kind: &str) -> Result<(), String> {
+        let text = sanitize_text(raw_text, MAX_CHAT_TEXT_LEN);
+        if text.is_empty() {
+            return Err("Сообщение чата не может быть пустым".to_string());
+        }
+        let kind = match raw_kind.trim().to_ascii_lowercase().as_str() {
+            "config" => "config".to_string(),
+            "system" => "system".to_string(),
+            "invite" => "invite".to_string(),
+            _ => "chat".to_string(),
+        };
+        let player_name = self.player_name.clone();
+        let peer_id = self.peer_id.clone();
+
+        match &mut self.active {
+            ActiveSession::Hosting {
+                room_id,
+                chat_messages,
+                next_chat_id,
+                remote_peers,
+                ..
+            } => {
+                let msg = ChatMessage {
+                    id: *next_chat_id,
+                    sender_name: player_name,
+                    sender_peer_id: peer_id,
+                    text,
+                    timestamp_display: format_utc_hhmm(),
+                    kind,
+                };
+                *next_chat_id = next_chat_id.saturating_add(1);
+                push_chat_bounded(chat_messages, msg.clone());
+                let pkt = LanPacket::ChatBroadcast {
+                    room_id: room_id.clone(),
+                    message: msg,
+                };
+                for peer in remote_peers.iter() {
+                    let _ = self.transport.send_packet(peer.sock_addr, &pkt);
+                }
+                self.dirty = true;
+                Ok(())
+            }
+            ActiveSession::Joined {
+                room_id, host_addr, ..
+            } => {
+                let pkt = LanPacket::ChatSend {
+                    room_id: room_id.clone(),
+                    peer_id,
+                    text,
+                    kind,
+                };
+                self.transport
+                    .send_packet(*host_addr, &pkt)
+                    .map_err(|e| format!("Не удалось отправить сообщение в комнату: {e}"))
+            }
+            _ => Err("Чат доступен только в активной комнате".to_string()),
+        }
+    }
+
+    pub fn set_peer_preflight(&mut self, mut preflight: PreflightInfo) -> Result<(), String> {
+        preflight.exe_fingerprint = preflight
+            .exe_fingerprint
+            .chars()
+            .filter(|c| c.is_ascii_hexdigit())
+            .take(16)
+            .map(|c| c.to_ascii_lowercase())
+            .collect();
+        self.local_preflight = preflight.clone();
+
+        let peer_id = self.peer_id.clone();
+        let mut broadcast_room_id: Option<String> = None;
+        match &mut self.active {
+            ActiveSession::Hosting {
+                room_id,
+                host_preflight,
+                ..
+            } => {
+                *host_preflight = preflight;
+                broadcast_room_id = Some(room_id.clone());
+                self.dirty = true;
+            }
+            ActiveSession::Joined {
+                room_id,
+                host_addr,
+                peers,
+                ..
+            } => {
+                if let Some(local_p) = peers.iter_mut().find(|p| p.peer_id == peer_id) {
+                    local_p.preflight = Some(preflight.clone());
+                }
+                let pkt = LanPacket::PeerPreflightUpdate {
+                    room_id: room_id.clone(),
+                    peer_id,
+                    preflight,
+                };
+                self.transport
+                    .send_packet(*host_addr, &pkt)
+                    .map_err(|e| format!("Не удалось отправить статус готовности хосту: {e}"))?;
+                self.dirty = true;
+            }
+            _ => {}
+        }
+        if let Some(rid) = broadcast_room_id {
+            self.broadcast_peer_list(&rid);
+        }
+        Ok(())
+    }
+
+    pub fn trigger_sync_start(&mut self) -> Result<u64, String> {
+        match &mut self.active {
+            ActiveSession::Hosting {
+                room_id,
+                sync_start_nonce,
+                remote_peers,
+                ..
+            } => {
+                *sync_start_nonce = sync_start_nonce.saturating_add(1).max(1);
+                let nonce = *sync_start_nonce;
+                let pkt = LanPacket::SyncStartSignal {
+                    room_id: room_id.clone(),
+                    nonce,
+                };
+                for peer in remote_peers.iter() {
+                    let _ = self.transport.send_packet(peer.sock_addr, &pkt);
+                }
+                self.dirty = true;
+                Ok(nonce)
+            }
+            _ => Err("Синхронный старт доступен только хосту комнаты".to_string()),
+        }
+    }
+
     pub fn close_room(&mut self) {
         self.leave_or_close_internal();
         self.dirty = true;
@@ -725,7 +975,13 @@ impl SessionManager {
             .cloned()
             .ok_or_else(|| "Выберите игру для подключения к комнате".to_string())?;
 
+        let preserved_override = if parsed_ip.is_loopback() {
+            self.mod_sync_endpoint_override
+        } else {
+            None
+        };
         self.leave_or_close_internal();
+        self.mod_sync_endpoint_override = preserved_override;
 
         if parsed_ip.is_loopback()
             && self.transport.effective_bind_ip() != Ipv4Addr::UNSPECIFIED
@@ -762,23 +1018,35 @@ impl SessionManager {
         bundle_path: &str,
         fallback_name: &str,
         err_label: &str,
+        max_bytes: u64,
     ) -> Result<(std::path::PathBuf, String, String, u64), String> {
+        use std::io::Read;
         let path = Path::new(bundle_path);
         let meta =
             std::fs::symlink_metadata(path).map_err(|e| format!("{err_label} недоступен: {e}"))?;
         if meta.file_type().is_symlink() || !meta.is_file() {
             return Err(format!("Недопустимый файл передачи ({err_label})"));
         }
-        if meta.len() == 0 || meta.len() > MAX_SHARED_SAVE_BYTES {
+        if meta.len() == 0 || meta.len() > max_bytes {
             return Err(format!(
-                "Размер файла передачи ({err_label}) превышает лимит 100 MiB"
+                "Размер файла передачи ({err_label}) превышает лимит {} MiB",
+                max_bytes / (1024 * 1024)
             ));
         }
 
-        let bytes =
-            std::fs::read(path).map_err(|e| format!("Не удалось прочитать {err_label}: {e}"))?;
+        let mut file = std::fs::File::open(path)
+            .map_err(|e| format!("Не удалось прочитать {err_label}: {e}"))?;
         let mut hasher = Sha256::new();
-        hasher.update(&bytes);
+        let mut buf = [0u8; 64 * 1024];
+        loop {
+            let n = file
+                .read(&mut buf)
+                .map_err(|e| format!("Не удалось прочитать {err_label}: {e}"))?;
+            if n == 0 {
+                break;
+            }
+            hasher.update(&buf[..n]);
+        }
         let sha = hex_encode(&hasher.finalize());
         let file_name = path
             .file_name()
@@ -798,8 +1066,12 @@ impl SessionManager {
         bundle_path: &str,
         created_at_display: &str,
     ) -> Result<(), String> {
-        let (path, file_name, sha, size_bytes) =
-            Self::read_validated_bundle(bundle_path, "world.lmsave", "сохранения")?;
+        let (path, file_name, sha, size_bytes) = Self::read_validated_bundle(
+            bundle_path,
+            "world.lmsave",
+            "сохранения",
+            MAX_SHARED_SAVE_BYTES,
+        )?;
 
         let offer = SharedSaveOffer {
             file_name,
@@ -841,11 +1113,12 @@ impl SessionManager {
         Ok(())
     }
 
-    pub fn download_shared_save(&mut self) -> Result<String, String> {
-        let (host_ip, sync_port, game_id, offer) = match &self.active {
+    pub fn prepare_download_shared_save(&self) -> Result<PreparedSingleDownload, String> {
+        let (host_ip, sync_port, sync_token, game_id, offer) = match &self.active {
             ActiveSession::Joined {
                 host_addr,
                 mod_sync_port,
+                mod_sync_token,
                 game_id,
                 shared_save,
                 ..
@@ -855,7 +1128,13 @@ impl SessionManager {
                 let offer = shared_save
                     .clone()
                     .ok_or_else(|| "Хост ещё не отправил сохранение мира".to_string())?;
-                (host_addr.ip().to_string(), port, game_id.clone(), offer)
+                (
+                    host_addr.ip().to_string(),
+                    port,
+                    mod_sync_token.clone().unwrap_or_default(),
+                    game_id.clone(),
+                    offer,
+                )
             }
             _ => {
                 return Err(
@@ -867,15 +1146,19 @@ impl SessionManager {
         let dest_dir = self.storage.data_dir().join("saves").join("_incoming");
         let dest_name = format!("{game_id}.lmsave");
         let (sync_ip, sync_port) = self.resolve_mod_sync_target(&host_ip, sync_port);
-        let out_path = download_single_file(
-            &sync_ip,
+        Ok(PreparedSingleDownload {
+            sync_ip,
             sync_port,
-            SHARED_SAVE_SYNC_KEY,
-            &offer.sha256,
-            &dest_dir,
-            &dest_name,
-        )?;
-        Ok(out_path.to_string_lossy().to_string())
+            sync_token,
+            sync_key: SHARED_SAVE_SYNC_KEY.to_string(),
+            expected_sha256: offer.sha256,
+            dest_dir,
+            dest_name,
+        })
+    }
+
+    pub fn download_shared_save(&mut self) -> Result<String, String> {
+        self.prepare_download_shared_save()?.execute()
     }
 
     pub fn publish_shared_bridge(
@@ -886,7 +1169,7 @@ impl SessionManager {
     ) -> Result<(), String> {
         let (norm_kind, sync_key, default_name, label, _) = bridge_sync_meta(kind)?;
         let (path, file_name, sha, size_bytes) =
-            Self::read_validated_bundle(bundle_path, default_name, label)?;
+            Self::read_validated_bundle(bundle_path, default_name, label, MAX_SHARED_SAVE_BYTES)?;
 
         let offer = SharedBridgeOffer {
             kind: norm_kind.to_string(),
@@ -933,12 +1216,16 @@ impl SessionManager {
         Ok(())
     }
 
-    pub fn download_shared_bridge(&mut self, kind: &str) -> Result<String, String> {
+    pub fn prepare_download_shared_bridge(
+        &self,
+        kind: &str,
+    ) -> Result<PreparedSingleDownload, String> {
         let (norm_kind, sync_key, _, label, incoming_name) = bridge_sync_meta(kind)?;
-        let (host_ip, sync_port, offer) = match &self.active {
+        let (host_ip, sync_port, sync_token, offer) = match &self.active {
             ActiveSession::Joined {
                 host_addr,
                 mod_sync_port,
+                mod_sync_token,
                 shared_bridges,
                 ..
             } => {
@@ -948,7 +1235,12 @@ impl SessionManager {
                     .slot(norm_kind)
                     .and_then(|s| s.clone())
                     .ok_or_else(|| format!("Хост не поделился {label} по P2P"))?;
-                (host_addr.ip().to_string(), port, offer)
+                (
+                    host_addr.ip().to_string(),
+                    port,
+                    mod_sync_token.clone().unwrap_or_default(),
+                    offer,
+                )
             }
             _ => {
                 return Err(
@@ -959,15 +1251,166 @@ impl SessionManager {
 
         let dest_dir = self.storage.data_dir().join("tmp");
         let (sync_ip, sync_port) = self.resolve_mod_sync_target(&host_ip, sync_port);
-        let out_path = download_single_file(
-            &sync_ip,
+        Ok(PreparedSingleDownload {
+            sync_ip,
             sync_port,
-            sync_key,
-            &offer.sha256,
-            &dest_dir,
-            incoming_name,
+            sync_token,
+            sync_key: sync_key.to_string(),
+            expected_sha256: offer.sha256,
+            dest_dir,
+            dest_name: incoming_name.to_string(),
+        })
+    }
+
+    pub fn download_shared_bridge(&mut self, kind: &str) -> Result<String, String> {
+        self.prepare_download_shared_bridge(kind)?.execute()
+    }
+
+    pub fn hash_validated_workshop_bundle(
+        bundle_path: &str,
+    ) -> Result<(std::path::PathBuf, String, u64), String> {
+        let (path, _, sha, size_bytes) = Self::read_validated_bundle(
+            bundle_path,
+            "pack.lmpack",
+            "пака Workshop",
+            MAX_SHARED_WORKSHOP_BYTES,
         )?;
-        Ok(out_path.to_string_lossy().to_string())
+        Ok((path, sha, size_bytes))
+    }
+
+    pub fn commit_shared_workshop_pack(
+        &mut self,
+        app_id: &str,
+        workshop_id: &str,
+        title: &str,
+        path: std::path::PathBuf,
+        sha: String,
+        size_bytes: u64,
+    ) -> Result<(), String> {
+        let app_clean = app_id.trim();
+        let ws_clean = workshop_id.trim();
+        if app_clean.is_empty()
+            || app_clean.len() > 16
+            || !app_clean.bytes().all(|b| b.is_ascii_digit())
+        {
+            return Err("Некорректный Steam AppID для пака Workshop".to_string());
+        }
+        let sync_key = workshop_sync_key(ws_clean)?;
+        let offer = SharedWorkshopOffer {
+            app_id: app_clean.to_string(),
+            workshop_id: ws_clean.to_string(),
+            title: sanitize_text(title, 96),
+            sha256: sha,
+            size_bytes,
+        };
+
+        let (active_room_id, all_offers, peers_to_notify) = match &mut self.active {
+            ActiveSession::Hosting {
+                room_id,
+                mod_sync_server,
+                shared_workshop,
+                remote_peers,
+                ..
+            } => {
+                let srv = mod_sync_server.as_ref().ok_or_else(|| {
+                    "TCP-канал передачи файлов для этой комнаты не запущен".to_string()
+                })?;
+                srv.register_file(sync_key, path);
+                if let Some(existing) = shared_workshop
+                    .iter_mut()
+                    .find(|o| o.workshop_id == offer.workshop_id)
+                {
+                    *existing = offer;
+                } else {
+                    if shared_workshop.len() >= MAX_WORKSHOP_OFFERS {
+                        return Err(format!(
+                            "Превышен лимит паков Workshop ({MAX_WORKSHOP_OFFERS})"
+                        ));
+                    }
+                    shared_workshop.push(offer);
+                }
+                let peers: Vec<SocketAddr> = remote_peers.iter().map(|rp| rp.sock_addr).collect();
+                (room_id.clone(), shared_workshop.clone(), peers)
+            }
+            _ => {
+                return Err("Раздача паков Workshop доступна только хосту комнаты".to_string());
+            }
+        };
+
+        let sync_pkt = LanPacket::WorkshopOfferSync {
+            room_id: active_room_id,
+            offers: all_offers,
+        };
+        for addr in peers_to_notify {
+            let _ = self.transport.send_packet(addr, &sync_pkt);
+        }
+        self.dirty = true;
+        Ok(())
+    }
+
+    pub fn publish_shared_workshop_pack(
+        &mut self,
+        app_id: &str,
+        workshop_id: &str,
+        title: &str,
+        bundle_path: &str,
+    ) -> Result<(), String> {
+        let (path, sha, size_bytes) = Self::hash_validated_workshop_bundle(bundle_path)?;
+        self.commit_shared_workshop_pack(app_id, workshop_id, title, path, sha, size_bytes)
+    }
+
+    pub fn prepare_download_shared_workshop_pack(
+        &self,
+        workshop_id: &str,
+    ) -> Result<PreparedSingleDownload, String> {
+        let ws_clean = workshop_id.trim();
+        let sync_key = workshop_sync_key(ws_clean)?;
+        let (host_ip, sync_port, sync_token, offer) = match &self.active {
+            ActiveSession::Joined {
+                host_addr,
+                mod_sync_port,
+                mod_sync_token,
+                shared_workshop,
+                ..
+            } => {
+                let port = mod_sync_port
+                    .ok_or_else(|| "Хост не открыл TCP-канал передачи файлов".to_string())?;
+                let offer = shared_workshop
+                    .iter()
+                    .find(|o| o.workshop_id == ws_clean)
+                    .cloned()
+                    .ok_or_else(|| format!("Хост не раздаёт пак Workshop #{ws_clean}"))?;
+                (
+                    host_addr.ip().to_string(),
+                    port,
+                    mod_sync_token.clone().unwrap_or_default(),
+                    offer,
+                )
+            }
+            _ => {
+                return Err(
+                    "Скачивание пака Workshop доступно только участнику комнаты".to_string()
+                );
+            }
+        };
+
+        let dest_dir = self.storage.data_dir().join("tmp");
+        let dest_name = format!("workshop_in_{ws_clean}.lmpack");
+        let (sync_ip, sync_port) = self.resolve_mod_sync_target(&host_ip, sync_port);
+        Ok(PreparedSingleDownload {
+            sync_ip,
+            sync_port,
+            sync_token,
+            sync_key,
+            expected_sha256: offer.sha256,
+            dest_dir,
+            dest_name,
+        })
+    }
+
+    pub fn download_shared_workshop_pack(&mut self, workshop_id: &str) -> Result<String, String> {
+        self.prepare_download_shared_workshop_pack(workshop_id)?
+            .execute()
     }
 
     pub fn leave_room(&mut self) {
@@ -1090,7 +1533,10 @@ impl SessionManager {
                 max_players,
                 shared_save,
                 shared_bridges,
+                shared_workshop,
                 game_lobby_id,
+                chat_messages,
+                sync_start_nonce,
                 last_heartbeat_sent,
                 last_host_seen,
                 ..
@@ -1106,7 +1552,10 @@ impl SessionManager {
                         max_players: *max_players,
                         shared_save: shared_save.clone(),
                         shared_bridges: shared_bridges.clone(),
+                        shared_workshop: shared_workshop.clone(),
                         game_lobby_id: game_lobby_id.clone(),
+                        chat_messages: chat_messages.clone(),
+                        sync_start_nonce: *sync_start_nonce,
                         last_attempt_at: now,
                         attempts: 1,
                     };
@@ -1263,7 +1712,9 @@ impl SessionManager {
                     mod_sync_server,
                     shared_save,
                     shared_bridges,
+                    shared_workshop,
                     game_lobby_id,
+                    chat_messages,
                     remote_peers,
                     ..
                 } = &mut self.active
@@ -1329,6 +1780,7 @@ impl SessionManager {
                                 is_host: false,
                                 mod_diff: Some(mod_diff.clone()),
                                 ping_ms: None,
+                                preflight: None,
                             },
                             sock_addr: from,
                             last_seen: now,
@@ -1343,12 +1795,15 @@ impl SessionManager {
                         is_host: true,
                         mod_diff: None,
                         ping_ms: Some(0),
+                        preflight: Some(self.local_preflight.clone()),
                     });
                     for rp in remote_peers.iter() {
                         all_peers.push(rp.info.clone());
                     }
 
                     let mod_sync_port = mod_sync_server.as_ref().map(|s| s.port());
+                    let mod_sync_token =
+                        mod_sync_server.as_ref().map(|s| s.sync_token().to_string());
                     let accept = LanPacket::JoinAccept {
                         room_id: room_id.clone(),
                         room_name: room_name.clone(),
@@ -1358,12 +1813,15 @@ impl SessionManager {
                         mod_diff,
                         peers: all_peers,
                         mod_sync_port,
+                        mod_sync_token,
                         host_manifest: host_manifest.clone(),
                         shared_save: shared_save.clone(),
                         shared_steam_bridge: shared_bridges.steam.clone(),
                         shared_eos_bridge: shared_bridges.eos.clone(),
                         shared_bepinex_loader: shared_bridges.bepinex.clone(),
+                        shared_workshop: shared_workshop.clone(),
                         game_lobby_id: game_lobby_id.clone(),
+                        chat_messages: chat_messages.clone(),
                     };
                     let _ = self.transport.send_packet(from, &accept);
 
@@ -1383,12 +1841,15 @@ impl SessionManager {
                 mod_diff,
                 peers,
                 mod_sync_port,
+                mod_sync_token,
                 host_manifest,
                 shared_save,
                 shared_steam_bridge,
                 shared_eos_bridge,
                 shared_bepinex_loader,
+                shared_workshop,
                 game_lobby_id,
+                chat_messages,
             } => {
                 let (expected_host, local_game_id, was_reconnecting) = match &self.active {
                     ActiveSession::Joining {
@@ -1411,6 +1872,7 @@ impl SessionManager {
                         peers,
                         mod_diff: Some(mod_diff),
                         mod_sync_port,
+                        mod_sync_token,
                         host_manifest: Some(host_manifest),
                         shared_save,
                         shared_bridges: SharedBridgeSlots {
@@ -1418,7 +1880,10 @@ impl SessionManager {
                             eos: shared_eos_bridge,
                             bepinex: shared_bepinex_loader,
                         },
+                        shared_workshop,
                         game_lobby_id,
+                        chat_messages,
+                        sync_start_nonce: 0,
                         last_heartbeat_sent: now,
                         last_host_seen: now,
                     };
@@ -1500,6 +1965,24 @@ impl SessionManager {
                     }
                 }
             }
+            LanPacket::WorkshopOfferSync { room_id, offers } => {
+                if let ActiveSession::Joined {
+                    room_id: active_room,
+                    host_addr,
+                    shared_workshop,
+                    last_host_seen,
+                    ..
+                } = &mut self.active
+                {
+                    if *host_addr == from && *active_room == room_id {
+                        let count = offers.len();
+                        *shared_workshop = offers;
+                        *last_host_seen = now;
+                        logs.push(format!("Хост обновил список паков Workshop ({count})"));
+                        self.dirty = true;
+                    }
+                }
+            }
             LanPacket::LobbySync { room_id, lobby_id } => {
                 if let ActiveSession::Joined {
                     room_id: active_room,
@@ -1515,6 +1998,112 @@ impl SessionManager {
                         if let Some(id) = lobby_id {
                             logs.push(format!("Хост открыл игровое лобби ({id})"));
                         }
+                        self.dirty = true;
+                    }
+                }
+            }
+            LanPacket::ChatSend {
+                room_id,
+                peer_id,
+                text,
+                kind,
+            } => {
+                if let ActiveSession::Hosting {
+                    room_id: active_room,
+                    remote_peers,
+                    chat_messages,
+                    next_chat_id,
+                    ..
+                } = &mut self.active
+                {
+                    if *active_room == room_id {
+                        let sender_name = remote_peers
+                            .iter_mut()
+                            .find(|p| p.info.peer_id == peer_id && p.sock_addr.ip() == from.ip())
+                            .map(|p| {
+                                p.last_seen = now;
+                                p.info.player_name.clone()
+                            });
+                        if let Some(name) = sender_name {
+                            let msg = ChatMessage {
+                                id: *next_chat_id,
+                                sender_name: name,
+                                sender_peer_id: peer_id,
+                                text,
+                                timestamp_display: format_utc_hhmm(),
+                                kind,
+                            };
+                            *next_chat_id = next_chat_id.saturating_add(1);
+                            push_chat_bounded(chat_messages, msg.clone());
+                            let pkt = LanPacket::ChatBroadcast {
+                                room_id: active_room.clone(),
+                                message: msg,
+                            };
+                            for peer in remote_peers.iter() {
+                                let _ = self.transport.send_packet(peer.sock_addr, &pkt);
+                            }
+                            self.dirty = true;
+                        }
+                    }
+                }
+            }
+            LanPacket::ChatBroadcast { room_id, message } => {
+                if let ActiveSession::Joined {
+                    room_id: active_room,
+                    host_addr,
+                    chat_messages,
+                    last_host_seen,
+                    ..
+                } = &mut self.active
+                {
+                    if *host_addr == from && *active_room == room_id {
+                        push_chat_bounded(chat_messages, message);
+                        *last_host_seen = now;
+                        self.dirty = true;
+                    }
+                }
+            }
+            LanPacket::PeerPreflightUpdate {
+                room_id,
+                peer_id,
+                preflight,
+            } => {
+                let mut broadcast_rid: Option<String> = None;
+                if let ActiveSession::Hosting {
+                    room_id: active_room,
+                    remote_peers,
+                    ..
+                } = &mut self.active
+                {
+                    if *active_room == room_id {
+                        if let Some(rp) = remote_peers
+                            .iter_mut()
+                            .find(|p| p.info.peer_id == peer_id && p.sock_addr.ip() == from.ip())
+                        {
+                            rp.info.preflight = Some(preflight);
+                            rp.last_seen = now;
+                            broadcast_rid = Some(active_room.clone());
+                            self.dirty = true;
+                        }
+                    }
+                }
+                if let Some(rid) = broadcast_rid {
+                    self.broadcast_peer_list(&rid);
+                }
+            }
+            LanPacket::SyncStartSignal { room_id, nonce } => {
+                if let ActiveSession::Joined {
+                    room_id: active_room,
+                    host_addr,
+                    sync_start_nonce,
+                    last_host_seen,
+                    ..
+                } = &mut self.active
+                {
+                    if *host_addr == from && *active_room == room_id && nonce > *sync_start_nonce {
+                        *sync_start_nonce = nonce;
+                        *last_host_seen = now;
+                        logs.push("Хост запустил синхронный старт комнаты!".to_string());
                         self.dirty = true;
                     }
                 }
@@ -1694,7 +2283,12 @@ impl SessionManager {
     }
 
     fn broadcast_peer_list(&self, room_id: &str) {
-        if let ActiveSession::Hosting { remote_peers, .. } = &self.active {
+        if let ActiveSession::Hosting {
+            remote_peers,
+            host_preflight,
+            ..
+        } = &self.active
+        {
             let mut all_peers = Vec::with_capacity(1 + remote_peers.len());
             all_peers.push(PeerInfo {
                 peer_id: self.peer_id.clone(),
@@ -1703,6 +2297,7 @@ impl SessionManager {
                 is_host: true,
                 mod_diff: None,
                 ping_ms: Some(0),
+                preflight: Some(host_preflight.clone()),
             });
             for rp in remote_peers {
                 all_peers.push(rp.info.clone());
@@ -1878,6 +2473,39 @@ mod tests {
         let (ip2, port2) = mgr.resolve_mod_sync_target("198.51.100.20", 51008);
         assert_eq!(ip2, "198.51.100.20");
         assert_eq!(port2, 51008);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn loopback_join_preserves_mod_sync_override_and_lan_join_clears_it() {
+        let root = temp_dir("mod_sync_preserve");
+        let game_dir = root.join("TunnelGame");
+        fs::create_dir_all(&game_dir).unwrap();
+        fs::write(game_dir.join("TunnelGame.exe"), b"exe").unwrap();
+        let storage = ConfigStorage::new(root.join("data")).unwrap();
+        let mut mgr = SessionManager::new(storage, 48120, 48121).unwrap();
+        let game = mgr.add_game(&game_dir.to_string_lossy()).unwrap();
+
+        mgr.set_mod_sync_endpoint(Some("127.0.0.1:54321")).unwrap();
+        mgr.join_room("127.0.0.1", 47821, &game.id).unwrap();
+        assert_eq!(
+            mgr.resolve_mod_sync_target("127.0.0.1", 47822),
+            ("127.0.0.1".to_string(), 54321)
+        );
+
+        mgr.leave_room();
+        assert_eq!(
+            mgr.resolve_mod_sync_target("127.0.0.1", 47822),
+            ("127.0.0.1".to_string(), 47822)
+        );
+
+        mgr.set_mod_sync_endpoint(Some("127.0.0.1:54321")).unwrap();
+        mgr.join_room("192.0.2.10", 47821, &game.id).unwrap();
+        assert_eq!(
+            mgr.resolve_mod_sync_target("192.0.2.10", 47822),
+            ("192.0.2.10".to_string(), 47822)
+        );
+
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -2333,6 +2961,165 @@ mod tests {
             .join(&prof_b.id)
             .join("CoopPatch.dll");
         assert_eq!(fs::read(&client_mod_file).unwrap(), b"mod-payload-123");
+        let updated_b = mgr_b
+            .snapshot()
+            .games
+            .into_iter()
+            .find(|g| g.id == prof_b.id)
+            .expect("client game present");
+        assert!(updated_b
+            .inspection
+            .mod_manifest
+            .mods
+            .iter()
+            .any(|e| e.relative_path == "LocalMulti/CoopPatch.dll"));
+
+        // Verify bidirectional mini-chat works and enforces history cap.
+        mgr_a.send_chat_message("Привет от хоста!", "chat").unwrap();
+        mgr_b.send_chat_message("Привет от друга!", "chat").unwrap();
+        for _ in 0..25 {
+            mgr_a.tick();
+            mgr_b.tick();
+            if mgr_a.snapshot().session.chat_messages.len() >= 2
+                && mgr_b.snapshot().session.chat_messages.len() >= 2
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(mgr_a.snapshot().session.chat_messages.len(), 2);
+        assert_eq!(mgr_b.snapshot().session.chat_messages.len(), 2);
+        assert_eq!(
+            mgr_b.snapshot().session.chat_messages[0].text,
+            "Привет от хоста!"
+        );
+        assert_eq!(
+            mgr_a.snapshot().session.chat_messages[1].text,
+            "Привет от друга!"
+        );
+
+        // Verify preflight Ready Check sync + SyncStartSignal delivery.
+        mgr_a
+            .set_peer_preflight(PreflightInfo {
+                exe_size_bytes: 2048,
+                exe_fingerprint: "aabbccdd11223344".to_string(),
+                bridge_ready: true,
+                ready: true,
+                auto_join_lobby: false,
+            })
+            .unwrap();
+        mgr_b
+            .set_peer_preflight(PreflightInfo {
+                exe_size_bytes: 2048,
+                exe_fingerprint: "aabbccdd11223344".to_string(),
+                bridge_ready: true,
+                ready: true,
+                auto_join_lobby: true,
+            })
+            .unwrap();
+        let sync_nonce = mgr_a.trigger_sync_start().unwrap();
+        assert_eq!(sync_nonce, 1);
+        for _ in 0..25 {
+            mgr_a.tick();
+            mgr_b.tick();
+            let snap_a = mgr_a.snapshot();
+            let snap_b = mgr_b.snapshot();
+            let client_ready_on_host = snap_a
+                .session
+                .peers
+                .iter()
+                .any(|p| !p.is_host && p.preflight.as_ref().is_some_and(|pf| pf.ready));
+            if client_ready_on_host && snap_b.session.sync_start_nonce == 1 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let host_snap = mgr_a.snapshot();
+        let client_snap = mgr_b.snapshot();
+        assert!(host_snap
+            .session
+            .peers
+            .iter()
+            .any(|p| !p.is_host && p.preflight.as_ref().is_some_and(|pf| pf.ready)));
+        assert_eq!(client_snap.session.sync_start_nonce, 1);
+
+        let _ = fs::remove_dir_all(&root_a);
+        let _ = fs::remove_dir_all(&root_b);
+    }
+
+    #[test]
+    fn host_publishes_and_client_downloads_workshop_pack() {
+        let root_a = std::env::temp_dir().join(format!(
+            "localmulti_ws_a_{}_{}",
+            std::process::id(),
+            current_epoch_ms()
+        ));
+        let root_b = std::env::temp_dir().join(format!(
+            "localmulti_ws_b_{}_{}",
+            std::process::id(),
+            current_epoch_ms()
+        ));
+        let game_dir_a = root_a.join("game");
+        let game_dir_b = root_b.join("game");
+        fs::create_dir_all(&game_dir_a).unwrap();
+        fs::create_dir_all(&game_dir_b).unwrap();
+        fs::write(game_dir_a.join("DubTogether.exe"), b"MZ").unwrap();
+        fs::write(game_dir_b.join("DubTogether.exe"), b"MZ").unwrap();
+
+        let pack_file = root_a.join("3813990972.lmpack");
+        let pack_bytes = b"LMPACK-TEST-PAYLOAD-12345";
+        fs::write(&pack_file, pack_bytes).unwrap();
+
+        let mut mgr_a =
+            SessionManager::new(ConfigStorage::new(root_a.join("data")).unwrap(), 0, 0).unwrap();
+        let mut mgr_b =
+            SessionManager::new(ConfigStorage::new(root_b.join("data")).unwrap(), 0, 0).unwrap();
+
+        let game_a = mgr_a.add_game(game_dir_a.to_str().unwrap()).unwrap();
+        let game_b = mgr_b.add_game(game_dir_b.to_str().unwrap()).unwrap();
+
+        let host_port = mgr_a.transport.local_session_port();
+        mgr_a
+            .host_room(&game_a.id, "WorkshopTest".to_string(), 4, host_port)
+            .unwrap();
+        mgr_b.join_room("127.0.0.1", host_port, &game_b.id).unwrap();
+
+        for _ in 0..30 {
+            mgr_a.tick();
+            mgr_b.tick();
+            if mgr_b.snapshot().session.status == "joined" {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(mgr_b.snapshot().session.status, "joined");
+
+        mgr_a
+            .publish_shared_workshop_pack(
+                "5020310",
+                "3813990972",
+                "Тестовый пак",
+                pack_file.to_str().unwrap(),
+            )
+            .unwrap();
+
+        for _ in 0..30 {
+            mgr_a.tick();
+            mgr_b.tick();
+            if !mgr_b.snapshot().session.shared_workshop.is_empty() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+
+        let offers = mgr_b.snapshot().session.shared_workshop;
+        assert_eq!(offers.len(), 1);
+        assert_eq!(offers[0].workshop_id, "3813990972");
+        assert_eq!(offers[0].app_id, "5020310");
+        assert_eq!(offers[0].title, "Тестовый пак");
+
+        let downloaded = mgr_b.download_shared_workshop_pack("3813990972").unwrap();
+        assert_eq!(fs::read(&downloaded).unwrap(), pack_bytes);
 
         let _ = fs::remove_dir_all(&root_a);
         let _ = fs::remove_dir_all(&root_b);

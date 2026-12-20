@@ -11,6 +11,7 @@ logs/
 
 # Local AI / design workflow files (never commit to Git)
 AGENTS.md
+CLAUDE.md
 DESIGN.md
 design-tokens.json
 design/
@@ -21,6 +22,17 @@ local-multi-docs/
 .claude/
 .cursor/
 .gemini/
+.windsurf/
+
+# Local secrets & databases
+.env
+.env.*
+*.pem
+*.key
+*.p12
+*.pfx
+*.sqlite
+*.db
 
 # Vendor unpack archives and crate metadata noise (path-deps live under third_party/)
 third_party-sevenz.tgz

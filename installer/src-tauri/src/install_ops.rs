@@ -84,13 +84,27 @@ pub fn normalize_picked_install_dir(raw: &str) -> String {
 
 pub fn validate_install_dir(dir: &Path) -> Result<PathBuf, String> {
     let raw = dir.to_string_lossy().trim().to_string();
-    if raw.is_empty() || raw.chars().any(char::is_control) {
-        return Err(
-            "Путь установки не может быть пустым или содержать управляющие символы".to_string(),
-        );
+    if raw.is_empty()
+        || raw.chars().any(char::is_control)
+        || raw
+            .chars()
+            .any(|c| matches!(c, '"' | '*' | '?' | '<' | '>' | '|'))
+    {
+        return Err("Путь установки содержит недопустимые символы".to_string());
     }
     if raw.starts_with(r"\\") {
         return Err("Сетевые UNC-пути не поддерживаются для установки".to_string());
+    }
+    let bytes = raw.as_bytes();
+    let has_drive = bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (bytes[2] == b'\\' || bytes[2] == b'/');
+    if !has_drive {
+        return Err(
+            "Путь установки должен быть полным Windows-путём (например, C:\\Users\\...)"
+                .to_string(),
+        );
     }
 
     let cleaned_path = Path::new(&raw);
@@ -226,6 +240,23 @@ where
             detail: "Регистрация в списке установленных программ…".to_string(),
         });
         register_in_windows_uninstall(&target_dir, &app_exe)?;
+        #[cfg(windows)]
+        {
+            use winreg::enums::HKEY_CURRENT_USER;
+            use winreg::RegKey;
+            let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+            let exe_str = app_exe.to_string_lossy().to_string();
+            if let Ok((root, _)) = hkcu.create_subkey(r"Software\Classes\localmulti") {
+                let _ = root.set_value("", &"URL:LocalMulti Protocol");
+                let _ = root.set_value("URL Protocol", &"");
+                if let Ok((icon_key, _)) = root.create_subkey("DefaultIcon") {
+                    let _ = icon_key.set_value("", &format!("\"{exe_str}\",0"));
+                }
+                if let Ok((cmd_key, _)) = root.create_subkey(r"shell\open\command") {
+                    let _ = cmd_key.set_value("", &format!("\"{exe_str}\" \"%1\""));
+                }
+            }
+        }
     }
 
     emit(InstallProgress {
@@ -341,6 +372,8 @@ fn perform_uninstall_inner(interactive: bool, explicit_dir: Option<&Path>) -> Re
                     "LocalMulti.exe",
                     "localmulti-daemon.exe",
                     "localmulti_bridge.dll",
+                    "lm_eos_shim64.dll",
+                    "lm_sw_shim64.dll",
                     "LocalMulti-Uninstall.exe",
                 ]
                 .iter()
@@ -388,6 +421,8 @@ fn perform_uninstall_inner(interactive: bool, explicit_dir: Option<&Path>) -> Re
                 "LocalMulti.exe",
                 "localmulti-daemon.exe",
                 "localmulti_bridge.dll",
+                "lm_eos_shim64.dll",
+                "lm_sw_shim64.dll",
                 "КАК_ЗАПУСТИТЬ.txt",
             ] {
                 let p = dir.join(file);
@@ -423,6 +458,20 @@ fn perform_uninstall_inner(interactive: bool, explicit_dir: Option<&Path>) -> Re
                     ));
                 }
             }
+            // Remove leftover atomic-swap *.old.* files (regular non-symlink only)
+            if let Ok(entries) = fs::read_dir(dir) {
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+                    if name.contains(".old.") {
+                        if let Ok(meta) = fs::symlink_metadata(&path) {
+                            if meta.file_type().is_file() {
+                                let _ = fs::remove_file(&path);
+                            }
+                        }
+                    }
+                }
+            }
         }
 
         if matches_registered {
@@ -433,6 +482,7 @@ fn perform_uninstall_inner(interactive: bool, explicit_dir: Option<&Path>) -> Re
                 let _ = fs::remove_dir(start_dir);
             }
             let _ = hkcu.delete_subkey_all(UNINSTALL_REG_SUBKEY);
+            let _ = hkcu.delete_subkey_all(r"Software\Classes\localmulti");
         }
 
         if interactive {
@@ -504,10 +554,11 @@ fn system32_tool(name: &str) -> String {
 
 #[cfg(windows)]
 fn stop_running_processes() {
+    // Do NOT pass /T: during silent auto-update this installer is launched as a child
+    // of LocalMulti.exe, so /T would kill the installer itself before unpacking.
     let _ = Command::new(system32_tool("taskkill.exe"))
         .args([
             "/F",
-            "/T",
             "/IM",
             "LocalMulti.exe",
             "/IM",
@@ -653,9 +704,12 @@ mod tests {
             "LocalMulti.exe",
             "localmulti-daemon.exe",
             "localmulti_bridge.dll",
+            "lm_eos_shim64.dll",
+            "lm_sw_shim64.dll",
         ] {
             fs::write(tmp.join(name), b"MZ_TEST").unwrap();
         }
+        fs::write(tmp.join("LocalMulti.exe.old.123.1"), b"OLD").unwrap();
 
         let removed = perform_uninstall_with_options(false, Some(&tmp)).unwrap();
         assert!(removed);

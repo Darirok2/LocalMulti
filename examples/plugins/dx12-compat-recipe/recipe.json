@@ -1,0 +1,30 @@
+{
+  "schema_version": 1,
+  "id": "dx12-agility-safe-iat",
+  "match": {
+    "steam_app_ids": [],
+    "exe_names": [],
+    "engines": ["Unity"],
+    "files_present": ["D3D12/D3D12Core.dll"]
+  },
+  "launch": {
+    "extra_args": [],
+    "extra_env": {},
+    "disable_overlay": true,
+    "skip_iat_modules": ["D3D12Core.dll", "DSTORAGE.dll"]
+  },
+  "bridge": {
+    "preferred_provider": null,
+    "abi_aliases": {},
+    "extra_settings": {
+      "disable_achievement_notification": 1
+    }
+  },
+  "saves": {
+    "paths": []
+  },
+  "mods": {
+    "loader": null
+  },
+  "notes": "Отключает экспериментальный GPU-оверлей на играх с DX12 Agility SDK и исключает системные модули из IAT-перехвата."
+}

@@ -1,8 +1,9 @@
 use crate::{
     sanitize_game_lobby_id, sanitize_text, validate_max_players, validate_player_name,
-    validate_port, validate_room_name, ModDiff, ModEntry, ModManifest, PeerInfo, SharedBridgeOffer,
-    SharedSaveOffer, MAX_GAME_NAME_LEN, MAX_MOD_COUNT, MAX_PLAYER_NAME_LEN, MAX_ROOM_NAME_LEN,
-    MAX_UDP_PACKET_SIZE, PROTOCOL_VERSION,
+    validate_port, validate_room_name, ChatMessage, ModDiff, ModEntry, ModManifest, PeerInfo,
+    PreflightInfo, SharedBridgeOffer, SharedSaveOffer, SharedWorkshopOffer, MAX_CHAT_HISTORY,
+    MAX_CHAT_TEXT_LEN, MAX_GAME_NAME_LEN, MAX_MOD_COUNT, MAX_PLAYER_NAME_LEN, MAX_ROOM_NAME_LEN,
+    MAX_UDP_PACKET_SIZE, MAX_WORKSHOP_OFFERS, PROTOCOL_VERSION,
 };
 use serde::{Deserialize, Serialize};
 
@@ -45,6 +46,8 @@ pub enum LanPacket {
         #[serde(default)]
         mod_sync_port: Option<u16>,
         #[serde(default)]
+        mod_sync_token: Option<String>,
+        #[serde(default)]
         host_manifest: ModManifest,
         #[serde(default)]
         shared_save: Option<SharedSaveOffer>,
@@ -55,7 +58,11 @@ pub enum LanPacket {
         #[serde(default)]
         shared_bepinex_loader: Option<SharedBridgeOffer>,
         #[serde(default)]
+        shared_workshop: Vec<SharedWorkshopOffer>,
+        #[serde(default)]
         game_lobby_id: Option<String>,
+        #[serde(default)]
+        chat_messages: Vec<ChatMessage>,
     },
     #[serde(rename_all = "camelCase")]
     JoinReject { reason: String },
@@ -75,10 +82,36 @@ pub enum LanPacket {
         offer: Option<SharedBridgeOffer>,
     },
     #[serde(rename_all = "camelCase")]
+    WorkshopOfferSync {
+        room_id: String,
+        offers: Vec<SharedWorkshopOffer>,
+    },
+    #[serde(rename_all = "camelCase")]
     LobbySync {
         room_id: String,
         lobby_id: Option<String>,
     },
+    #[serde(rename_all = "camelCase")]
+    ChatSend {
+        room_id: String,
+        peer_id: String,
+        text: String,
+        #[serde(default)]
+        kind: String,
+    },
+    #[serde(rename_all = "camelCase")]
+    ChatBroadcast {
+        room_id: String,
+        message: ChatMessage,
+    },
+    #[serde(rename_all = "camelCase")]
+    PeerPreflightUpdate {
+        room_id: String,
+        peer_id: String,
+        preflight: PreflightInfo,
+    },
+    #[serde(rename_all = "camelCase")]
+    SyncStartSignal { room_id: String, nonce: u64 },
     #[serde(rename_all = "camelCase")]
     Heartbeat {
         room_id: String,
@@ -128,6 +161,52 @@ fn sanitize_shared_bridge_offer(offer: &mut SharedBridgeOffer) {
     offer.file_name = sanitize_text(&offer.file_name, 128);
     offer.sha256 = sanitize_text(&offer.sha256, 64);
     offer.variant = sanitize_text(&offer.variant, 64);
+}
+
+fn sanitize_shared_workshop_offers(offers: &mut Vec<SharedWorkshopOffer>) {
+    if offers.len() > MAX_WORKSHOP_OFFERS {
+        offers.truncate(MAX_WORKSHOP_OFFERS);
+    }
+    for offer in offers.iter_mut() {
+        offer.app_id = sanitize_text(&offer.app_id, 16);
+        offer.workshop_id = sanitize_text(&offer.workshop_id, 24);
+        offer.title = sanitize_text(&offer.title, 96);
+        offer.sha256 = sanitize_text(&offer.sha256, 64);
+    }
+    offers.retain(|o| {
+        !o.app_id.is_empty()
+            && o.app_id.bytes().all(|b| b.is_ascii_digit())
+            && !o.workshop_id.is_empty()
+            && o.workshop_id.bytes().all(|b| b.is_ascii_digit())
+            && !o.sha256.is_empty()
+    });
+}
+
+fn sanitize_chat_kind(kind: &str) -> String {
+    match kind.trim().to_ascii_lowercase().as_str() {
+        "config" => "config".to_string(),
+        "system" => "system".to_string(),
+        "invite" => "invite".to_string(),
+        _ => "chat".to_string(),
+    }
+}
+
+fn sanitize_chat_message(msg: &mut ChatMessage) {
+    msg.sender_name = sanitize_text(&msg.sender_name, MAX_PLAYER_NAME_LEN);
+    msg.sender_peer_id = sanitize_text(&msg.sender_peer_id, 64);
+    msg.text = sanitize_text(&msg.text, MAX_CHAT_TEXT_LEN);
+    msg.timestamp_display = sanitize_text(&msg.timestamp_display, 16);
+    msg.kind = sanitize_chat_kind(&msg.kind);
+}
+
+fn sanitize_preflight(p: &mut PreflightInfo) {
+    p.exe_fingerprint = p
+        .exe_fingerprint
+        .chars()
+        .filter(|c| c.is_ascii_hexdigit())
+        .take(16)
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
 }
 
 impl LanPacket {
@@ -194,12 +273,15 @@ impl LanPacket {
                 mod_diff,
                 peers,
                 mod_sync_port,
+                mod_sync_token,
                 host_manifest,
                 shared_save,
                 shared_steam_bridge,
                 shared_eos_bridge,
                 shared_bepinex_loader,
+                shared_workshop,
                 game_lobby_id,
+                chat_messages,
             } => {
                 *room_id = sanitize_text(room_id, 64);
                 *room_name = sanitize_text(room_name, MAX_ROOM_NAME_LEN);
@@ -209,6 +291,10 @@ impl LanPacket {
                 if let Some(p) = *mod_sync_port {
                     validate_port(p)?;
                 }
+                *mod_sync_token = mod_sync_token
+                    .as_deref()
+                    .map(|t| sanitize_text(t, 128))
+                    .filter(|t| !t.is_empty());
                 sanitize_manifest(host_manifest);
                 if let Some(offer) = shared_save {
                     sanitize_shared_save_offer(offer);
@@ -222,7 +308,16 @@ impl LanPacket {
                 if let Some(bridge) = shared_bepinex_loader {
                     sanitize_shared_bridge_offer(bridge);
                 }
+                sanitize_shared_workshop_offers(shared_workshop);
                 *game_lobby_id = game_lobby_id.as_deref().and_then(sanitize_game_lobby_id);
+                if chat_messages.len() > MAX_CHAT_HISTORY {
+                    let drop_count = chat_messages.len() - MAX_CHAT_HISTORY;
+                    chat_messages.drain(0..drop_count);
+                }
+                for msg in chat_messages.iter_mut() {
+                    sanitize_chat_message(msg);
+                }
+                chat_messages.retain(|m| !m.text.is_empty());
                 for s in &mut mod_diff.missing_on_client {
                     *s = sanitize_text(s, 128);
                 }
@@ -236,6 +331,9 @@ impl LanPacket {
                     p.peer_id = sanitize_text(&p.peer_id, 64);
                     p.player_name = sanitize_text(&p.player_name, MAX_PLAYER_NAME_LEN);
                     p.addr = sanitize_text(&p.addr, 64);
+                    if let Some(ref mut pf) = p.preflight {
+                        sanitize_preflight(pf);
+                    }
                 }
             }
             LanPacket::JoinReject { reason } => {
@@ -247,6 +345,9 @@ impl LanPacket {
                     p.peer_id = sanitize_text(&p.peer_id, 64);
                     p.player_name = sanitize_text(&p.player_name, MAX_PLAYER_NAME_LEN);
                     p.addr = sanitize_text(&p.addr, 64);
+                    if let Some(ref mut pf) = p.preflight {
+                        sanitize_preflight(pf);
+                    }
                 }
             }
             LanPacket::SaveOfferSync { room_id, offer } => {
@@ -261,9 +362,49 @@ impl LanPacket {
                     sanitize_shared_bridge_offer(o);
                 }
             }
+            LanPacket::WorkshopOfferSync { room_id, offers } => {
+                *room_id = sanitize_text(room_id, 64);
+                sanitize_shared_workshop_offers(offers);
+            }
             LanPacket::LobbySync { room_id, lobby_id } => {
                 *room_id = sanitize_text(room_id, 64);
                 *lobby_id = lobby_id.as_deref().and_then(sanitize_game_lobby_id);
+            }
+            LanPacket::ChatSend {
+                room_id,
+                peer_id,
+                text,
+                kind,
+            } => {
+                *room_id = sanitize_text(room_id, 64);
+                *peer_id = sanitize_text(peer_id, 64);
+                *text = sanitize_text(text, MAX_CHAT_TEXT_LEN);
+                *kind = sanitize_chat_kind(kind);
+                if text.is_empty() {
+                    return Err("Пустое сообщение чата".to_string());
+                }
+            }
+            LanPacket::ChatBroadcast { room_id, message } => {
+                *room_id = sanitize_text(room_id, 64);
+                sanitize_chat_message(message);
+                if message.text.is_empty() {
+                    return Err("Пустое сообщение чата".to_string());
+                }
+            }
+            LanPacket::PeerPreflightUpdate {
+                room_id,
+                peer_id,
+                preflight,
+            } => {
+                *room_id = sanitize_text(room_id, 64);
+                *peer_id = sanitize_text(peer_id, 64);
+                sanitize_preflight(preflight);
+            }
+            LanPacket::SyncStartSignal { room_id, nonce } => {
+                *room_id = sanitize_text(room_id, 64);
+                if *nonce == 0 {
+                    return Err("Некорректный nonce синхронного старта".to_string());
+                }
             }
             LanPacket::Heartbeat {
                 room_id, peer_id, ..
@@ -316,6 +457,87 @@ mod tests {
                 assert_eq!(room_name, "Test[31m Room");
                 assert_eq!(host_name, "HostName");
             }
+            _ => panic!("unexpected variant"),
+        }
+    }
+
+    #[test]
+    fn validates_and_sanitizes_chat_packets() {
+        let send_pkt = LanPacket::ChatSend {
+            room_id: "r1".to_string(),
+            peer_id: "p1".to_string(),
+            text: "  Привет\x07 из чата!  ".to_string(),
+            kind: "CONFIG".to_string(),
+        };
+        let bytes = serde_json::to_vec(&send_pkt).unwrap();
+        match LanPacket::decode_and_validate(&bytes).unwrap() {
+            LanPacket::ChatSend { text, kind, .. } => {
+                assert_eq!(text, "Привет из чата!");
+                assert_eq!(kind, "config");
+            }
+            _ => panic!("unexpected variant"),
+        }
+
+        let invite_pkt = LanPacket::ChatSend {
+            room_id: "r1".to_string(),
+            peer_id: "p1".to_string(),
+            text: "Приглашение в лобби [lobby:12345]".to_string(),
+            kind: "INVITE".to_string(),
+        };
+        let invite_bytes = serde_json::to_vec(&invite_pkt).unwrap();
+        match LanPacket::decode_and_validate(&invite_bytes).unwrap() {
+            LanPacket::ChatSend { kind, .. } => assert_eq!(kind, "invite"),
+            _ => panic!("unexpected variant"),
+        }
+
+        let empty_pkt = LanPacket::ChatSend {
+            room_id: "r1".to_string(),
+            peer_id: "p1".to_string(),
+            text: "   \n ".to_string(),
+            kind: "chat".to_string(),
+        };
+        let empty_bytes = serde_json::to_vec(&empty_pkt).unwrap();
+        assert!(LanPacket::decode_and_validate(&empty_bytes).is_err());
+    }
+
+    #[test]
+    fn validates_preflight_and_sync_start_packets() {
+        let pf_pkt = LanPacket::PeerPreflightUpdate {
+            room_id: "r1".to_string(),
+            peer_id: "p1".to_string(),
+            preflight: PreflightInfo {
+                exe_size_bytes: 123456,
+                exe_fingerprint: "ABCD-EF01-2345-6789-EXTRA".to_string(),
+                bridge_ready: true,
+                ready: true,
+                auto_join_lobby: true,
+            },
+        };
+        let bytes = serde_json::to_vec(&pf_pkt).unwrap();
+        match LanPacket::decode_and_validate(&bytes).unwrap() {
+            LanPacket::PeerPreflightUpdate { preflight, .. } => {
+                assert_eq!(preflight.exe_fingerprint, "abcdef0123456789");
+                assert!(preflight.ready);
+                assert!(preflight.bridge_ready);
+                assert!(preflight.auto_join_lobby);
+            }
+            _ => panic!("unexpected variant"),
+        }
+
+        let bad_sync = serde_json::to_vec(&LanPacket::SyncStartSignal {
+            room_id: "r1".to_string(),
+            nonce: 0,
+        })
+        .unwrap();
+        assert!(LanPacket::decode_and_validate(&bad_sync).is_err());
+
+        let good_sync = serde_json::to_vec(&LanPacket::SyncStartSignal {
+            room_id: "r1".to_string(),
+            nonce: 7,
+        })
+        .unwrap();
+        match LanPacket::decode_and_validate(&good_sync).unwrap() {
+            LanPacket::SyncStartSignal { nonce, .. } => assert_eq!(nonce, 7),
             _ => panic!("unexpected variant"),
         }
     }

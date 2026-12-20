@@ -1,0 +1,19 @@
+{
+  "api_version": 1,
+  "id": "org.localmulti.dx12-compat-pack",
+  "name": "DX12 Agility Compat & Nord Theme",
+  "version": "1.0.0",
+  "min_launcher_version": "0.8.0",
+  "author": "LocalMulti Community",
+  "license": "MIT",
+  "description": "Декларативный рецепт совместимости для DX12 Agility SDK игр и палитра Nord Night.",
+  "kinds": ["game_recipe", "theme", "locale"],
+  "permissions": ["game.recipe", "ui.theme", "ui.locale"],
+  "contributions": {
+    "recipes": ["recipe.json"],
+    "themes": ["theme.json"],
+    "locales": ["locales/ru.json"],
+    "ui_slots": []
+  },
+  "entrypoint": null
+}

@@ -1,0 +1,23 @@
+{
+  "api_version": 1,
+  "id": "org.localmulti.status-widget-demo",
+  "name": "Status Widget Demo",
+  "version": "1.0.0",
+  "min_launcher_version": "1.0.0",
+  "author": "LocalMulti Community",
+  "license": "MIT",
+  "description": "Пример плагина с безопасными декларативными UiNode слотами в лаунчере и внешнем оверлее.",
+  "kinds": ["ui_extension"],
+  "permissions": ["process.spawn", "ui.slots", "plugin.storage"],
+  "contributions": {
+    "recipes": [],
+    "themes": [],
+    "locales": [],
+    "ui_slots": ["game.actions", "overlay.widgets"]
+  },
+  "entrypoint": {
+    "command": "powershell.exe",
+    "args": ["-NoProfile", "-File", "bin/status-widget.ps1"],
+    "protocol": "jsonrpc2"
+  }
+}

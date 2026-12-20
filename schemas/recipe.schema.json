@@ -1,0 +1,50 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://localmulti.local/schemas/recipe.schema.json",
+  "title": "LocalMulti Game Recipe",
+  "type": "object",
+  "required": ["schema_version", "id"],
+  "properties": {
+    "schema_version": { "const": 1 },
+    "id": { "type": "string", "minLength": 1, "maxLength": 80 },
+    "match": {
+      "type": "object",
+      "properties": {
+        "steam_app_ids": { "type": "array", "items": { "type": "string" } },
+        "exe_names": { "type": "array", "items": { "type": "string" } },
+        "engines": { "type": "array", "items": { "type": "string" } },
+        "files_present": { "type": "array", "items": { "type": "string" } }
+      }
+    },
+    "launch": {
+      "type": "object",
+      "properties": {
+        "extra_args": { "type": "array", "items": { "type": "string" } },
+        "extra_env": { "type": "object", "additionalProperties": { "type": "string" } },
+        "disable_overlay": { "type": ["boolean", "null"] },
+        "skip_iat_modules": { "type": "array", "items": { "type": "string" } }
+      }
+    },
+    "bridge": {
+      "type": "object",
+      "properties": {
+        "preferred_provider": { "type": ["string", "null"] },
+        "abi_aliases": { "type": "object", "additionalProperties": { "type": "string" } },
+        "extra_settings": { "type": "object" }
+      }
+    },
+    "saves": {
+      "type": "object",
+      "properties": {
+        "paths": { "type": "array", "items": { "type": "string" } }
+      }
+    },
+    "mods": {
+      "type": "object",
+      "properties": {
+        "loader": { "type": ["string", "null"] }
+      }
+    },
+    "notes": { "type": "string" }
+  }
+}

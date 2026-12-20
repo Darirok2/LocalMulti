@@ -1,5 +1,5 @@
 ﻿param(
-    [string]$Version = "v0.2.0",
+    [string]$Version = "v1.0.0",
     [switch]$Offline
 )
 
@@ -11,8 +11,8 @@ if ($Offline) {
     $offlineFlag = @("--offline")
 }
 
-Write-Host "[1/5] Building daemon, bridge, and Tauri launcher..." -ForegroundColor Cyan
-cargo build @offlineFlag --release -p localmulti-daemon -p localmulti-bridge -p localmulti-app
+Write-Host "[1/5] Building daemon, bridge, clean-room shims, and Tauri launcher..." -ForegroundColor Cyan
+cargo build @offlineFlag --release -p localmulti-daemon -p localmulti-bridge -p localmulti-netshim-eos -p localmulti-netshim-sw -p localmulti-app
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
 $distRoot = Join-Path $PSScriptRoot "dist"
@@ -22,6 +22,8 @@ New-Item -ItemType Directory -Force -Path $portableDir | Out-Null
 Copy-Item "target\release\localmulti-app.exe" (Join-Path $portableDir "LocalMulti.exe") -Force
 Copy-Item "target\release\localmulti-daemon.exe" (Join-Path $portableDir "localmulti-daemon.exe") -Force
 Copy-Item "target\release\localmulti_bridge.dll" (Join-Path $portableDir "localmulti_bridge.dll") -Force
+Copy-Item "target\release\lm_eos_shim64.dll" (Join-Path $portableDir "lm_eos_shim64.dll") -Force
+Copy-Item "target\release\lm_sw_shim64.dll" (Join-Path $portableDir "lm_sw_shim64.dll") -Force
 Remove-Item (Join-Path $portableDir "КАК_ЗАПУСТИТЬ.txt") -Force -ErrorAction SilentlyContinue
 
 Write-Host "[2/5] Creating Portable ZIP..." -ForegroundColor Cyan

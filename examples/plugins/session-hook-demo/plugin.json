@@ -1,0 +1,23 @@
+{
+  "api_version": 1,
+  "id": "org.localmulti.session-hook-demo",
+  "name": "Session Hook Demo",
+  "version": "1.0.0",
+  "min_launcher_version": "1.0.0",
+  "author": "LocalMulti Community",
+  "license": "MIT",
+  "description": "Эталонный LaunchHook-воркер JSON-RPC 2.0 для демонстрации фаз before_launch, after_launch и on_game_exit.",
+  "kinds": ["launch_hook"],
+  "permissions": ["process.spawn", "plugin.storage"],
+  "contributions": {
+    "recipes": [],
+    "themes": [],
+    "locales": [],
+    "ui_slots": []
+  },
+  "entrypoint": {
+    "command": "powershell.exe",
+    "args": ["-NoProfile", "-File", "bin/session-hook.ps1"],
+    "protocol": "jsonrpc2"
+  }
+}

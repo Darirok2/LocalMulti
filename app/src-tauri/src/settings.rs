@@ -55,6 +55,14 @@ fn default_host_transport() -> String {
     "iroh".to_string()
 }
 
+fn default_overlay_hotkey() -> String {
+    "shift_tab_and_alt_l".to_string()
+}
+
+fn default_overlay_toast_corner() -> String {
+    "bottom-right".to_string()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct UiSettings {
@@ -83,6 +91,27 @@ pub struct UiSettings {
     /// Optional custom HTTPS iroh relay URLs (overrides default public relays when non-empty).
     #[serde(default)]
     pub tunnel_relay_urls: Vec<String>,
+    /// Enables the external click-through Rust/Tauri overlay (replaces gbe_fork GPU overlay).
+    #[serde(default = "default_true")]
+    pub external_overlay_enabled: bool,
+    /// Overlay toggle hotkey mode: "shift_tab_and_alt_l", "alt_l", or "shift_tab".
+    #[serde(default = "default_overlay_hotkey")]
+    pub overlay_hotkey: String,
+    /// Corner for passive achievement/friend toast notifications.
+    #[serde(default = "default_overlay_toast_corner")]
+    pub overlay_toast_corner: String,
+    /// Automatically backs up the active save directory when a launched game exits.
+    #[serde(default = "default_true")]
+    pub auto_backup_on_exit: bool,
+    /// Automatically shares the updated save snapshot with room peers on host exit ("Эстафета мира").
+    #[serde(default)]
+    pub async_coop_relay: bool,
+    /// User-supplied local cover images stored under `%LOCALAPPDATA%\LocalMulti\covers\`.
+    #[serde(default)]
+    pub custom_covers: BTreeMap<String, String>,
+    /// Per-game bridge engine selection ("auto", "builtin_sw", "external_gbe", "builtin_eos", or "plugin:<id>").
+    #[serde(default)]
+    pub game_bridge_engines: BTreeMap<String, String>,
 }
 
 impl Default for UiSettings {
@@ -99,6 +128,13 @@ impl Default for UiSettings {
             host_transport: default_host_transport(),
             host_adapter_ip: String::new(),
             tunnel_relay_urls: Vec::new(),
+            external_overlay_enabled: true,
+            overlay_hotkey: default_overlay_hotkey(),
+            overlay_toast_corner: default_overlay_toast_corner(),
+            auto_backup_on_exit: true,
+            async_coop_relay: false,
+            custom_covers: BTreeMap::new(),
+            game_bridge_engines: BTreeMap::new(),
         }
     }
 }
@@ -140,6 +176,17 @@ impl UiSettings {
             "1A_electric_cobalt" | "1B_cyber_cyan" | "1C_signal_amber" | "custom" => {
                 self.theme_preset
             }
+            other
+                if other.strip_prefix("plugin:").is_some_and(|id| {
+                    !id.is_empty()
+                        && id.len() <= 80
+                        && id
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+                }) =>
+            {
+                self.theme_preset
+            }
             _ => default_theme_preset(),
         };
         self.custom_palette = self.custom_palette.validated()?;
@@ -176,17 +223,76 @@ impl UiSettings {
         }
         self.custom_save_dirs = clean_save_dirs;
 
+        self.tunnel_relay_urls = self
+            .tunnel_relay_urls
+            .into_iter()
+            .filter_map(|u| {
+                let t = u.trim().to_string();
+                if t.starts_with("https://")
+                    && t.len() <= 256
+                    && !t.chars().any(|c| c.is_whitespace() || c.is_control())
+                {
+                    Some(t)
+                } else {
+                    None
+                }
+            })
+            .take(8)
+            .collect();
+
+        self.overlay_hotkey = match self.overlay_hotkey.as_str() {
+            "shift_tab_and_alt_l" | "alt_l" | "shift_tab" => self.overlay_hotkey,
+            _ => default_overlay_hotkey(),
+        };
+        self.overlay_toast_corner = match self.overlay_toast_corner.as_str() {
+            "bottom-right" | "top-right" | "bottom-left" | "top-left" => self.overlay_toast_corner,
+            _ => default_overlay_toast_corner(),
+        };
+        let mut clean_covers = BTreeMap::new();
+        for (k, v) in self.custom_covers {
+            let trimmed = v.trim();
+            if !k.trim().is_empty() && !trimmed.is_empty() {
+                clean_covers.insert(k, trimmed.to_string());
+            }
+        }
+        self.custom_covers = clean_covers;
         if let Some(ref mut ls) = self.last_session {
             ls.game_id = localmulti_protocol::sanitize_text(&ls.game_id, 128);
             ls.game_name = localmulti_protocol::sanitize_text(&ls.game_name, 96);
             ls.room_name = localmulti_protocol::sanitize_text(&ls.room_name, 64);
-            ls.invite_code = localmulti_protocol::sanitize_text(&ls.invite_code, 1024);
+            ls.invite_code = localmulti_protocol::sanitize_text(&ls.invite_code, 4096);
+            ls.porthole_code = ls.porthole_code.take().and_then(|c| {
+                let t = c.trim().to_string();
+                if !t.is_empty()
+                    && t.len() <= 128
+                    && !t.starts_with('-')
+                    && !t.chars().any(|ch| ch.is_whitespace() || ch.is_control())
+                {
+                    Some(t)
+                } else {
+                    None
+                }
+            });
+            ls.direct_addr = ls.direct_addr.take().and_then(|a| {
+                let t = a.trim();
+                t.parse::<std::net::SocketAddr>()
+                    .ok()
+                    .filter(|sa| sa.port() >= 1024)
+                    .map(|sa| sa.to_string())
+            });
             ls.role = if ls.role == "hosting" {
                 "hosting".to_string()
             } else {
                 "joined".to_string()
             };
         }
+        self.game_bridge_engines.retain(|gid, eng| {
+            let valid_gid = !gid.is_empty() && gid.len() <= 64;
+            let e = eng.trim();
+            valid_gid
+                && (matches!(e, "auto" | "builtin_sw" | "external_gbe" | "builtin_eos")
+                    || e.starts_with("plugin:"))
+        });
         Ok(self)
     }
 }
@@ -358,6 +464,41 @@ mod tests {
         let loaded = load_ui_settings(&root);
         assert_eq!(loaded.host_transport, "iroh");
         assert!(loaded.host_adapter_ip.is_empty());
+        assert!(loaded.external_overlay_enabled);
+        assert_eq!(loaded.overlay_hotkey, "shift_tab_and_alt_l");
+        assert_eq!(loaded.overlay_toast_corner, "bottom-right");
+        assert!(loaded.auto_backup_on_exit);
+        assert!(!loaded.async_coop_relay);
+        assert!(loaded.custom_covers.is_empty());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn preserves_long_v2_iroh_invite_in_last_session() {
+        let root = temp_root("long_invite");
+        let long_code = format!("LM-{}", "A".repeat(2500));
+        let s = UiSettings {
+            last_session: Some(LastSessionInfo {
+                game_id: "g1".to_string(),
+                game_name: "Echo Mates".to_string(),
+                room_name: "Room".to_string(),
+                invite_code: long_code.clone(),
+                porthole_code: None,
+                direct_addr: Some("192.168.1.10:47821".to_string()),
+                role: "joined".to_string(),
+            }),
+            tunnel_relay_urls: vec![
+                "https://relay.example.com".to_string(),
+                "http://insecure.example.com".to_string(),
+            ],
+            ..Default::default()
+        };
+        let saved = save_ui_settings(&root, s).unwrap();
+        assert_eq!(saved.last_session.unwrap().invite_code, long_code);
+        assert_eq!(
+            saved.tunnel_relay_urls,
+            vec!["https://relay.example.com".to_string()]
+        );
         let _ = fs::remove_dir_all(&root);
     }
 }

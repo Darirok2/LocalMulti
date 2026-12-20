@@ -1,0 +1,7 @@
+{
+  "locale": "ru",
+  "strings": {
+    "plugin.dx12.badge": "DX12 Compat",
+    "plugin.dx12.hint": "Применён безопасный профиль DX12 Agility SDK"
+  }
+}

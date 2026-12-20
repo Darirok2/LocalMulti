@@ -61,23 +61,38 @@ fn is_checksums_asset_name(name: &str) -> bool {
 }
 
 /// Validates that a release asset URL uses HTTPS and points only to official
-/// GitHub release hosts or configured mirror prefixes.
+/// GitHub release downloads for this repository (no traversal, query, or fragment).
 pub fn validate_release_asset_url(url: &str) -> Result<(), String> {
     let trimmed = url.trim();
-    if trimmed.is_empty() || trimmed.chars().any(|c| c.is_whitespace() || c.is_control()) {
+    if trimmed.is_empty()
+        || trimmed.chars().any(|c| c.is_whitespace() || c.is_control())
+        || trimmed.contains("..")
+        || trimmed.to_ascii_lowercase().contains("%2e")
+        || trimmed.contains('?')
+        || trimmed.contains('#')
+    {
         return Err("URL файла обновления содержит недопустимые символы".to_string());
     }
     if !trimmed.starts_with("https://") {
         return Err("Для загрузки обновлений разрешён только HTTPS".to_string());
     }
-    if trimmed.starts_with(GITHUB_REPO_PREFIX)
-        || trimmed.starts_with("https://objects.githubusercontent.com/")
-        || trimmed.starts_with("https://release-assets.githubusercontent.com/")
-        || GITHUB_MIRROR_PREFIXES
+    let dl_prefix = format!("{GITHUB_REPO_PREFIX}releases/download/");
+    let matched_rest = trimmed.strip_prefix(&dl_prefix).or_else(|| {
+        GITHUB_MIRROR_PREFIXES
             .iter()
-            .any(|p| trimmed.starts_with(&format!("{p}{GITHUB_REPO_PREFIX}")))
-    {
-        return Ok(());
+            .find_map(|p| trimmed.strip_prefix(&format!("{p}{dl_prefix}")))
+    });
+    if let Some(rest) = matched_rest {
+        let mut parts = rest.split('/');
+        let tag = parts.next().unwrap_or("");
+        let file = parts.next().unwrap_or("");
+        if !tag.is_empty()
+            && !file.is_empty()
+            && parts.next().is_none()
+            && (is_setup_asset_name(file) || is_checksums_asset_name(file))
+        {
+            return Ok(());
+        }
     }
     Err("Недопустимый источник файла обновления".to_string())
 }
@@ -424,7 +439,11 @@ mod tests {
         assert!(validate_release_asset_url(
             "https://objects.githubusercontent.com/github-production-release-asset/123"
         )
-        .is_ok());
+        .is_err());
+        assert!(validate_release_asset_url(
+            "https://github.com/Darirok2/LocalMulti/releases/download/v0.5.4/../evil.exe"
+        )
+        .is_err());
         assert!(validate_release_asset_url(
             "http://github.com/Darirok2/LocalMulti/releases/download/v0.5.4/a.exe"
         )

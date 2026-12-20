@@ -14,6 +14,7 @@ pub struct EosBridgeLaunchParams {
     pub instance_id: u32,
     pub host_addr: Option<String>,
     pub peer_addrs: Vec<String>,
+    pub extra_broadcast_addrs: Vec<String>,
     pub porthole_game_endpoint: Option<String>,
     pub overlay_enabled: bool,
 }
@@ -50,6 +51,13 @@ pub fn deterministic_epic_id(player_name: &str, instance_id: u32) -> String {
         h1 ^= u64::from(b);
         h1 = h1.wrapping_mul(prime);
         h2 = h2.wrapping_mul(prime) ^ u64::from(b);
+    }
+    if let Ok(host) = std::env::var("COMPUTERNAME") {
+        for b in host.trim().to_ascii_lowercase().as_bytes() {
+            h1 ^= u64::from(*b);
+            h1 = h1.wrapping_mul(prime);
+            h2 = h2.wrapping_mul(prime) ^ u64::from(*b);
+        }
     }
     format!("{h1:016x}{h2:016x}")
 }
@@ -91,9 +99,14 @@ pub fn prepare_eos_bridge_runtime(
     let (broadcast_targets, broadcast_ipv4s) = collect_broadcast_lists(
         params.host_addr.as_deref(),
         &params.peer_addrs,
-        &[],
+        &params.extra_broadcast_addrs,
         params.porthole_game_endpoint.as_deref(),
     );
+    let clean_broadcast_ips: Vec<String> = broadcast_targets
+        .into_iter()
+        .map(|s| s.split(':').next().unwrap_or(&s).to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
 
     let effective_name = if params.player_name.trim().is_empty() {
         "Player".to_string()
@@ -110,7 +123,7 @@ pub fn prepare_eos_bridge_runtime(
         "language": "ru",
         "savepath": saves_dir.to_string_lossy().to_string(),
         "enable_overlay": params.overlay_enabled,
-        "broadcast_addresses": broadcast_targets,
+        "broadcast_addresses": clean_broadcast_ips,
         "nepice_settings": {
             "username": effective_name,
             "epicid": epic_id,
@@ -213,13 +226,14 @@ fn pe_exports_any_symbol(bytes: &[u8], expected: &[&str]) -> bool {
     let Some(exp_dir_off) = export_dir_off else {
         return false;
     };
-    let (Some(exp_rva), Some(exp_sz)) = (
+    let (exp_rva, exp_sz) = (
         read_u32(exp_dir_off),
         read_u32(exp_dir_off.saturating_add(4)),
-    ) else {
+    );
+    let (Some(exp_rva), Some(exp_sz)) = (exp_rva, exp_sz) else {
         return false;
     };
-    if exp_rva == 0 || exp_sz < 40 {
+    if size_of_opt < if magic == 0x020B { 120 } else { 104 } || exp_rva == 0 || exp_sz < 40 {
         return false;
     }
 
@@ -305,7 +319,15 @@ pub fn is_valid_eos_dll(path: &Path) -> Result<(), String> {
             path.display()
         )
     })?;
-    if !pe_exports_any_symbol(&bytes, &["EOS_Initialize", "EOS_Platform_Create"]) {
+    if !pe_exports_any_symbol(
+        &bytes,
+        &[
+            "EOS_Initialize",
+            "EOS_Platform_Create",
+            "_EOS_Initialize@4",
+            "_EOS_Platform_Create@4",
+        ],
+    ) {
         return Err(
             "Выбранная DLL не является библиотекой EOS SDK (отсутствует экспорт EOS_Initialize)"
                 .to_string(),
@@ -438,6 +460,7 @@ mod tests {
             instance_id: 1,
             host_addr: Some("10.8.0.1:47821".to_string()),
             peer_addrs: vec!["10.8.0.2:47821".to_string()],
+            extra_broadcast_addrs: Vec::new(),
             porthole_game_endpoint: Some("127.0.0.1:47584".to_string()),
             overlay_enabled: true,
         };
@@ -455,7 +478,8 @@ mod tests {
         .unwrap();
         assert!(cfg_text.contains("\"username\": \"PlayerOne\""));
         assert!(cfg_text.contains(&prep.epic_id));
-        assert!(cfg_text.contains("127.0.0.1:47584"));
+        assert!(cfg_text.contains("\"127.0.0.1\""));
+        assert!(!cfg_text.contains("127.0.0.1:47584"));
 
         let _ = fs::remove_dir_all(&temp_root);
     }

@@ -14,7 +14,10 @@ pub const MAX_UDP_PACKET_SIZE: usize = 65_536;
 pub const MAX_PLAYER_NAME_LEN: usize = 32;
 pub const MAX_ROOM_NAME_LEN: usize = 48;
 pub const MAX_GAME_NAME_LEN: usize = 64;
+pub const MAX_CHAT_TEXT_LEN: usize = 300;
+pub const MAX_CHAT_HISTORY: usize = 50;
 pub const MAX_MOD_COUNT: usize = 500;
+pub const MAX_WORKSHOP_OFFERS: usize = 32;
 pub const MIN_PLAYERS: u8 = 2;
 pub const MAX_PLAYERS: u8 = 16;
 
@@ -186,6 +189,21 @@ pub struct GameInspection {
     pub artwork: GameArtwork,
     #[serde(default)]
     pub has_anti_cheat: bool,
+    #[serde(default)]
+    pub uses_dx12_agility: bool,
+    #[serde(default)]
+    pub arch: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct PreflightInfo {
+    pub exe_size_bytes: u64,
+    pub exe_fingerprint: String,
+    pub bridge_ready: bool,
+    pub ready: bool,
+    #[serde(default)]
+    pub auto_join_lobby: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -205,6 +223,8 @@ pub struct PeerInfo {
     pub mod_diff: Option<ModDiff>,
     #[serde(default)]
     pub ping_ms: Option<u32>,
+    #[serde(default)]
+    pub preflight: Option<PreflightInfo>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -246,6 +266,28 @@ pub struct SharedBridgeOffer {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
+pub struct SharedWorkshopOffer {
+    pub app_id: String,
+    pub workshop_id: String,
+    pub title: String,
+    pub sha256: String,
+    pub size_bytes: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ChatMessage {
+    pub id: u64,
+    pub sender_name: String,
+    pub sender_peer_id: String,
+    pub text: String,
+    pub timestamp_display: String,
+    #[serde(default)]
+    pub kind: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
 pub struct SessionStateSnapshot {
     pub status: String,
     pub room_id: Option<String>,
@@ -271,7 +313,13 @@ pub struct SessionStateSnapshot {
     #[serde(default)]
     pub shared_bepinex_loader: Option<SharedBridgeOffer>,
     #[serde(default)]
+    pub shared_workshop: Vec<SharedWorkshopOffer>,
+    #[serde(default)]
     pub game_lobby_id: Option<String>,
+    #[serde(default)]
+    pub chat_messages: Vec<ChatMessage>,
+    #[serde(default)]
+    pub sync_start_nonce: u64,
 }
 
 impl Default for SessionStateSnapshot {
@@ -294,7 +342,10 @@ impl Default for SessionStateSnapshot {
             shared_steam_bridge: None,
             shared_eos_bridge: None,
             shared_bepinex_loader: None,
+            shared_workshop: Vec::new(),
             game_lobby_id: None,
+            chat_messages: Vec::new(),
+            sync_start_nonce: 0,
         }
     }
 }

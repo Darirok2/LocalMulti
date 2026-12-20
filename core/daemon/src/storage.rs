@@ -125,12 +125,46 @@ impl ConfigStorage {
     }
 }
 
+fn is_windows_reserved_name(name: &str) -> bool {
+    let stem = name.split('.').next().unwrap_or(name);
+    let upper = stem.to_ascii_uppercase();
+    matches!(
+        upper.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
+}
+
 pub fn resolve_safe_child(root: &Path, file_name: &str) -> Result<PathBuf, String> {
     if file_name.is_empty()
         || file_name.contains('/')
         || file_name.contains('\\')
         || file_name.contains("..")
         || file_name.contains(':')
+        || file_name.ends_with('.')
+        || file_name.ends_with(' ')
+        || file_name.chars().any(char::is_control)
+        || is_windows_reserved_name(file_name)
     {
         return Err(format!("Недопустимое имя файла: {file_name}"));
     }
@@ -154,10 +188,16 @@ pub fn atomic_write_file(root: &Path, file_name: &str, bytes: &[u8]) -> Result<(
                 tmp_path.display()
             )
         })?;
-        file.write_all(bytes)
-            .map_err(|e| format!("Ошибка записи временного файла: {e}"))?;
-        file.sync_all()
-            .map_err(|e| format!("Ошибка sync_all временного файла: {e}"))?;
+        if let Err(e) = file.write_all(bytes) {
+            drop(file);
+            let _ = fs::remove_file(&tmp_path);
+            return Err(format!("Ошибка записи временного файла: {e}"));
+        }
+        if let Err(e) = file.sync_all() {
+            drop(file);
+            let _ = fs::remove_file(&tmp_path);
+            return Err(format!("Ошибка sync_all временного файла: {e}"));
+        }
     }
 
     let mut last_err = None;

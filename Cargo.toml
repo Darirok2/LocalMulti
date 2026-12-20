@@ -5,12 +5,17 @@ members = [
     "core/transport",
     "core/tunnel",
     "core/photon",
+    "core/plugins",
+    "core/lan-mesh",
     "core/daemon",
     "native/bridge",
+    "native/eos-shim",
+    "native/sw-shim",
     "app/src-tauri",
     "installer/src-tauri",
 ]
 
 [workspace.package]
-version = "0.6.0"
+version = "1.0.0"
 edition = "2021"
+license = "MIT"

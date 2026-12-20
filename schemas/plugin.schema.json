@@ -1,0 +1,80 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://localmulti.local/schemas/plugin.schema.json",
+  "title": "LocalMulti Plugin Manifest",
+  "type": "object",
+  "required": ["api_version", "id", "name", "version"],
+  "properties": {
+    "api_version": { "const": 1 },
+    "id": { "type": "string", "pattern": "^[a-z0-9._-]{3,64}$" },
+    "name": { "type": "string", "minLength": 1, "maxLength": 96 },
+    "version": { "type": "string", "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+" },
+    "min_launcher_version": { "type": "string" },
+    "author": { "type": "string" },
+    "license": { "type": "string" },
+    "description": { "type": "string" },
+    "repository": { "type": "string", "pattern": "^https://" },
+    "kinds": {
+      "type": "array",
+      "items": {
+        "enum": [
+          "game_recipe",
+          "theme",
+          "locale",
+          "ui_extension",
+          "tunnel_provider",
+          "bridge_provider",
+          "launch_hook"
+        ]
+      }
+    },
+    "permissions": {
+      "type": "array",
+      "items": {
+        "enum": [
+          "ui.theme",
+          "ui.locale",
+          "game.recipe",
+          "ui.slots",
+          "plugin.storage",
+          "bridge.provider",
+          "process.spawn",
+          "network.local",
+          "network.internet"
+        ]
+      }
+    },
+    "contributions": {
+      "type": "object",
+      "properties": {
+        "recipes": { "type": "array", "items": { "type": "string" } },
+        "themes": { "type": "array", "items": { "type": "string" } },
+        "locales": { "type": "array", "items": { "type": "string" } },
+        "ui_slots": {
+          "type": "array",
+          "items": {
+            "enum": [
+              "library.toolbar",
+              "game.actions",
+              "game.diagnostics",
+              "lobby.panel",
+              "settings.tab",
+              "overlay.actions",
+              "overlay.widgets",
+              "overlay.notifications"
+            ]
+          }
+        }
+      }
+    },
+    "entrypoint": {
+      "type": ["object", "null"],
+      "required": ["command"],
+      "properties": {
+        "command": { "type": "string", "minLength": 1 },
+        "args": { "type": "array", "items": { "type": "string" } },
+        "protocol": { "type": "string" }
+      }
+    }
+  }
+}

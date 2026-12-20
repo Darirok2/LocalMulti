@@ -178,21 +178,21 @@
     el.startInstallBtn.disabled = true;
 
     document.addEventListener("contextmenu", (e) => {
-      if (!isEditableContextTarget(e.target)) {
-        e.preventDefault();
-      }
-    });
+      e.preventDefault();
+    }, true);
 
     document.addEventListener("keydown", (e) => {
       const key = (e.key || "").toLowerCase();
       if (
         e.key === "F5" ||
-        ((e.ctrlKey || e.metaKey) && (key === "r" || key === "p" || key === "s")) ||
+        e.key === "F12" ||
+        ((e.ctrlKey || e.metaKey) && (key === "r" || key === "p" || key === "s" || key === "u" || key === "f" || key === "g")) ||
+        ((e.ctrlKey || e.metaKey) && e.shiftKey && (key === "i" || key === "j" || key === "c" || key === "r")) ||
         (e.altKey && (e.key === "ArrowLeft" || e.key === "ArrowRight"))
       ) {
         e.preventDefault();
       }
-    });
+    }, true);
 
     el.titlebar.addEventListener("mousedown", (e) => {
       if (e.target.closest(".window-controls")) return;

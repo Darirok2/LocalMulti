@@ -1,0 +1,251 @@
+<!DOCTYPE html>
+<html lang="ru">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>LocalMulti Overlay</title>
+    <link rel="stylesheet" href="overlay.css" />
+  </head>
+  <body>
+    <div id="overlayRoot" class="overlay-root">
+      <!-- Passive click-through layer: pinned note + toast notifications -->
+      <div id="pinnedNoteWidget" class="pinned-note hidden" aria-hidden="true">
+        <div id="pinnedNoteTitle" class="pinned-note-title"></div>
+        <div id="pinnedNoteBody" class="pinned-note-body"></div>
+      </div>
+      <div id="toastStack" class="toast-stack" data-corner="bottom-right" aria-live="polite"></div>
+
+      <!-- Interactive Multi-Window Tactical Perimeter Layer (Shift+Tab / Alt+L) -->
+      <div id="interactiveLayer" class="interactive-layer hidden" role="dialog" aria-modal="true" aria-labelledby="ovGameTitle">
+        <!-- Top HUD Pill -->
+        <header id="topPill" class="top-pill">
+          <span class="pulse-dot"></span>
+          <span id="ovGameTitle" class="pill-game">LocalMulti</span>
+          <span class="pill-sep">·</span>
+          <span id="ovSessionTimer" class="pill-meta mono">Сессия 00:00</span>
+          <span class="pill-sep">·</span>
+          <span id="ovClock" class="pill-clock mono">00:00</span>
+          <span class="pill-sep">·</span>
+          <span id="ovTunnelBadge" class="badge badge-ok mono">Готов</span>
+          <span class="pill-sep">·</span>
+          <span id="ovHotkeyHint" class="pill-meta mono">Esc</span>
+        </header>
+
+        <div id="ovStatusBanner" class="ov-status hidden"></div>
+
+        <!-- Floating Window 1: Lobby & Participants -->
+        <section id="winLobby" class="ov-window" data-win="lobby">
+          <div class="ov-win-head" data-drag-for="lobby" title="Перетащите окно · двойной клик сбрасывает раскладку">
+            <span class="ov-win-title">Комната и лобби</span>
+            <div class="ov-win-head-right">
+              <span id="ovLobbyBadge" class="badge badge-ok">Ожидание</span>
+              <button class="ov-win-close" type="button" data-close-for="lobby" title="Закрыть окно">✕</button>
+            </div>
+          </div>
+          <div class="ov-win-body">
+            <div class="panel-box">
+              <div class="row-between">
+                <strong id="ovRoomName" class="room-title">Нет активной комнаты</strong>
+              </div>
+              <div id="ovRoomSub" class="muted mono">Создайте комнату или войдите по коду LM-…</div>
+              <div class="btn-row">
+                <button id="ovCopyLinkBtn" class="btn btn-primary grow" type="button">Копировать ссылку</button>
+                <button id="ovCopyCodeBtn" class="btn" type="button">Код</button>
+              </div>
+              <button id="ovJoinLobbyBtn" class="btn btn-ok hidden" type="button">▶ Войти в лобби хоста</button>
+            </div>
+
+            <div class="panel-box">
+              <div class="row-between">
+                <span class="label">Участники <span class="label-hint">· ПКМ по игроку</span></span>
+                <span id="ovPeersCount" class="muted mono">0</span>
+              </div>
+              <div id="ovPeersList" class="peers-col"></div>
+            </div>
+
+            <button id="ovOpenModsQuickBtn" class="panel-box panel-link" type="button">
+              <div class="row-between">
+                <span class="label">Моды и конфиг</span>
+                <span id="ovModsBadge" class="badge badge-accent">Кооп · 0</span>
+              </div>
+              <div id="ovModsSummary" class="sec">Чистая сборка · Zero-Overwrite</div>
+            </button>
+
+            <button id="ovOpenAchQuickBtn" class="panel-box panel-link panel-bottom" type="button">
+              <div class="row-between">
+                <span class="label">Достижения</span>
+                <span id="ovLeftAchCount" class="mono muted">0 / 0</span>
+              </div>
+              <div class="progress-track">
+                <div id="ovLeftAchFill" class="progress-fill"></div>
+              </div>
+              <div id="ovLeftAchLatest" class="ach-mini-row hidden">
+                <div id="ovLeftAchIcon" class="ach-mini-art"></div>
+                <div class="ach-mini-meta">
+                  <div id="ovLeftAchTitle" class="ach-mini-title"></div>
+                  <div id="ovLeftAchDate" class="muted"></div>
+                </div>
+              </div>
+            </button>
+
+            <div id="ovPluginWidgets" class="panel-box hidden"></div>
+          </div>
+          <div class="ov-resize-handle" data-resize-for="lobby" title="Изменить размер"></div>
+        </section>
+
+        <!-- Floating Window 2: Room Mini-Chat -->
+        <section id="winChat" class="ov-window" data-win="chat">
+          <div class="ov-win-head" data-drag-for="chat" title="Перетащите окно · двойной клик сбрасывает раскладку">
+            <span class="ov-win-title">Чат комнаты</span>
+            <div class="ov-win-head-right">
+              <span id="ovChatBadge" class="badge">Лобби</span>
+              <button class="ov-win-close" type="button" data-close-for="chat" title="Закрыть окно">✕</button>
+            </div>
+          </div>
+          <div class="ov-win-body">
+            <div id="ovChatPeersStrip" class="peers-chips-row hidden"></div>
+            <div id="ovChatMessages" class="chat-scroll"></div>
+            <div id="ovChatPinnedHint" class="note-reminder hidden"></div>
+            <form id="ovChatForm" class="chat-input-row">
+              <input id="ovChatInput" class="ov-input" type="text" maxlength="300" placeholder="Сообщение участникам…" />
+              <button id="ovChatSendBtn" class="btn btn-primary" type="submit">Отправить</button>
+            </form>
+          </div>
+          <div class="ov-resize-handle" data-resize-for="chat" title="Изменить размер"></div>
+        </section>
+
+        <!-- Floating Window 3: Steam-style Achievements -->
+        <section id="winAch" class="ov-window hidden" data-win="achievements">
+          <div class="ov-win-head" data-drag-for="achievements" title="Перетащите окно · двойной клик сбрасывает раскладку">
+            <span class="ov-win-title">Достижения</span>
+            <div class="ov-win-head-right">
+              <span id="ovAchHeadCount" class="badge badge-ok mono">0/0</span>
+              <button class="ov-win-close" type="button" data-close-for="achievements" title="Закрыть окно">✕</button>
+            </div>
+          </div>
+          <div class="ov-win-body">
+            <div class="panel-box">
+              <div class="row-between">
+                <strong id="ovAchSummaryTitle" class="ach-summary-title">Открыто 0 из 0</strong>
+                <span id="ovAchSummaryPct" class="badge badge-ok mono">0%</span>
+              </div>
+              <div class="progress-track">
+                <div id="ovAchProgressFill" class="progress-fill"></div>
+              </div>
+              <div class="ach-filters">
+                <button class="ach-filter active" type="button" data-filter="all">Все</button>
+                <button class="ach-filter" type="button" data-filter="unlocked">Открытые</button>
+                <button class="ach-filter" type="button" data-filter="locked">Закрытые</button>
+              </div>
+            </div>
+            <div id="ovAchList" class="ach-list"></div>
+          </div>
+          <div class="ov-resize-handle" data-resize-for="achievements" title="Изменить размер"></div>
+        </section>
+
+        <!-- Floating Window 4: Mods & Config -->
+        <section id="winMods" class="ov-window hidden" data-win="mods">
+          <div class="ov-win-head" data-drag-for="mods" title="Перетащите окно · двойной клик сбрасывает раскладку">
+            <span class="ov-win-title">Моды и конфиг</span>
+            <div class="ov-win-head-right">
+              <span id="ovModsHeadBadge" class="badge badge-ok">SHA OK</span>
+              <button class="ov-win-close" type="button" data-close-for="mods" title="Закрыть окно">✕</button>
+            </div>
+          </div>
+          <div class="ov-win-body">
+            <div class="panel-box">
+              <div class="row-between">
+                <span class="label">Профиль запуска</span>
+                <span class="badge badge-accent">Zero-Overwrite</span>
+              </div>
+              <div class="btn-row">
+                <button id="ovModProfileVanilla" class="btn grow" type="button">Ванилла</button>
+                <button id="ovModProfileCoop" class="btn btn-primary grow" type="button">Кооп · 0</button>
+              </div>
+              <div id="ovModsCompatText" class="sec">Сборки проверяются по SHA-256</div>
+            </div>
+
+            <div class="panel-box panel-scroll-wrap">
+              <div class="row-between">
+                <span class="label">Активные моды</span>
+                <span id="ovModsFilesCount" class="mono muted">0</span>
+              </div>
+              <div id="ovModsList" class="mods-list"></div>
+            </div>
+
+            <div class="panel-box panel-bottom">
+              <span class="label">Обмен конфигурацией</span>
+              <div class="muted">Отправит в чат комнаты сводку: игра, транспорт, моды и код темы.</div>
+              <button id="ovModsShareCfgBtn" class="btn btn-primary" type="button">Отправить конфиг другу</button>
+              <button id="ovModsCopyThemeBtn" class="btn" type="button">Копировать код темы LM-THEME</button>
+            </div>
+          </div>
+          <div class="ov-resize-handle" data-resize-for="mods" title="Изменить размер"></div>
+        </section>
+
+        <!-- Floating Window 5: Game Notes -->
+        <section id="winNotes" class="ov-window hidden" data-win="notes">
+          <div class="ov-win-head" data-drag-for="notes" title="Перетащите окно · двойной клик сбрасывает раскладку">
+            <span class="ov-win-title">Заметки</span>
+            <div class="ov-win-head-right">
+              <span id="ovNoteSaveBadge" class="badge badge-ok">Сохранено</span>
+              <button class="ov-win-close" type="button" data-close-for="notes" title="Закрыть окно">✕</button>
+            </div>
+          </div>
+          <div class="ov-win-body">
+            <div id="ovNotesTabs" class="notes-tabs-row"></div>
+            <input id="ovNoteTitleInput" class="ov-input note-title-input" type="text" maxlength="64" placeholder="Название заметки…" />
+            <textarea id="ovNoteContentInput" class="ov-textarea" maxlength="8192" placeholder="Коды терминалов, напоминания, план прохождения…"></textarea>
+            <div class="panel-box">
+              <div class="row-between">
+                <label class="pin-toggle-label">
+                  <input id="ovNotePinCheck" type="checkbox" />
+                  <span>Закрепить поверх игры (click-through)</span>
+                </label>
+                <button id="ovNoteDeleteBtn" class="btn btn-sm" type="button">Удалить</button>
+              </div>
+              <div class="row-between">
+                <span class="muted">Прозрачность</span>
+                <span id="ovNoteOpacityVal" class="mono sec">75%</span>
+              </div>
+              <input id="ovNoteOpacitySlider" class="opacity-slider" type="range" min="35" max="100" value="75" />
+            </div>
+          </div>
+          <div class="ov-resize-handle" data-resize-for="notes" title="Изменить размер"></div>
+        </section>
+
+        <!-- Custom Right-Click Context Menu -->
+        <div id="ovCtxMenu" class="ov-ctx-menu hidden" role="menu"></div>
+
+        <!-- Bottom Centered Steam-style Icon Dock -->
+        <nav id="bottomDock" class="dock" aria-label="Навигация оверлея">
+          <button id="dockLobbyBtn" class="dock-btn" type="button" data-dock-for="lobby">
+            <svg viewBox="0 0 24 24"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/></svg>
+            <span>Лобби</span>
+          </button>
+          <button id="dockChatBtn" class="dock-btn" type="button" data-dock-for="chat">
+            <svg viewBox="0 0 24 24"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>
+            <span>Чат</span>
+          </button>
+          <button id="dockAchBtn" class="dock-btn" type="button" data-dock-for="achievements">
+            <svg viewBox="0 0 24 24"><path d="M18 2H6v7a6 6 0 0 0 12 0V2Z"/><path d="M4 22h16"/></svg>
+            <span>Ачивки</span>
+          </button>
+          <button id="dockModsBtn" class="dock-btn" type="button" data-dock-for="mods">
+            <svg viewBox="0 0 24 24"><path d="m7.5 4.27 9 5.15"/><path d="M21 8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16Z"/></svg>
+            <span>Моды</span>
+          </button>
+          <button id="dockNotesBtn" class="dock-btn" type="button" data-dock-for="notes">
+            <svg viewBox="0 0 24 24"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6"/></svg>
+            <span>Заметки</span>
+          </button>
+          <div class="dock-sep"></div>
+          <button id="dockResetBtn" class="dock-btn" type="button" title="Сбросить позиции окон"><span>Сброс</span></button>
+          <button id="dockLauncherBtn" class="dock-btn" type="button"><span>Лаунчер</span></button>
+          <button id="dockCloseBtn" class="dock-btn" type="button" title="Закрыть оверлей (Esc)"><span>✕</span></button>
+        </nav>
+      </div>
+    </div>
+    <script src="overlay.js"></script>
+  </body>
+</html>

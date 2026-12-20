@@ -18,18 +18,75 @@ pub struct UnpackedFileInfo {
     pub size_bytes: u64,
 }
 
+pub fn is_reserved_windows_name(name: &str) -> bool {
+    let stem = name.split('.').next().unwrap_or(name).trim_end();
+    let upper = stem.to_ascii_uppercase();
+    matches!(
+        upper.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
+}
+
 pub fn validate_flat_file_name(name: &str) -> Result<(), String> {
     if name.is_empty()
+        || name == "."
         || name.len() > 200
+        || name.ends_with('.')
+        || name.ends_with(' ')
         || name.contains('/')
         || name.contains('\\')
         || name.contains("..")
         || name.contains(':')
         || name.chars().any(char::is_control)
+        || is_reserved_windows_name(name)
     {
         return Err(format!("Недопустимое имя файла в пакете: {name}"));
     }
     Ok(())
+}
+
+fn display_clean_path(path: &Path) -> String {
+    let s = path.to_string_lossy();
+    s.strip_prefix(r"\\?\").unwrap_or(&s).to_string()
+}
+
+fn cleanup_stale_old_files(dir: &Path) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if !ft.is_file() || ft.is_symlink() {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().to_string();
+        if name.contains(".old.") {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
 }
 
 pub fn atomic_write_bytes(dest_dir: &Path, file_name: &str, bytes: &[u8]) -> Result<(), String> {
@@ -43,30 +100,60 @@ pub fn atomic_write_bytes(dest_dir: &Path, file_name: &str, bytes: &[u8]) -> Res
         let mut f = File::create(&tmp_path).map_err(|e| {
             format!(
                 "Не удалось создать временный файл {}: {e}",
-                tmp_path.display()
+                display_clean_path(&tmp_path)
             )
         })?;
         f.write_all(bytes)
-            .map_err(|e| format!("Ошибка записи {}: {e}", tmp_path.display()))?;
+            .map_err(|e| format!("Ошибка записи {}: {e}", display_clean_path(&tmp_path)))?;
         f.sync_all()
-            .map_err(|e| format!("Ошибка sync_all {}: {e}", tmp_path.display()))?;
+            .map_err(|e| format!("Ошибка sync_all {}: {e}", display_clean_path(&tmp_path)))?;
     }
 
-    // A just-terminated process may hold the old image for a moment (and AV scanners
-    // briefly lock fresh files), so retry sharing violations before giving up.
+    // A just-terminated process or running game (e.g. localmulti_bridge.dll mapped in memory)
+    // can block direct overwrite on Windows. NTFS allows renaming an in-use image within the
+    // same directory, so move the old file aside (`*.old.<pid>.<seq>`) and swap the new one in.
     let mut attempt = 0;
     loop {
         match fs::rename(&tmp_path, &target) {
             Ok(()) => return Ok(()),
-            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied && attempt < 20 => {
-                attempt += 1;
-                std::thread::sleep(std::time::Duration::from_millis(150));
+            Err(e)
+                if e.kind() == std::io::ErrorKind::PermissionDenied
+                    || matches!(e.raw_os_error(), Some(5 | 32 | 33)) =>
+            {
+                if target.exists() {
+                    let old_seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+                    let old_path =
+                        dest_dir.join(format!("{file_name}.old.{}.{old_seq}", std::process::id()));
+                    if fs::rename(&target, &old_path).is_ok() {
+                        match fs::rename(&tmp_path, &target) {
+                            Ok(()) => {
+                                // Best-effort cleanup; if still locked by a running game, it will
+                                // be removed automatically on next app launch or update.
+                                let _ = fs::remove_file(&old_path);
+                                return Ok(());
+                            }
+                            Err(_) => {
+                                let _ = fs::rename(&old_path, &target);
+                            }
+                        }
+                    }
+                }
+                if attempt < 15 {
+                    attempt += 1;
+                    std::thread::sleep(std::time::Duration::from_millis(150));
+                    continue;
+                }
+                let _ = fs::remove_file(&tmp_path);
+                return Err(format!(
+                    "Ошибка сохранения {} (закройте LocalMulti и запущенные через него игры, затем повторите): {e}",
+                    display_clean_path(&target)
+                ));
             }
             Err(e) => {
                 let _ = fs::remove_file(&tmp_path);
                 return Err(format!(
-                    "Ошибка сохранения {} (закройте LocalMulti и повторите): {e}",
-                    target.display()
+                    "Ошибка сохранения {} (закройте LocalMulti и запущенные через него игры, затем повторите): {e}",
+                    display_clean_path(&target)
                 ));
             }
         }
@@ -93,7 +180,7 @@ pub fn pack_directory(input_dir: &Path, output_file: &Path) -> Result<usize, Str
             continue;
         }
         let name = entry.file_name().to_string_lossy().to_string();
-        if name.contains(".tmp.") {
+        if name.contains(".tmp.") || name.contains(".old.") {
             continue;
         }
         validate_flat_file_name(&name)?;
@@ -184,6 +271,7 @@ where
     })?;
     let canonical_dest = fs::canonicalize(dest_dir)
         .map_err(|e| format!("Ошибка доступа к папке {}: {e}", dest_dir.display()))?;
+    cleanup_stale_old_files(&canonical_dest);
 
     let mut cursor = 12usize;
     let mut unpacked = Vec::with_capacity(count);
@@ -207,7 +295,7 @@ where
         on_progress(idx, count, &name);
 
         let mut decoder = GzDecoder::new(gz_bytes);
-        let mut raw = Vec::with_capacity(raw_size as usize);
+        let mut raw = Vec::with_capacity(raw_size.min(4 * 1024 * 1024) as usize);
         let mut limited = decoder.by_ref().take(MAX_SINGLE_FILE_BYTES + 1);
         limited
             .read_to_end(&mut raw)
@@ -311,5 +399,26 @@ mod tests {
         assert!(validate_flat_file_name(r"sub\evil.exe").is_err());
         assert!(validate_flat_file_name("C:evil.exe").is_err());
         assert!(validate_flat_file_name("LocalMulti.exe").is_ok());
+    }
+
+    #[test]
+    fn replaces_existing_file_cleans_stale_old_and_strips_verbatim_prefix() {
+        let root = temp_dir("replace_old");
+        let stale = root.join("localmulti_bridge.dll.old.999.1");
+        fs::write(&stale, b"stale").unwrap();
+        let target = root.join("localmulti_bridge.dll");
+        fs::write(&target, b"v1").unwrap();
+
+        atomic_write_bytes(&root, "localmulti_bridge.dll", b"v2").unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"v2");
+
+        cleanup_stale_old_files(&root);
+        assert!(!stale.exists());
+
+        assert_eq!(
+            display_clean_path(Path::new(r"\\?\C:\LocalMulti\localmulti_bridge.dll")),
+            r"C:\LocalMulti\localmulti_bridge.dll"
+        );
+        let _ = fs::remove_dir_all(&root);
     }
 }
